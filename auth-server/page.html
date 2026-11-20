@@ -112,7 +112,6 @@
       <div class="error"></div>
       <button class="primary" type="submit" data-t="signIn"></button>
     </form>
-    <p class="hint" data-t="forgot"></p>
   </section>
 
   <section id="broken" hidden>
@@ -136,7 +135,7 @@
     en: {
       setupTitle: 'Welcome', setupSub: 'First start: secure this browser',
       setupLead: 'Create the administrator login for the remote desktop and the CDP console. You can change it later in the console settings.',
-      loginTitle: 'Sign in', loginSub: 'Remote desktop & CDP console',
+      loginTitle: 'Sign in',
       brokenTitle: 'Login locked', brokenSub: 'Configuration error',
       brokenLead: 'The login configuration cannot be read, so the web UI and the CDP endpoint stay locked. Fix the file, or delete it to set the login up again:',
       accountTitle: 'Account', accountSub: 'Login and CDP API key',
@@ -148,13 +147,12 @@
       skipHint: 'Without a login, anyone who can reach this page can use the desktop and the console. You can set a login up later in the console settings.',
       skipConfirm: 'Use the web UI without a login? Anyone who can reach it can then use it.',
       signIn: 'Sign in', mismatch: 'The two passwords do not match.',
-      forgot: 'Forgot it? Delete /browser/settings/auth.json in the container (or the browser data directory on the host) to set the login up again.',
       home: 'Back', signInFirst: 'Sign in first.',
     },
     zh: {
       setupTitle: '欢迎', setupSub: '首次启动：为浏览器设置访问保护',
       setupLead: '为远程桌面和 CDP 控制台创建管理员账号。之后可以在控制台的设置中修改。',
-      loginTitle: '登录', loginSub: '远程桌面与 CDP 控制台',
+      loginTitle: '登录',
       brokenTitle: '登录已锁定', brokenSub: '配置错误',
       brokenLead: '无法读取登录配置，Web 界面和 CDP 接口保持锁定。请修复该文件，或删除它以重新设置登录：',
       accountTitle: '账号', accountSub: '登录与 CDP API Key',
@@ -166,7 +164,6 @@
       skipHint: '不启用登录时，任何能访问此页面的人都可以使用桌面和控制台。之后可以在控制台的设置中再设置登录。',
       skipConfirm: '不启用登录直接使用 Web 界面？任何能访问它的人都可以使用。',
       signIn: '登录', mismatch: '两次输入的密码不一致。',
-      forgot: '忘记密码？删除容器内的 /browser/settings/auth.json（或宿主机浏览器数据目录下的同名文件）即可重新设置。',
       home: '返回', signInFirst: '请先登录。',
     },
   };
@@ -199,7 +196,7 @@
     document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
     const mode = MODE === 'reload' ? 'login' : MODE;
     $('#title').textContent = t(`${mode}Title`);
-    $('#sub').textContent = t(`${mode}Sub`);
+    $('#sub').textContent = t(`${mode}Sub`) ?? '';
     document.title = t(`${mode}Title`);
     $('#setup-lead').textContent = t('setupLead');
     for (const node of document.querySelectorAll('[data-t]')) node.textContent = t(node.dataset.t);

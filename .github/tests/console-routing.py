@@ -12,9 +12,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 IMAGE = sys.argv[1]
 TLS = ssl._create_unverified_context()  # disposable self-signed test certificates
+DESKTOP_LOGO = (Path(__file__).resolve().parents[2] / "entrypoint/assets/chrome-logo.png").read_bytes()
 
 
 def docker(*args):
@@ -164,6 +166,12 @@ def smoke(label, stream, cdp, prefix, user, https, auth, backend="wayland", host
                     headers, _ = request(viewer, origin + desktop_path, 301)
                     assert headers["Location"] == desktop_path + "/"
                 _, page = request(viewer, origin + desktop_path + "/")
+                assert b"<title>Browser</title>" in page
+                assert request(viewer, origin + desktop_path + "/icon.png")[1] == DESKTOP_LOGO
+                for filename, title in [("manifest.json", "Browser"), ("assets/manifest.zh-CN.json", "浏览器")]:
+                    _, raw = request(viewer, origin + desktop_path + "/" + filename)
+                    manifest = json.loads(raw)
+                    assert manifest["name"] == manifest["short_name"] == title
                 assert f'src="{console_path}/panel.js"'.encode() in page
                 assert (f'src="{console_path}/overlay.js"'.encode() in page) == cdp
                 assert page.count(bootstrap) == (1 if auth else 0)

@@ -322,11 +322,20 @@
   let autoLanguage = 'en-US'; // supplied by the gateway from this viewer's header
   const locale = () => lang;
   const t = (key, ...args) => i18n.t(lang, key, ...args);
+  const manifest = document.querySelector('link[rel="manifest"][data-zh-href]');
+  const defaultManifest = manifest?.href;
+
+  function syncDesktopTitle() {
+    const title = t('desktopPageTitle');
+    if (document.title !== title) document.title = title;
+  }
 
   // Static texts here; the cards are rebuilt in the new language.
   function setLang(next) {
     lang = i18n.locale(next);
     host.lang = lang;
+    syncDesktopTitle();
+    if (manifest) manifest.href = lang === 'zh-CN' ? manifest.dataset.zhHref : defaultManifest;
     $('.handle').title = t('title');
     panel.setAttribute('aria-label', t('title'));
     $('.resizer').title = t('resizeTitle');
@@ -992,6 +1001,8 @@
   }).catch(showError);
 
   setLang(lang);
+  // Selkies writes document.title again when its manifest or server settings arrive.
+  new MutationObserver(syncDesktopTitle).observe(document.querySelector('title'), { childList: true });
 
   // nginx protects this script with the same login as the console.
   document.body.appendChild(host);

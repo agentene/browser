@@ -305,6 +305,8 @@ COPY --from=swaybg-build /src/LICENSE /usr/local/share/licenses/swaybg/LICENSE
 # (lib/*.sh) and runs the helper scripts (helpers/*) from
 # /usr/local/lib/docker-entrypoint.
 COPY entrypoint/ /usr/local/lib/docker-entrypoint/
+RUN --mount=type=bind,source=patches/brand-selkies.py,target=/tmp/brand-selkies.py \
+    python3 /tmp/brand-selkies.py /usr/local/lib/docker-entrypoint/assets/chrome-logo.png
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod -R u=rwX,go=rX /usr/local/lib/docker-entrypoint && \
     chmod 755 /usr/local/lib/docker-entrypoint/helpers/*.sh \
