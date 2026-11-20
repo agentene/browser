@@ -8,7 +8,7 @@
 # Environment reference (Compose publishing and mounts are in compose.yaml):
 #   ENABLE_SELKIES=true           start desktop streaming and audio services
 #   ENABLE_CDP=true               enable on-demand browsers and public CDP; false keeps web settings
-#   ENABLE_AUTH=true              built-in login and CDP API key service
+#   ENABLE_AUTH=true              require web login; CDP always checks its API key
 #   AUTH_SETUP_CODE=""            setup code; empty generates and logs one
 #   ENABLE_HTTPS=false            additionally serve TLS on the web UI
 #   HTTP_PORT=80                  web HTTP listener (Compose access default 8080)
@@ -260,6 +260,7 @@ config_auth() {
     AUTH_FILE="/browser/settings/auth.json"
     # The setup form's code (auth.sh makes a random one when empty).
     AUTH_SETUP_CODE="${AUTH_SETUP_CODE:-}"
+    [ "${ENABLE_AUTH}" = "true" ] || return 0
     case "${AUTH_SETUP_CODE}" in
         *[![:graph:]]*) die "AUTH_SETUP_CODE must be printable ASCII without spaces" ;;
     esac

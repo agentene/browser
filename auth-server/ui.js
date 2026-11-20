@@ -2,8 +2,7 @@
 // (cdp-gateway/dashboard.html), its sidebar on the Selkies page
 // (cdp-gateway/panel.js) and the account page (page.html).
 //
-// Served by the auth service next to its API (…/__auth/ui.js), so it only
-// loads where the built-in login is on (ENABLE_AUTH=true). The shared client
+// Served by the auth service next to its API (…/__auth/ui.js). The shared client
 // loads it for both console views; the account page also calls
 //   AgenteneAuth.mount({ menu, root, onError })
 // menu    the element its rows go into (the console's settings page): the
@@ -24,26 +23,23 @@
       access: 'Access',
       login: 'Login',
       loginOn: (user) => `Signed in as ${user}`,
-      loginOff: 'Off: anyone who can reach this page can use it',
       apiKey: 'CDP API key',
       apiKeyOn: 'Set: CDP clients must send it',
       apiKeyOff: 'Not set: CDP clients connect without one',
+      apiKeyLocked: 'Repair auth.json to manage the CDP API key.',
       change: 'Change…',
       logout: 'Log out',
       logoutHint: 'End this browser\'s session',
       loginTitle: 'Change login',
       loginLead: 'The administrator login of the remote desktop and the CDP console. Saving signs every other session out.',
-      loginLeadOff: 'The web UI has no login. Set one up to protect the remote desktop and the CDP console.',
       currentPassword: 'Current password',
       currentPasswordKeyHint: 'Changing the API key needs your current password.',
       currentApiKey: 'Current CDP API key',
-      currentApiKeyHint: 'Without a login, the API key is what shows that the browser is yours: changing the key or the login needs it.',
+      currentApiKeyHint: 'Enter the current key to replace or remove it.',
       username: 'User name',
       newPassword: 'New password',
       confirm: 'Repeat the new password',
-      loginEmptyHint: 'Leave the user name and both password fields empty to turn the login off.',
       mismatch: 'The two passwords do not match.',
-      turnOffConfirm: 'Turn the login off? Anyone who can reach the web UI or the console can then use them.',
       apiKeyTitle: 'CDP API key',
       apiKeyLeadOn: 'An API key is set. It is stored hashed and cannot be shown again; saving replaces it.',
       apiKeyLeadOff: 'No API key is set: CDP clients connect without one.',
@@ -62,26 +58,23 @@
       access: '访问控制',
       login: '登录',
       loginOn: (user) => `已登录：${user}`,
-      loginOff: '未启用：任何能访问此页面的人都可以使用',
       apiKey: 'CDP API Key',
       apiKeyOn: '已设置：CDP 客户端必须携带',
       apiKeyOff: '未设置：CDP 客户端无需携带即可连接',
+      apiKeyLocked: '请先修复 auth.json，再管理 CDP API Key。',
       change: '修改…',
       logout: '退出登录',
       logoutHint: '结束此浏览器的登录会话',
       loginTitle: '修改登录账号',
       loginLead: '远程桌面和 CDP 控制台的管理员账号。保存后，其他所有会话都需要重新登录。',
-      loginLeadOff: 'Web 界面当前未启用登录。设置账号以保护远程桌面和 CDP 控制台。',
       currentPassword: '当前密码',
       currentPasswordKeyHint: '修改 API Key 需要输入当前密码。',
       currentApiKey: '当前 CDP API Key',
-      currentApiKeyHint: '未启用登录时，API Key 是证明浏览器归属的凭据：修改 API Key 或登录都需要它。',
+      currentApiKeyHint: '更换或移除 API Key 需要输入当前的 Key。',
       username: '用户名',
       newPassword: '新密码',
       confirm: '再次输入新密码',
-      loginEmptyHint: '用户名和两个密码框都留空即关闭登录。',
       mismatch: '两次输入的密码不一致。',
-      turnOffConfirm: '关闭登录？之后任何能访问 Web 界面或控制台的人都可以使用它们。',
       apiKeyTitle: 'CDP API Key',
       apiKeyLeadOn: '已设置 API Key。它以哈希形式保存，无法再次查看；保存会替换它。',
       apiKeyLeadOff: '未设置 API Key：CDP 客户端无需携带即可连接。',
@@ -182,16 +175,16 @@
   function render() {
     if (!mounted || !state) return;
     const m = mounted;
-    const on = !!(state.authorized && state.setUp);
-    for (const row of [m.title, m.loginRow, m.keyRow, m.logoutRow]) row.hidden = !on;
-    if (!on) return;
+    m.title.hidden = !state.authorized;
+    m.loginRow.hidden = m.logoutRow.hidden = !state.authorized || !state.login;
+    m.keyRow.hidden = !state.authorized || !state.cdp;
+    if (!state.authorized) return;
     m.title.textContent = t('access');
     m.loginLabel.textContent = t('login');
-    m.loginHint.textContent = state.login ? t('loginOn', state.username) : t('loginOff');
-    m.keyRow.hidden = !state.cdp;
+    if (state.login) m.loginHint.textContent = t('loginOn', state.username);
     m.keyLabel.textContent = t('apiKey');
-    m.keyHint.textContent = state.apiKey ? t('apiKeyOn') : t('apiKeyOff');
-    m.logoutRow.hidden = !state.login;
+    m.keyHint.textContent = t(state.broken ? 'apiKeyLocked' : state.apiKey ? 'apiKeyOn' : 'apiKeyOff');
+    m.keyBtn.disabled = !!state.broken;
     m.logoutLabel.textContent = t('logout');
     m.logoutHint.textContent = t('logoutHint');
     for (const b of [m.loginBtn, m.keyBtn]) b.textContent = t('change');
@@ -250,41 +243,20 @@
     return el('label', {}, el('span', {}, label), el('input', attrs));
   }
 
-  // With the login off and an API key set, a change needs the current key
-  // (the auth service's api/credentials and api/apikey); with the login on,
-  // the current password.
-  const needsCurrentKey = () => !state?.login && !!state?.apiKey;
-
-  function currentKeyFields() {
-    if (!needsCurrentKey()) return [];
-    return [
-      field(t('currentApiKey'), { name: 'currentApiKey', class: 'aa-key', autocomplete: 'off', spellcheck: 'false', required: true }),
-      el('p', {}, t('currentApiKeyHint')),
-    ];
-  }
-
-  const currentKey = (form) => String(new FormData(form).get('currentApiKey') || '').trim();
-
   function openLogin() {
-    const loginOn = !!state?.login;
     openDialog(() => [
       el('h3', {}, t('loginTitle')),
-      el('p', {}, loginOn ? t('loginLead') : t('loginLeadOff')),
-      loginOn ? field(t('currentPassword'), { name: 'current', type: 'password', autocomplete: 'current-password', required: true }) : '',
-      ...currentKeyFields(),
-      field(t('username'), { name: 'username', autocomplete: 'username', maxlength: '64', value: state?.username || '' }),
-      field(t('newPassword'), { name: 'password', type: 'password', autocomplete: 'new-password' }),
-      field(t('confirm'), { name: 'confirm', type: 'password', autocomplete: 'new-password' }),
-      loginOn ? el('p', {}, t('loginEmptyHint')) : '',
+      el('p', {}, t('loginLead')),
+      field(t('currentPassword'), { name: 'current', type: 'password', autocomplete: 'current-password', required: true }),
+      field(t('username'), { name: 'username', autocomplete: 'username', maxlength: '64', value: state.username, required: true }),
+      field(t('newPassword'), { name: 'password', type: 'password', autocomplete: 'new-password', minlength: '8', required: true }),
+      field(t('confirm'), { name: 'confirm', type: 'password', autocomplete: 'new-password', minlength: '8', required: true }),
     ], async (form) => {
       const f = new FormData(form);
       const username = String(f.get('username') || '').trim();
       const password = String(f.get('password') || '');
       if (password !== String(f.get('confirm') || '')) throw new Error(t('mismatch'));
-      const off = !username && !password;
-      if (off && !loginOn) return true; // nothing to turn off
-      if (off && !confirm(t('turnOffConfirm'))) return false;
-      await call('PUT', 'credentials', { currentPassword: String(f.get('current') || ''), currentApiKey: currentKey(form), username, password });
+      await call('PUT', 'credentials', { currentPassword: f.get('current'), username, password });
       return true;
     });
   }
@@ -315,14 +287,18 @@
           setTimeout(() => { copy.textContent = t('copy'); }, 1500);
         }
       } }, t('copy'));
+      const proof = [];
+      if (state.login) {
+        proof.push(field(t('currentPassword'), { name: 'current', type: 'password', autocomplete: 'current-password', required: true }),
+          el('p', {}, t('currentPasswordKeyHint')));
+      } else if (isSet) {
+        proof.push(field(t('currentApiKey'), { name: 'currentApiKey', class: 'aa-key', autocomplete: 'off', spellcheck: 'false', required: true }),
+          el('p', {}, t('currentApiKeyHint')));
+      }
       return [
         el('h3', {}, t('apiKeyTitle')),
         el('p', {}, isSet ? t('apiKeyLeadOn') : t('apiKeyLeadOff')),
-        ...(state?.login ? [
-          field(t('currentPassword'), { name: 'current', type: 'password', autocomplete: 'current-password', required: true }),
-          el('p', {}, t('currentPasswordKeyHint')),
-        ] : []),
-        ...currentKeyFields(),
+        ...proof,
         el('div', { class: 'aa-keyrow' }, input,
           el('button', { type: 'button', onclick: () => { input.value = randomKey(); input.select(); } }, t('generate')),
           copy),
@@ -333,7 +309,8 @@
       const apiKey = input.value.trim();
       if (!apiKey && !isSet) return true;
       if (!apiKey && !confirm(t('removeConfirm'))) return false;
-      await call('PUT', 'apikey', { apiKey, currentPassword: String(new FormData(form).get('current') || ''), currentApiKey: currentKey(form) });
+      const fields = new FormData(form);
+      await call('PUT', 'apikey', { apiKey, currentPassword: fields.get('current'), currentApiKey: fields.get('currentApiKey')?.trim() });
       return true;
     });
   }

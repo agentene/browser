@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <link rel="icon" href="data:,">
-<title>Sign in</title>
+<title>Browser</title>
 <style>
   :root {
     --bg: #f6f7f9; --card: #ffffff; --text: #1d2330; --muted: #667085;
@@ -52,20 +52,16 @@
     background: var(--field); color: var(--text); width: 100%;
   }
   input:focus { outline: 2px solid color-mix(in srgb, var(--accent) 50%, transparent); outline-offset: 0; border-color: var(--accent); }
-  button.primary, button.secondary, a.secondary {
+  button.primary, a.secondary {
     font: inherit; font-weight: 500; border-radius: 7px; padding: 8px 12px; cursor: pointer; text-align: center;
     border: 1px solid var(--accent); background: var(--accent); color: #fff; text-decoration: none;
   }
   button.primary:hover { filter: brightness(1.08); }
-  button.secondary, a.secondary { background: transparent; color: var(--text); border-color: var(--line); }
-  button.secondary:hover, a.secondary:hover { border-color: var(--accent); color: var(--accent); }
+  a.secondary { background: transparent; color: var(--text); border-color: var(--line); }
+  a.secondary:hover { border-color: var(--accent); color: var(--accent); }
   button:disabled { opacity: .6; cursor: default; }
   .error { color: var(--danger); font-size: 13px; min-height: 0; }
   .error:empty { display: none; }
-  .or {
-    display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; margin: 18px 0 12px;
-  }
-  .or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--line); }
   .hint { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
   .box { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: grid; gap: 12px; }
   /* the rows ui.js mounts (the same classes as in the console's settings menu) */
@@ -100,9 +96,6 @@
       <div class="error"></div>
       <button class="primary" type="submit" data-t="create"></button>
     </form>
-    <div class="or" data-t="or"></div>
-    <button class="secondary" type="button" id="skip" style="width:100%" data-t="skip"></button>
-    <p class="hint" data-t="skipHint"></p>
   </section>
 
   <section id="login" hidden>
@@ -138,14 +131,11 @@
       loginTitle: 'Sign in',
       brokenTitle: 'Login locked', brokenSub: 'Configuration error',
       brokenLead: 'The login configuration cannot be read, so the web UI and the CDP endpoint stay locked. Fix the file, or delete it to set the login up again:',
-      accountTitle: 'Account', accountSub: 'Login and CDP API key',
+      accountTitle: 'Account', accountSub: 'Access settings',
       setupCode: 'Setup code',
-      setupCodeHint: 'Printed in the container log at startup (docker logs <container>, or docker compose logs): it shows that you run this container. Needed for either choice below.',
-      setupCodeMissing: 'Enter the setup code first.',
+      setupCodeHint: 'Use the code from the container log (docker compose logs browser) or the AUTH_SETUP_CODE you configured.',
       username: 'User name', password: 'Password', confirm: 'Repeat the password',
-      create: 'Create login', or: 'or', skip: 'Continue without a login',
-      skipHint: 'Without a login, anyone who can reach this page can use the desktop and the console. You can set a login up later in the console settings.',
-      skipConfirm: 'Use the web UI without a login? Anyone who can reach it can then use it.',
+      create: 'Create login',
       signIn: 'Sign in', mismatch: 'The two passwords do not match.',
       home: 'Back', signInFirst: 'Sign in first.',
     },
@@ -155,14 +145,11 @@
       loginTitle: '登录',
       brokenTitle: '登录已锁定', brokenSub: '配置错误',
       brokenLead: '无法读取登录配置，Web 界面和 CDP 接口保持锁定。请修复该文件，或删除它以重新设置登录：',
-      accountTitle: '账号', accountSub: '登录与 CDP API Key',
+      accountTitle: '账号', accountSub: '访问控制',
       setupCode: '设置码',
-      setupCodeHint: '容器启动时打印在容器日志中（docker logs <容器名> 或 docker compose logs），用来证明你是这个容器的运行者。下面两种选择都需要它。',
-      setupCodeMissing: '请先输入设置码。',
+      setupCodeHint: '请输入容器启动日志中的设置码（docker compose logs browser），或你配置的 AUTH_SETUP_CODE。',
       username: '用户名', password: '密码', confirm: '再次输入密码',
-      create: '创建账号', or: '或', skip: '跳过，不启用登录',
-      skipHint: '不启用登录时，任何能访问此页面的人都可以使用桌面和控制台。之后可以在控制台的设置中再设置登录。',
-      skipConfirm: '不启用登录直接使用 Web 界面？任何能访问它的人都可以使用。',
+      create: '创建账号',
       signIn: '登录', mismatch: '两次输入的密码不一致。',
       home: '返回', signInFirst: '请先登录。',
     },
@@ -243,21 +230,6 @@
     return { code: f.get('code'), username: f.get('username'), password: f.get('password') };
   });
   wire($('#login-form'), 'login', (f) => ({ username: f.get('username'), password: f.get('password') }));
-  $('#skip').addEventListener('click', async () => {
-    const code = $('#setup-code').value.trim();
-    if (!code) {
-      $('#setup-form .error').textContent = t('setupCodeMissing');
-      $('#setup-code').focus();
-      return;
-    }
-    if (!confirm(t('skipConfirm'))) return;
-    try {
-      await post('setup', { code, skip: true });
-      location.reload();
-    } catch (err) {
-      $('#setup-form .error').textContent = err.message;
-    }
-  });
 
   async function account() {
     const res = await fetch(`${BASE}api/state`, { cache: 'no-store', credentials: 'same-origin' });

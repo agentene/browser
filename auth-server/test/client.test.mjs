@@ -5,12 +5,12 @@ import { test } from 'node:test';
 
 const source = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
 
-function page(base) {
+function page(base, webLogin = true) {
   const scripts = [], requests = [], events = [];
   const sandbox = {
     URL, window: { addEventListener(name) { events.push(name); } },
     document: {
-      currentScript: { src: `${base}client.js` },
+      currentScript: { src: `${base}client.js`, dataset: { webLogin: String(webLogin) } },
       createElement() { return { remove() {} }; },
       head: { append(script) { scripts.push(script); } },
       addEventListener(name) { events.push(name); },
@@ -70,4 +70,15 @@ test('failed account-control loads report an error and can be retried', async ()
   scripts[1].onload();
   await retry;
   assert.equal(mounted, true);
+});
+
+test('an open console loads API key controls without starting session renewal', async () => {
+  const { sandbox, scripts, requests, events, client } = page('https://example.test/admin/__auth/', false);
+  assert.equal(requests.length, 0);
+  assert.equal(events.length, 0);
+  const pending = client.mount({ menu: {}, root: {}, language: 'en-US' });
+  assert.equal(scripts.length, 1);
+  sandbox.window.AgenteneAuth = { setLang() {}, mount() {} };
+  scripts[0].onload();
+  await pending;
 });

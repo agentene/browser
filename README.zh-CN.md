@@ -262,7 +262,7 @@ CDP 控制台在 **`http://localhost:8080/console/`**,由 Web HTTP/HTTPS 入口�
 
 桌面标签页使用 Chrome 图标，标题随控制台语言显示为中文的「浏览器」或英文的「Browser」。
 
-首次访问时会要求设置管理员账号(或选择跳过)—— 见[登录与 CDP API Key](#登录与-cdp-api-key)。
+默认启用 Web 登录，首次访问需要创建管理员账号。见[登录与 CDP API Key](#登录与-cdp-api-key)。
 
 ### 挂载到子路径
 
@@ -292,15 +292,15 @@ location /tools/ {
 
 ## 登录与 CDP API Key
 
-`ENABLE_AUTH=true`(默认)时,nginx 后面会运行一个小型内置鉴权服务。独立控制台和桌面侧栏共用登录页面,并通过同一份 `auth-server/client.js` 接入账号控件、语言同步和会话续期。公开接口位于 `<控制台前缀>/__auth/`:
+独立控制台与桌面侧栏共用 Web 登录。`ENABLE_AUTH=true`（默认）时，两者都要求登录。`ENABLE_AUTH=false` 时，两者都直接打开，即使 `auth.json` 中已有账号。重新启用 Web 登录后，原账号仍可使用。
 
-* **首次启动。** 完成初始化之前,访问 web UI 或 CDP 控制台(Web 端口上的 `/console/`)都会先显示初始化表单:先输入 **设置码**,再创建管理员用户名 + 密码(至少 8 个字符),或选择 **跳过,不启用登录** —— 这个选择同样会被保存,web UI 保持开放,与以前一样。设置码在每次启动时打印到容器日志里(`docker compose logs browser | grep 'setup code'`;每次启动都会换一个),所以光是第一个打开页面还不能占用这个浏览器 —— 完成初始化的人还必须能看到容器日志。脚本化初始化时可以设置 `AUTH_SETUP_CODE` 并一起发送:`POST <Web 源地址>/console/__auth/api/setup`,请求体为 `{"code": "…", "skip": true}` 或 `{"code": "…", "username": "…", "password": "…"}`。
+* **首次访问。** 启用 Web 登录且尚未配置账号时，两个页面都会要求创建管理员用户名和密码（至少 8 个字符）。旧版中选择过“跳过登录”的部署也会进入初始化。**设置码**可以从容器日志（`docker compose logs browser`）中查看。启用 Web 登录时，每次启动都会生成新的设置码，也可以通过 `AUTH_SETUP_CODE` 指定。脚本初始化可向 `POST <Web 源地址>/console/__auth/api/setup` 发送 `{"code":"…","username":"…","password":"…"}`。
 * **登录。** 启用登录后,Web 入口的所有桌面和控制台请求(页面、API、侧边栏及 WebSocket)都需要会话。未登录时，页面会就地提示输入用户名和密码（HTTP 401）。会话是 `HttpOnly`、`SameSite=Lax` 的 cookie,有效期 7 天,并会自动续期:只要还开着任一 web UI 或控制台页面(包括闲置在后台的标签页),它大约每天换一次新 cookie(只用一个定时器,每天至多一个很小的请求),所以会话要在最后一个页面关闭 6–7 天后才过期。可以同时在任意多个浏览器里登录;桌面和控制台共用 Web 会话。携带该 cookie 的跨源写请求和 WebSocket 会被拒绝(403)。同一地址 15 分钟内密码错误 10 次后,在该时间窗内返回 429。
-* **CDP API Key。** 可选。设置后,CDP API(CDP 端口上的 `/json/*`、`/devtools/*`)需要在请求头里携带它 —— `Authorization: Bearer <key>` 或 `X-API-Key: <key>` —— 否则返回 401;留空即不需要 key,CDP 端点保持开放(这是默认值,已有客户端不受影响)。会话 cookie 不能打开 CDP API。跳过登录时,API Key 就是证明浏览器归属的凭据:此时修改或移除它、或者设置登录,都需要提供当前的 key。
-* **修改。** 控制台的配置页(`/console/` 及 Selkies 页面侧边栏里的齿轮)里有 *访问控制* 一组:**登录 → 修改…**(当前密码、新用户名 + 密码;用户名和两个密码框都留空即关闭登录 —— 之前跳过的也可以在这里设置登录)、**CDP API Key → 修改…**(当前密码,然后手动输入或 *随机生成*、*复制*;留空即移除)以及 **退出登录**。修改登录账号会让其他所有会话退出。关闭 CDP 时这些控件仍然可用，也可通过账号页 `<Web 源地址>/console/__auth/` 访问。
-* **存放位置。** `/browser` 挂载下的 `/browser/settings/auth.json`(权限 0600):密码以加盐 scrypt 哈希保存,API Key 以 SHA-256 哈希保存(无法再次查看 —— 设置时请复制),外加会话密钥。容器重启或重建后依然保留,没有对应的环境变量。**忘记密码?** 删除该文件(`docker compose exec browser rm /browser/settings/auth.json`,或宿主机上的 `./browser/settings/auth.json`):下次访问会重新显示初始化表单,无需重启(表单需要容器最近一次启动时日志里的设置码)。文件存在但无法解析时,web UI 和 CDP API 会保持锁定,直到修复或删除它。
+* **CDP API Key。** 无论是否启用 Web 登录，只要设置了 Key，CDP 发现接口（`/json/*`）和每次 WebSocket 握手（`/devtools/*`）都要求携带 `Authorization: Bearer <key>` 或 `X-API-Key: <key>`。Key 缺失或错误时返回 HTTP 401，即使请求带有有效的 Web 会话 cookie。未设置 Key 时，CDP 客户端可以直接连接。
+* **访问控制。** 打开独立控制台或桌面侧栏中的齿轮。启用 Web 登录时，**登录 → 修改…** 要求输入当前密码、用户名和新密码，保存后其他会话需要重新登录。**CDP API Key → 修改…** 支持手动输入、随机生成、复制或留空移除。启用 Web 登录时，修改 Key 需要当前密码。关闭 Web 登录时，更换或移除已有 Key 需要当前 Key。账号页 `<Web 源地址>/console/__auth/` 提供相同的控件。启用 CDP 时才显示 Key 设置。
+* **存储与恢复。** 持久化挂载中的 `/browser/settings/auth.json`（权限 0600）保存密码的加盐 scrypt 哈希、API Key 的 SHA-256 哈希和会话密钥。请在设置时复制 Key。忘记密码时可删除该文件来重置访问权限，这也会移除 CDP API Key 并使所有会话失效。若启用了 Web 登录，下次访问时可使用当前容器的设置码重新初始化。文件无法读取或解析时，CDP 和已启用的 Web 登录会保持锁定，直到修复或删除该文件。
 
-`ENABLE_AUTH=false` 关闭以上全部功能:没有初始化表单、没有登录、没有 API Key —— web UI 与 CDP 端点像旧版本一样开放。`PORT_FORWARDS` 监听端口不受登录保护。
+Web 登录作用于桌面和控制台的 Web 监听端口。`PORT_FORWARDS` 转发端口独立于 Web 登录。
 
 内置登录是唯一的访问控制:Selkies 自带的 Basic Auth 和 master token 始终关闭(自 0.1.7 起)。`SELKIES_BASIC_AUTH_PASSWORD`、`SELKIES_ENABLE_BASIC_AUTH`、`SELKIES_MASTER_TOKEN` 以及 `SELKIES_EXTRA_ARGS` 里的 `--enable-basic-auth` / `--master-token` 都会被忽略 —— 原先依赖 Selkies 密码的部署,升级后会改为显示初始化表单。
 
@@ -361,8 +361,8 @@ docker compose build --build-arg CHROME_VERSION=<version>
 | `ENABLE_SELKIES` | `true` | `false` = 跳过桌面串流 + 音频，保留 HTTP/HTTPS 控制台和虚拟桌面 |
 | `ENABLE_CDP`     | `true` | `false` = 跳过 Chromium + 公共 CDP，保留 Web 配置服务(纯远程桌面容器) |
 | `CONSOLE_SUBPATH` | `/console` | 控制台及其 API、WebSocket 和共享 `__auth/` 接口的公开路径前缀;首尾斜杠可选,支持多级路径,显式为空表示站点根目录。见[挂载到子路径](#挂载到子路径) |
-| `ENABLE_AUTH`    | `true` | web UI + CDP 控制台的内置登录,以及可选的 CDP API Key,均在控制台中管理(见[登录与 CDP API Key](#登录与-cdp-api-key));`false` = 全部开放 |
-| `AUTH_SETUP_CODE` | *(空)* | 首次启动的初始化表单要求输入的设置码(至少 8 个可见字符,不含空格);空 = 每次启动随机生成一个并打印在容器日志里。脚本化初始化时可以设置它 |
+| `ENABLE_AUTH`    | `true` | 桌面与控制台要求登录。设为 `false` 时两者都可直接进入。两种模式都会校验已配置的 CDP API Key。见[登录与 CDP API Key](#登录与-cdp-api-key) |
+| `AUTH_SETUP_CODE` | *(空)* | Web 登录的初始化设置码（至少 8 个可见字符，不含空格）。启用 Web 登录时，留空会在每次启动时随机生成设置码并写入容器日志。脚本初始化时可指定此值。 |
 
 **端口**
 
@@ -373,7 +373,7 @@ docker compose build --build-arg CHROME_VERSION=<version>
 | 变量                             | 默认值                                        | 说明                                                                                                                                                             |
 | -------------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `LISTEN_ADDR` | `127.0.0.1` | 访问地址;未设置或为空均为 IPv4 回环。Compose bridge 模式控制宿主机端口绑定(容器内使用 `0.0.0.0`);host 模式与直接 `docker run` 控制 nginx 的所有监听(Web UI、CDP、`PORT_FORWARDS`)。`0.0.0.0` = 所有 IPv4 网卡;IPv6 使用不带方括号的地址 |
-| `ALLOWED_HOSTS`                  | *(空)*                                        | Web UI 与 CDP 端口接受的主机名,逗号分隔(`.example.com` / `*.example.com` = 同时包括其子域名),IP 地址和 `localhost` 始终接受;其他 `Host` 返回 421。用于保护开放的 Web UI / 控制台(跳过登录或 `ENABLE_AUTH=false`)免受 DNS rebinding —— 见[安全注意事项](#安全注意事项)。空 = 任意主机名 |
+| `ALLOWED_HOSTS`                  | *(空)*                                        | Web UI 与 CDP 端口接受的主机名,逗号分隔(`.example.com` / `*.example.com` = 同时包括其子域名),IP 地址和 `localhost` 始终接受;其他 `Host` 返回 421。用于保护开放的 Web UI / 控制台(`ENABLE_AUTH=false`)免受 DNS rebinding —— 见[安全注意事项](#安全注意事项)。空 = 任意主机名 |
 | `ENABLE_HTTPS`                   | `false`                                       | `true` = nginx 同时提供 TLS 的 Web UI;端口发布与证书配置见 [HTTPS](#https-1)                                                                                       |
 
 **额外端口转发**
@@ -659,8 +659,8 @@ node update-chrome-node.mjs --node 22        # 强制指定 Node 主版本,而�
 ## 安全注意事项
 
 * **在设置 [CDP API Key](#登录与-cdp-api-key) 之前,CDP 端点是开放的。** 没有 key 时,一次 TCP 连接即获得完整的浏览器控制权。即使设置了 key,也请只把 `9222` 发布到 localhost 或可信网络(或放在 TLS 后面:key 在请求头里传输,纯 HTTP 下是明文)。Compose 在 bridge 与 [host 网络](#host-网络compose)下都默认使用 `LISTEN_ADDR=127.0.0.1`,空值也使用此地址;只有显式选择其他地址才允许外部访问。
-* **CDP 网关的隔离 context 继承你真实的登录态。** 每个隔离客户端一开始就登录着主浏览器登录过的所有网站。这正是该功能的目的,也是风险所在:只把 CDP 端点交给你愿意托付这些账号的自动化程序。`/console/` 控制台及其 API 跟随[内置登录](#登录与-cdp-api-key)(跳过登录或 `ENABLE_AUTH=false` 时开放)。侧边栏使用同一套控制台 API 和登录会话。
-* **首次启动后请立即设置登录。** 初始化表单需要容器日志里的设置码,看不到日志的访问者无法占用这个浏览器;但在设置 key 之前 CDP API 仍是开放的。跳过登录意味着任何能访问 web UI 的人都能使用它 —— 而且借助 DNS rebinding(某个网站把自己的域名指向这个容器),该网络里任何用户打开的网页也能使用它:把 `ALLOWED_HOSTS` 设为你访问它所用的主机名即可堵住(IP 地址和 `localhost` 始终可用)。CDP API 本身不受影响(网页能发出的请求它都会拒绝:带 `Origin` 的一律拒,`Sec-Fetch-Site` 不是 `none` 的也拒,DNS rebinding 后的同源 GET 同样包括在内)。web UI 离开可信网络时请同时启用 HTTPS(纯 HTTP 会以明文传输密码和会话 cookie)。
+* **CDP 网关的隔离 context 继承你真实的登录态。** 每个隔离客户端一开始就登录着主浏览器登录过的所有网站。这正是该功能的目的,也是风险所在:只把 CDP 端点交给你愿意托付这些账号的自动化程序。`/console/` 控制台及其 API 跟随[内置登录](#登录与-cdp-api-key)(`ENABLE_AUTH=false` 时开放)。侧边栏使用同一套控制台 API 和登录会话。
+* **首次启动后请立即设置登录。** 初始化表单需要容器日志里的设置码,看不到日志的访问者无法占用这个浏览器;但在设置 key 之前 CDP API 仍是开放的。设置 `ENABLE_AUTH=false` 后，任何能访问 web UI 的人都能使用它 —— 而且借助 DNS rebinding(某个网站把自己的域名指向这个容器),该网络里任何用户打开的网页也能使用它:把 `ALLOWED_HOSTS` 设为你访问它所用的主机名即可堵住(IP 地址和 `localhost` 始终可用)。CDP API 本身不受影响(网页能发出的请求它都会拒绝:带 `Origin` 的一律拒,`Sec-Fetch-Site` 不是 `none` 的也拒,DNS rebinding 后的同源 GET 同样包括在内)。web UI 离开可信网络时请同时启用 HTTPS(纯 HTTP 会以明文传输密码和会话 cookie)。
 * **网页无法访问 CDP API。** 带 `Origin` 请求头的请求除非 `CDP_ALLOW_ORIGINS` 列出了该 origin,否则一律拒绝;`Sec-Fetch-Site` 不是 `none` 的请求(DNS rebinding 后的同源 GET 也在内)则无条件拒绝。nginx 后面没有任何东西在网页能打开的 TCP 端口上(unix socket,以及用 DevTools 管道代替 DevTools 端口),所以网页 —— 任何浏览器里的,包括容器自己的浏览器 —— 只能经由 nginx 访问这些服务。
 * **CDP 客户端只能接触 `CDP_FILE_DIRS` 里的本地文件。** 浏览器以容器用户的身份运行,否则 CDP 客户端可以借它读取该用户能读的任何文件 —— 其中包括 `/browser/settings/auth.json`(给登录会话签名的密钥) —— 还能往它能写的目录里写入新文件(在完成初始化之前写入一个新的 `auth.json` 就能占用登录)。防线有:浏览器里禁止 `file://` URL(`CHROMIUM_ALLOW_FILE_URLS=false`);网关把 CDP 命令里出现的所有路径(文件输入框、拖放、下载目录等)限制在 `CDP_FILE_DIRS` 之内;没有任何 CDP 通道能绕过网关(没有 DevTools 端口,`Target.exposeDevToolsProtocol` 被拒绝)。DevTools 窗口是这样一条通道,除非设置 `CHROMIUM_ALLOW_DEVTOOLS=false`:CDP 客户端不应接触这些文件时请设置它。只有在每个 CDP 客户端都可以读取这些文件时才放宽其他各项。即使会话被盗用,修改登录或 API Key 也需要当前密码。
 * 默认情况下 Chromium 以 `--no-sandbox` 运行(Docker 默认的 seccomp 配置禁止它所需的 user namespace —— 容器化 Chrome 的常见情况;以 root 运行,即 `RUN_USER=0` 时,则根本无法启用沙箱)。允许 user namespace 即可启用它的沙箱(`CHROMIUM_SANDBOX`,见[权限降级(`RUN_USER`)](#权限降级run_user));无论哪种情况,都请把容器当作"暴露一个浏览器"来对待,放在专用的用户/VM 里。

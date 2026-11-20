@@ -36,14 +36,14 @@ test('validation', () => {
   assert.notEqual(apiKeyProblem('ключключключ'), '');
 });
 
-test('setup with a login, sessions, password change, login off', async () => {
+test('setup requires credentials, creates sessions, and preserves the account on an empty change', async () => {
   const file = tmpFile();
   const store = new AuthStore(file);
-  assert.equal(store.setUp, false);
+  assert.equal(store.hasLogin, false);
   assert.equal(store.cdpAllowed(''), true); // no key before setup
   assert.equal(await error(() => store.setup({ username: 'admin', password: 'short' })), 400);
   await store.setup({ username: 'admin', password: 'password1' });
-  assert.equal(store.loginOn, true);
+  assert.equal(store.hasLogin, true);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.equal(await error(() => store.setup({ skip: true })), 409); // once only
   assert.equal(await store.checkLogin('admin', 'password1'), true);
@@ -73,18 +73,15 @@ test('setup with a login, sessions, password change, login off', async () => {
   assert.equal(again.username, 'boss');
   assert.equal(await again.checkLogin('boss', 'password2'), true);
 
-  store.disableLogin();
-  assert.equal(store.setUp, true);
-  assert.equal(store.loginOn, false);
-  assert.equal(store.sessionUser(session), null);
+  assert.equal(await error(() => store.setLogin('', '')), 400);
+  assert.equal(await store.checkLogin('boss', 'password2'), true);
 });
 
-test('setup skipped, API key set and removed', async () => {
+test('API key changes work before login setup and survive it', async () => {
   const file = tmpFile();
   const store = new AuthStore(file);
-  await store.setup({ skip: true });
-  assert.equal(store.setUp, true);
-  assert.equal(store.loginOn, false);
+  assert.equal(await error(() => store.setup({ skip: true })), 400);
+  assert.equal(store.hasLogin, false);
   assert.equal(await error(() => store.setApiKey('short')), 400);
   store.setApiKey('the-api-key-1');
   assert.equal(store.apiKeySet, true);
@@ -93,6 +90,10 @@ test('setup skipped, API key set and removed', async () => {
   assert.equal(store.cdpAllowed('the-api-key-1'), true);
   assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /the-api-key-1/); // hashed
   assert.equal(new AuthStore(file).cdpAllowed('the-api-key-1'), true);
+  const setup = store.setup({ username: 'admin', password: 'password1' });
+  store.setApiKey('the-api-key-2');
+  await setup;
+  assert.equal(store.cdpAllowed('the-api-key-2'), true);
   store.setApiKey('');
   assert.equal(store.apiKeySet, false);
   assert.equal(store.cdpAllowed(''), true);
@@ -105,18 +106,24 @@ test('a deleted file resets, a broken one locks', async () => {
   store.setApiKey('the-api-key-1');
   fs.rmSync(file);
   store.refresh(Date.now() + 5000);
-  assert.equal(store.setUp, false);
+  assert.equal(store.hasLogin, false);
   assert.equal(store.cdpAllowed(''), true);
 
   fs.writeFileSync(file, '{ not json');
   store.refresh(Date.now() + 10_000);
   assert.notEqual(store.broken, '');
-  assert.equal(store.setUp, false);
+  assert.equal(store.hasLogin, false);
   assert.equal(store.cdpAllowed('the-api-key-1'), false); // fail closed
   assert.equal(await error(() => store.setup({ skip: true })), 409);
+  assert.equal(await error(() => store.setApiKey('')), 409);
 
   fs.writeFileSync(file, JSON.stringify({ web: { login: true } })); // no user name
-  assert.notEqual(new AuthStore(file).broken, '');
+  const incomplete = new AuthStore(file);
+  assert.equal(incomplete.hasLogin, false);
+  await incomplete.setup({ username: 'admin', password: 'password1' });
+  assert.equal(incomplete.hasLogin, true);
+  fs.writeFileSync(file, JSON.stringify({ cdp: { apiKey: 123 } }));
+  assert.equal(new AuthStore(file).cdpAllowed(''), false);
 });
 
 test('limiter: blocks after too many failures, per address, for a window', () => {

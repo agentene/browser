@@ -7,14 +7,12 @@
 //     "session": "<secret>",        // signs the sessions; replaced on every
 //                                   // login change (= everyone signed out)
 //     "web": { "login": true, "username": "admin", "password": "scrypt$…" }
-//          | { "login": false },    // "skip login": the web UI stays open
 //     "cdp": { "apiKey": "sha256$…" }   // absent = no API key
 //   }
 //
-// No "web" entry = not set up yet: every web page shows the setup form.
-// Deleting the file resets everything (picked up within a second, no
-// restart). A file that exists but cannot be read or parsed locks the web
-// UI and the CDP endpoint (fail closed) until it is fixed or deleted.
+// Missing credentials (including legacy { "login": false }) need setup
+// when ENABLE_AUTH=true. Deleting the file resets both credentials and key.
+// An unreadable file prevents session and API key authorization.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -94,7 +92,6 @@ export class AuthStore {
     try {
       const data = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       if (!isObject(data)) throw new Error('not a JSON object');
-      if (data.web !== undefined && !this.validWeb(data.web)) throw new Error('"web" is not a valid login entry');
       this.data = data;
       this.broken = '';
     } catch (err) {
@@ -103,14 +100,9 @@ export class AuthStore {
   }
 
   fail(message) {
-    if (this.broken !== message) this.log(`${message} -> web UI and CDP endpoint locked until it is fixed or deleted`);
+    if (this.broken !== message) this.log(`${message} -> login and CDP API key checks locked until it is fixed or deleted`);
     this.broken = message;
     this.data = {};
-  }
-
-  validWeb(web) {
-    if (!isObject(web) || typeof web.login !== 'boolean') return false;
-    return !web.login || (!usernameProblem(web.username) && typeof web.password === 'string');
   }
 
   // Picks up a file edited or deleted by hand, at most once a second.
@@ -137,17 +129,19 @@ export class AuthStore {
 
   // --- what it says ------------------------------------------------------------
 
-  get setUp() { return !this.broken && isObject(this.data.web); }
-  get loginOn() { return this.setUp && this.data.web.login === true; }
-  get username() { return this.loginOn ? this.data.web.username : null; }
-  get apiKeySet() { return !this.broken && typeof this.data.cdp?.apiKey === 'string'; }
+  get hasLogin() {
+    const web = this.data.web;
+    return !usernameProblem(web?.username) && typeof web.password === 'string' && web.password.length > 0;
+  }
+  get username() { return this.hasLogin ? this.data.web.username : null; }
+  get apiKeySet() { return !this.broken && this.data.cdp?.apiKey !== undefined; }
   // per container, so two containers on one host (cookies ignore the port)
   // keep their sessions apart
   get cookieName() { return `agentene_session_${this.data.instance || 'new'}`; }
 
   // A session token's {u: user, exp}, or null.
   session(token, now = Date.now()) {
-    if (!this.loginOn) return null;
+    if (!this.hasLogin) return null;
     const s = readSession(this.data.session, token, now);
     return s?.u === this.data.web.username ? s : null;
   }
@@ -167,10 +161,11 @@ export class AuthStore {
   }
 
   async checkLogin(username, password) {
-    if (!this.loginOn) return false;
+    if (!this.hasLogin) return false;
     // always hash, so a wrong user name takes as long as a wrong password
-    const ok = await verifyPassword(String(password ?? ''), this.data.web.password);
-    return ok && username === this.data.web.username;
+    const web = this.data.web;
+    const ok = await verifyPassword(String(password ?? ''), web.password);
+    return ok && this.data.web === web && username === web.username;
   }
 
   // Whether a CDP request may pass: no key set, or the right one.
@@ -182,33 +177,26 @@ export class AuthStore {
 
   // --- changes -----------------------------------------------------------------
 
-  // First start: an admin login, or { skip: true } for none.
-  async setup(body) {
+  async setup({ username, password }) {
     if (this.broken) throw new InputError(this.broken, 409);
-    if (this.setUp) throw new InputError('already set up', 409);
-    if (body?.skip === true) {
-      this.save({ ...this.data, web: { login: false } });
-      this.log('set up without a login (skipped)');
-      return;
-    }
-    await this.setLogin(body?.username, body?.password);
+    if (this.hasLogin) throw new InputError('already set up', 409);
+    await this.setLogin(username, password);
   }
 
-  // A new user name + password (also turns the login on), with a new session
-  // secret: every other session ends.
+  // Rotate the session secret with the credentials. While scrypt runs,
+  // another request may finish setup or update the independent CDP key.
   async setLogin(username, password) {
     const problem = usernameProblem(username) || passwordProblem(password);
     if (problem) throw new InputError(problem);
-    this.save({ ...this.data, session: randomToken(), web: { login: true, username, password: await hashPassword(password) } });
+    const previous = this.data.web;
+    const hash = await hashPassword(password);
+    if (this.broken || this.data.web !== previous) throw new InputError('login configuration changed, reload the page', 409);
+    this.save({ ...this.data, session: randomToken(), web: { login: true, username, password: hash } });
     this.log(`login set for user "${username}"`);
   }
 
-  disableLogin() {
-    this.save({ ...this.data, session: randomToken(), web: { login: false } });
-    this.log('login turned off: the web UI is open');
-  }
-
   setApiKey(key) {
+    if (this.broken) throw new InputError(this.broken, 409);
     const problem = apiKeyProblem(key);
     if (problem) throw new InputError(problem);
     const { cdp, ...rest } = this.data;

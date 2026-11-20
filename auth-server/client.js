@@ -1,10 +1,9 @@
 // auth-server/client.js — shared authentication client for the standalone
 // console and the Selkies sidebar. nginx injects it into both entry pages
-// when authentication is enabled. It mounts the same account controls and
+// when web login or CDP is enabled. It mounts the same access controls and
 // keeps the session alive, including in idle background tabs.
 //
-// Served by the auth service next to its API (<console prefix>/__auth/client.js), so it
-// only loads where the built-in login is on (ENABLE_AUTH=true). The session
+// Served by the auth service next to its API (<console prefix>/__auth/client.js). The session
 // cookie is HttpOnly, so the server decides: POST api/renew hands out a fresh
 // cookie once the current one is due (store.mjs: SESSION_RENEW_AFTER_MS) and
 // says how long until the next one is — about one request per page load and
@@ -52,6 +51,7 @@
   }
 
   window.AgenteneAuthClient = { mount, setLang };
+  if (document.currentScript.dataset.webLogin === 'false') return;
 
   const RENEW = new URL('api/renew', BASE).href;
   const MAX_SLEEP_MS = 3600 * 1000;

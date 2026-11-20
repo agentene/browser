@@ -142,7 +142,7 @@ def smoke(label, stream, cdp, prefix, user, https, auth, backend="wayland", host
                 assert headers["Location"] == console_path + "/?view=settings"
             _, console_page = request(viewer, origin + console_path + "/")
             bootstrap = f'src="{auth_path}client.js"'.encode()
-            assert console_page.count(bootstrap) == (1 if auth else 0)
+            assert console_page.count(bootstrap) == int(auth or cdp)
             for asset in ["i18n.js", "settings-ui.js", "panel.js", "overlay.js"]:
                 request(viewer, origin + console_path + "/" + asset)
             _, raw = request(viewer, origin + console_path + "/api/settings")
@@ -174,7 +174,7 @@ def smoke(label, stream, cdp, prefix, user, https, auth, backend="wayland", host
                     assert manifest["name"] == manifest["short_name"] == title
                 assert f'src="{console_path}/panel.js"'.encode() in page
                 assert (f'src="{console_path}/overlay.js"'.encode() in page) == cdp
-                assert page.count(bootstrap) == (1 if auth else 0)
+                assert page.count(bootstrap) == int(auth or cdp)
                 request(viewer, origin + desktop_path + "/api/sessions")
                 websocket(origin + desktop_path + "/api/websockets", 101, cookie, origin)
                 websocket(origin + desktop_path + "/api/websockets", 403, cookie, "https://evil.example")
@@ -185,14 +185,15 @@ def smoke(label, stream, cdp, prefix, user, https, auth, backend="wayland", host
                 request(viewer, origin + desktop_path + "/", 404)
         docker("exec", name, "test", "-S", "/tmp/agentene/console.sock")
         if cdp:
-            key = {"X-API-Key": "routing-api-key"} if auth else {}
+            key = {"X-API-Key": "routing-api-key"}
+            # Use HTTPS after a secure session cookie was issued.
+            origin = endpoint(https_port, "https") if https else web
+            body = {"apiKey": "routing-api-key"}
             if auth:
-                # Use HTTPS after a secure session cookie was issued.
-                origin = endpoint(https_port, "https") if https else web
-                request(viewer, origin + auth_path + "api/apikey", method="PUT", body={
-                    "currentPassword": "routing-password", "apiKey": "routing-api-key"})
-                request(viewer, browser + "/json/version", 401)
-                request(anonymous, origin + console_path + "/", 401, headers=key)
+                body["currentPassword"] = "routing-password"
+            request(viewer, origin + auth_path + "api/apikey", method="PUT", body=body)
+            request(viewer, browser + "/json/version", 401)
+            request(anonymous, origin + console_path + "/", 401 if auth else 200, headers=key)
             _, raw = request(anonymous, browser + "/json/version", headers=key)
             assert json.loads(raw)["webSocketDebuggerUrl"].startswith(browser.replace("http:", "ws:") + "/devtools/")
             for route in [console_path + "/", console_path + "/api/settings", auth_path, auth_path + "api/setup", "/__auth/"]:
@@ -232,6 +233,7 @@ assert result.returncode != 0 and "nothing to start" in result.stdout + result.s
 smoke("defaults", True, True, None, "browser", False, True)
 smoke("root", True, True, "", "browser", False, True)
 smoke("settings-x11", True, False, "/browser", "1002:1002", False, True, backend="x11")
+smoke("open-desktop", True, False, "/browser", "browser", False, False)
 smoke("nested-tls", True, True, "tools/desk///", "browser", True, True, console_prefix="tools/admin///")
 smoke("console-tls", False, True, "/browser", "0", True, True, console_prefix="/admin")
 smoke("host", False, True, "/browser", "browser", False, False, host=True, console_prefix="/control")

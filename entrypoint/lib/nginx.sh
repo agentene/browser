@@ -272,12 +272,15 @@ $(nginx_web_entry_locations)"
             return 404;
         }"
     fi
+    if auth_service_needed; then
+        locations="${locations}
+$(nginx_auth_ui_locations)"
+    fi
     if [ "${ENABLE_AUTH}" = "true" ]; then
         locations="        # built-in login: a session for everything but the auth pages
         auth_request /.agentene-auth/web;
         error_page 401 = @agentene_login;
 ${locations}
-$(nginx_auth_ui_locations)
 $(nginx_auth_check_location web)"
     fi
     cat <<EOF
@@ -321,8 +324,8 @@ EOF
 # Common authentication bootstrap for both entry pages. Load it before the
 # page's own scripts (dashboard.html contains an inline script).
 nginx_auth_script() {
-    [ "${ENABLE_AUTH}" = "true" ] || return 0
-    printf '<script src="%s/client.js"></script>' "${AUTH_SUBPATH}"
+    auth_service_needed || return 0
+    printf '<script src="%s/client.js" data-web-login="%s"></script>' "${AUTH_SUBPATH}" "${ENABLE_AUTH}"
 }
 
 # HTML entry pages need complete, uncompressed responses for script injection.
@@ -381,17 +384,6 @@ EOF
 
 # Public CDP only. Forward the client's Host unchanged for /json/* URLs.
 nginx_cdp_server() {
-    local access="" auth_locations=""
-    if [ "${ENABLE_AUTH}" = "true" ]; then
-        access="            auth_request /.agentene-auth/cdp;
-            error_page 401 = @agentene_cdp_denied;"
-        auth_locations="$(nginx_auth_check_location cdp)
-        location @agentene_cdp_denied {
-            default_type application/json;
-            add_header WWW-Authenticate 'Bearer realm=\"CDP\"' always;
-            return 401 '{\"error\":\"CDP API key missing or wrong: send it as Authorization: Bearer <key> or X-API-Key: <key>\"}\\n';
-        }"
-    fi
     cat <<EOF
     # public CDP endpoint, via its dedicated gateway socket
     server {
@@ -400,10 +392,16 @@ nginx_cdp_server() {
         access_log /tmp/nginx/access.log combined if=\$agentene_cdp_loggable;
 $(nginx_host_guard)
         location / {
-${access}
+            auth_request /.agentene-auth/cdp;
+            error_page 401 = @agentene_cdp_denied;
             proxy_pass http://unix:${CDP_GATEWAY_SOCKET};
         }
-${auth_locations}
+$(nginx_auth_check_location cdp)
+        location @agentene_cdp_denied {
+            default_type application/json;
+            add_header WWW-Authenticate 'Bearer realm="CDP"' always;
+            return 401 '{"error":"CDP API key missing or wrong: send it as Authorization: Bearer <key> or X-API-Key: <key>"}\n';
+        }
     }
 EOF
 }
@@ -430,6 +428,9 @@ $(nginx_auth_headers)
             proxy_set_header X-Auth-Home "${CONSOLE_SUBPATH}/";
             proxy_pass http://unix:${AUTH_SOCKET}:/;
         }
+EOF
+    [ "${ENABLE_AUTH}" = "true" ] || return 0
+    cat <<EOF
         location @agentene_login {
             auth_request off;
 $(nginx_auth_headers)

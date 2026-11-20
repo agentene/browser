@@ -248,9 +248,10 @@ jobs:
             sleep 1
           done
           curl -s http://127.0.0.1:8080/browser/ | grep -c 'data-mode="setup"' >/dev/null
-          # skipped (with the setup code): the Selkies page itself
-          curl -sf -X POST -H 'Content-Type: application/json' -d '{"code":"ci-setup-code","skip":true}' http://127.0.0.1:8080/console/__auth/api/setup >/dev/null
-          curl -sf http://127.0.0.1:8080/browser/ | grep -ci '<html' >/dev/null \
+          # Creating the administrator account opens the desktop in that session.
+          J=$(mktemp)
+          curl -sf -c "$J" -H 'Content-Type: application/json' -d '{"code":"ci-setup-code","username":"admin","password":"password1"}' http://127.0.0.1:8080/console/__auth/api/setup >/dev/null
+          curl -sf -b "$J" http://127.0.0.1:8080/browser/ | grep -c 'console/panel.js' >/dev/null \
             && echo "web UI smoke test OK"
 
       - name: Smoke test — console routing and independent web listeners
@@ -260,7 +261,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name gateway-smoke -p 9223:9222 -p 8081:80 \
-            -e ENABLE_SELKIES=false -e AUTH_SETUP_CODE=ci-setup-code \
+            -e ENABLE_SELKIES=false -e ENABLE_AUTH=false \
             localhost/ci:${{ env.IMAGE_NAME }}
           trap 'docker exec gateway-smoke cat /tmp/cdp-gateway.log || true; docker logs gateway-smoke || true; docker rm -f gateway-smoke >/dev/null' EXIT
           for i in $(seq 1 60); do
@@ -269,8 +270,6 @@ jobs:
           done
           curl -sf http://127.0.0.1:9223/json/version \
             | jq -e '.webSocketDebuggerUrl | startswith("ws://127.0.0.1:9223/")' >/dev/null
-          # the console (live state below) waits for the login setup: skip it
-          curl -sf -X POST -H 'Content-Type: application/json' -d '{"code":"ci-setup-code","skip":true}' http://127.0.0.1:8081/console/__auth/api/setup >/dev/null
           # web pages cannot use the CDP API (CDP_ALLOW_ORIGINS empty): a
           # page's WebSocket / fetch carries an Origin, a cross-site <img>
           # a Sec-Fetch-Site; CDP clients and the address bar send neither
@@ -475,9 +474,11 @@ jobs:
       - name: Smoke test — built-in login and CDP API key
         run: |
           set -euo pipefail
+          auth_settings=$(docker volume create)
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name auth-smoke -p 9228:9222 -p 8084:80 \
+            -v "$auth_settings:/browser/settings" \
             -e AUTH_SETUP_CODE=ci-setup-code localhost/ci:${{ env.IMAGE_NAME }}
-          trap 'docker exec auth-smoke cat /tmp/auth-server.log /tmp/nginx/error.log || true; docker logs auth-smoke || true; docker rm -f auth-smoke >/dev/null' EXIT
+          trap 'docker exec auth-smoke cat /tmp/auth-server.log /tmp/nginx/error.log || true; docker logs auth-smoke || true; docker rm -fv auth-smoke >/dev/null; docker volume rm "$auth_settings" >/dev/null' EXIT
           W=http://127.0.0.1:8084 C=http://127.0.0.1:9228 J=$(mktemp)
           code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
           ws() { curl -s -o /dev/null -m 2 -w '%{http_code}' -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
@@ -495,9 +496,9 @@ jobs:
           # admin login (session cookie)
           [ "$(code -X POST -H 'Origin: http://evil.example' -H 'Content-Type: application/json' -d '{"code":"ci-setup-code","username":"admin","password":"password1"}' $W/console/__auth/api/setup)" = 403 ]
           [ "$(code -X POST -H 'Content-Type: application/json' -d '{"username":"admin","password":"password1"}' $W/console/__auth/api/setup)" = 403 ]
-          [ "$(code -X POST -H 'Content-Type: application/json' -d '{"code":"wrong-code","skip":true}' $W/console/__auth/api/setup)" = 403 ]
+          [ "$(code -X POST -H 'Content-Type: application/json' -d '{"code":"ci-setup-code","skip":true}' $W/console/__auth/api/setup)" = 400 ]
           json -c "$J" -X POST -d '{"code":"ci-setup-code","username":"admin","password":"password1"}' $W/console/__auth/api/setup | jq -e '.ok' >/dev/null
-          [ "$(code -X POST -H 'Content-Type: application/json' -d '{"code":"ci-setup-code","skip":true}' $W/console/__auth/api/setup)" = 409 ]
+          [ "$(code -X POST -H 'Content-Type: application/json' -d '{"code":"ci-setup-code","username":"admin","password":"password1"}' $W/console/__auth/api/setup)" = 409 ]
           # without a session: the login form; with it: Selkies + sidebar, console, WebSockets
           curl -s $W/browser/ | grep -c 'data-mode="login"' >/dev/null
           curl -sf -b "$J" $W/browser/ | grep -c 'console/panel.js' >/dev/null
@@ -542,43 +543,60 @@ jobs:
             sleep 1
           done
           [ "$(code -b "$J" $W/browser/)" = 200 ] && [ "$(code $C/json/version)" = 401 ]
-          # a new login ends the other sessions; the login off opens the web UI
+          # Changing credentials signs out other sessions. Empty credentials are refused.
           J2=$(mktemp); cp "$J" "$J2"
           json -b "$J" -c "$J" -X PUT -d '{"currentPassword":"password1","username":"boss","password":"password2"}' $W/console/__auth/api/credentials | jq -e '.ok' >/dev/null
           [ "$(code -b "$J" $W/browser/)" = 200 ] && [ "$(code -b "$J2" $W/browser/)" = 401 ]
-          json -b "$J" -X PUT -d '{"currentPassword":"password2","username":"","password":""}' $W/console/__auth/api/credentials | jq -e '.ok' >/dev/null
-          [ "$(code $W/browser/)" = 200 ] && [ "$(code $W/console/)" = 200 ] && [ "$(code $C/json/version)" = 401 ]
-          # login off: the API key is what proves ownership — changing it or
-          # setting a login needs the current one
-          [ "$(code -X PUT -H 'Content-Type: application/json' -d '{"apiKey":""}' $W/console/__auth/api/apikey)" = 403 ]
-          [ "$(code -X PUT -H 'Content-Type: application/json' -d '{"username":"mallory","password":"password3"}' $W/console/__auth/api/credentials)" = 403 ]
-          [ "$(code $C/json/version)" = 401 ]
-          json -X PUT -d '{"apiKey":"ci-key-4567","currentApiKey":"ci-key-0123"}' $W/console/__auth/api/apikey | jq -e '.ok' >/dev/null
-          [ "$(code -H 'X-API-Key: ci-key-4567' $C/json/version)" = 200 ]
-          # deleting the file starts over
-          docker exec auth-smoke rm /browser/settings/auth.json
-          sleep 2
-          curl -s $W/browser/ | grep -c 'data-mode="setup"' >/dev/null
-          [ "$(code $C/json/version)" = 200 ]
-          # ENABLE_AUTH=false: no auth service, nothing gated
-          docker rm -f auth-smoke >/dev/null
+          [ "$(code -b "$J" -X PUT -H 'Content-Type: application/json' -d '{"currentPassword":"password2","username":"","password":""}' $W/console/__auth/api/credentials)" = 400 ]
+          [ "$(code $W/browser/)" = 401 ]
+          [ "$(code $W/console/)" = 401 ]
+
+          # Recreate with the saved account and key. Both web pages open directly.
+          docker rm -fv auth-smoke >/dev/null
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name auth-smoke -p 9228:9222 -p 8084:80 -e ENABLE_AUTH=false \
-            -e ALLOWED_HOSTS=browser.example,.lan.example localhost/ci:${{ env.IMAGE_NAME }}
+            -v "$auth_settings:/browser/settings" -e ALLOWED_HOSTS=browser.example,.lan.example localhost/ci:${{ env.IMAGE_NAME }}
           for i in $(seq 1 60); do
-            curl -sf $C/json/version >/dev/null && curl -sf $W/browser/ >/dev/null && break
+            curl -sf $W/browser/ >/dev/null && break
             sleep 1
           done
-          [ "$(code $W/console/)" = 200 ] && [ "$(code $W/browser/)" = 200 ]
+          [ "$(code $W/console/)" = 200 ]
+          [ "$(code $W/browser/)" = 200 ]
+          [ "$(ws $W/console/ws)" = 101 ]
+          # Public CDP discovery and WebSocket upgrades still require the saved key.
+          ws_url=$(curl -sf -H 'X-API-Key: ci-key-0123' "$C/json/version" | jq -r '.webSocketDebuggerUrl | sub("^ws:";"http:")')
+          [ "$(code $C/json/version)" = 401 ]
+          [ "$(ws "$ws_url")" = 401 ]
+          [ "$(ws -b "$J" "$ws_url")" = 401 ]
+          [ "$(ws -H 'X-API-Key: wrong-key' "$ws_url")" = 401 ]
+          [ "$(ws -H 'Authorization: Bearer ci-key-0123' "$ws_url")" = 101 ]
+          [ "$(code -X PUT -H 'Content-Type: application/json' -d '{"apiKey":""}' $W/console/__auth/api/apikey)" = 403 ]
+          json -X PUT -d '{"apiKey":"ci-key-4567","currentApiKey":"ci-key-0123"}' $W/console/__auth/api/apikey | jq -e '.ok' >/dev/null
+          [ "$(code -H 'X-API-Key: ci-key-4567' $C/json/version)" = 200 ]
           # ALLOWED_HOSTS: IP addresses, localhost and the listed names only
           # (DNS rebinding: a site's own name pointed at the container)
           [ "$(code -H 'Host: evil.example' $W/browser/)" = 421 ]
           [ "$(code -H 'Host: evil.example:8084' $W/console/)" = 421 ]
           [ "$(code -H 'Host: evil.example:9228' $C/json/version)" = 421 ]
           [ "$(code -H 'Host: browser.example' $W/browser/)" = 200 ]
-          [ "$(code -H 'Host: Box.LAN.example:9228' $C/json/version)" = 200 ]
-          [ "$(code -H 'Host: localhost:9228' $C/json/version)" = 200 ]
+          [ "$(code -H 'Host: Box.LAN.example:9228' -H 'X-API-Key: ci-key-4567' $C/json/version)" = 200 ]
+          [ "$(code -H 'Host: localhost:9228' -H 'X-API-Key: ci-key-4567' $C/json/version)" = 200 ]
           [ "$(code -H 'Host: [::1]:8084' $W/browser/)" = 200 ]
-          docker exec auth-smoke sh -c '! pgrep -f "[a]uth-server/server.mjs"'
+          # Re-enabling the web login uses the saved credentials and the rotated key.
+          docker rm -fv auth-smoke >/dev/null
+          docker run -d -e LISTEN_ADDR=0.0.0.0 --name auth-smoke -p 9228:9222 -p 8084:80 \
+            -v "$auth_settings:/browser/settings" -e AUTH_SETUP_CODE=ci-setup-code localhost/ci:${{ env.IMAGE_NAME }}
+          for i in $(seq 1 60); do
+            [ "$(code $W/console/)" = 401 ] && break
+            sleep 1
+          done
+          curl -s $W/console/ | grep -c 'data-mode="login"' >/dev/null
+          json -d '{"username":"boss","password":"password2"}' $W/console/__auth/api/login | jq -e '.ok' >/dev/null
+          [ "$(code $C/json/version)" = 401 ]
+          [ "$(code -H 'X-API-Key: ci-key-4567' $C/json/version)" = 200 ]
+          docker exec auth-smoke rm /browser/settings/auth.json
+          sleep 2
+          curl -s $W/browser/ | grep -c 'data-mode="setup"' >/dev/null
+          [ "$(code $C/json/version)" = 200 ]
           echo "built-in login smoke test OK"
 
       - name: Smoke test — RUN_USER container survives docker restart
@@ -683,7 +701,7 @@ jobs:
           # CDP_ALLOW_BROWSER_CLOSE=true: a client's Browser.close stands in for
           # the browser closing itself (its last window)
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name ondemand-smoke -p 9226:9222 -p 8083:80 \
-            -e AUTH_SETUP_CODE=ci-setup-code \
+            -e ENABLE_AUTH=false \
             -e CDP_ALLOW_BROWSER_CLOSE=true \
             localhost/ci:${{ env.IMAGE_NAME }}
           trap 'docker exec ondemand-smoke cat /tmp/cdp-gateway.log || true; docker logs ondemand-smoke || true; docker rm -f ondemand-smoke >/dev/null' EXIT
@@ -697,8 +715,6 @@ jobs:
             curl -sf http://127.0.0.1:9226/json/list >/dev/null && break
             sleep 1
           done
-          # the console (API, live state) waits for the login setup: skip it
-          curl -sf -X POST -H 'Content-Type: application/json' -d '{"code":"ci-setup-code","skip":true}' http://127.0.0.1:8083/console/__auth/api/setup >/dev/null
           # no chromium until something asks for it; listings do not
           [ "$(state)" = stopped ]
           [ "$(curl -sf http://127.0.0.1:9226/json/list)" = "[]" ]
