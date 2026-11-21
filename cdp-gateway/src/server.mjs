@@ -1,12 +1,13 @@
-// One browser manager, with separate CDP and console Unix listeners.
+// One browser manager with dedicated Unix listeners for each public service.
 
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import {
   BROWSER_ENABLED, CDP_SOCKET_PATH, CHROME_BIN, CONSOLE_SOCKET_PATH, CONTEXTS_DIR, CONTEXTS_OVERFLOW, HIBERNATED_MAX, MAIN_FLAGS_FILE, MAX_CONTEXTS,
-  readFlags,
+  DESKTOP_WS_SOCKET, VIEWER_SOCKET, WEB_SESSION_SOCKET, readFlags,
 } from './config.mjs';
 import { contexts } from './contexts.mjs';
+import { createDesktopStreamServer } from './desktop-stream.mjs';
 import { handleCdpHttp, handleConsoleHttp } from './http.mjs';
 import { listenAll } from './listeners.mjs';
 import { mainBrowser } from './main-browser.mjs';
@@ -37,6 +38,9 @@ export async function startGateway() {
   const consoleServer = http.createServer((req, res) => { handleConsoleHttp(req, res, restart); });
   consoleServer.on('upgrade', handleConsoleUpgrade);
   const listeners = [{ server: consoleServer, path: CONSOLE_SOCKET_PATH }];
+  if (DESKTOP_WS_SOCKET) {
+    listeners.push({ server: createDesktopStreamServer(VIEWER_SOCKET, WEB_SESSION_SOCKET), path: DESKTOP_WS_SOCKET });
+  }
   if (BROWSER_ENABLED) {
     const cdpServer = http.createServer(handleCdpHttp);
     cdpServer.on('upgrade', handleCdpUpgrade);

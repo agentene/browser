@@ -260,7 +260,13 @@ config_auth() {
     AUTH_FILE="/browser/settings/auth.json"
     # The setup form's code (auth.sh makes a random one when empty).
     AUTH_SETUP_CODE="${AUTH_SETUP_CODE:-}"
+    # A protected WebSocket stays registered here until it closes or its
+    # session ends. An open desktop and console need no registration.
+    WEB_SESSION_SOCKET=""
+    DESKTOP_WS_SOCKET=""
     [ "${ENABLE_AUTH}" = "true" ] || return 0
+    WEB_SESSION_SOCKET="${AUTH_SOCKET}"
+    [ "${ENABLE_SELKIES}" = "true" ] && DESKTOP_WS_SOCKET="${SOCKET_DIR}/desktop-ws.sock"
     case "${AUTH_SETUP_CODE}" in
         *[![:graph:]]*) die "AUTH_SETUP_CODE must be printable ASCII without spaces" ;;
     esac

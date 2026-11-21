@@ -6,9 +6,10 @@ import { test } from 'node:test';
 const source = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
 
 function page(base, webLogin = true) {
-  const scripts = [], requests = [], events = [];
+  const scripts = [], requests = [], events = [], sockets = [];
   const sandbox = {
-    URL, window: { addEventListener(name) { events.push(name); } },
+    URL, window: { addEventListener(name) { events.push(name); }, location: { reloads: 0, reload() { this.reloads++; } } },
+    WebSocket: class { constructor(url) { this.url = url; sockets.push(this); } },
     document: {
       currentScript: { src: `${base}client.js`, dataset: { webLogin: String(webLogin) } },
       createElement() { return { remove() {} }; },
@@ -23,12 +24,12 @@ function page(base, webLogin = true) {
   };
   vm.createContext(sandbox);
   vm.runInContext(source, sandbox);
-  return { sandbox, scripts, requests, events, client: sandbox.window.AgenteneAuthClient };
+  return { sandbox, scripts, requests, events, sockets, client: sandbox.window.AgenteneAuthClient };
 }
 
 test('both console views share one path-aware auth bootstrap and renewal loop', async () => {
   for (const base of ['https://example.test/admin/__auth/', 'https://example.test/tools/control/__auth/', 'https://example.test/__auth/']) {
-    const { sandbox, scripts, requests, events, client } = page(base);
+    const { sandbox, scripts, requests, events, sockets, client } = page(base);
     const eventCount = events.length;
     vm.runInContext(source, sandbox); // repeated injection is harmless
     assert.equal(events.length, eventCount);
@@ -46,12 +47,30 @@ test('both console views share one path-aware auth bootstrap and renewal loop', 
     sandbox.window.AgenteneAuth = { setLang(lang) { languages.push(lang); }, mount(options) { mounts.push(options); } };
     scripts[0].onload();
     await Promise.all([pending, repeated]);
+    await new Promise(setImmediate);
+    assert.equal(sockets.length, 1);
+    assert.equal(sockets[0].url, base.replace('https:', 'wss:').replace('__auth/', 'ws/session'));
     assert.ok(languages.every((lang) => lang === 'zh-CN'));
     assert.equal(mounts[0].menu, settings.menu);
     assert.equal(mounts[0].root, settings.root);
     client.setLang('en-US');
     assert.equal(languages.at(-1), 'en-US');
   }
+});
+
+test('a lost watch rechecks an idle page and only reloads on a confirmed sign-out', async () => {
+  const { sockets, sandbox } = page('http://example.test/console/__auth/');
+  await new Promise(setImmediate);
+  sockets[0].onopen();
+  sockets[0].onclose();
+  await new Promise(setImmediate);
+  assert.equal(sandbox.window.location.reloads, 0);
+  assert.equal(sockets.length, 2);
+  sockets[1].onopen();
+  sandbox.fetch = async () => ({ status: 401 });
+  sockets[1].onclose();
+  await new Promise(setImmediate);
+  assert.equal(sandbox.window.location.reloads, 1);
 });
 
 test('failed account-control loads report an error and can be retried', async () => {
@@ -73,8 +92,9 @@ test('failed account-control loads report an error and can be retried', async ()
 });
 
 test('an open console loads API key controls without starting session renewal', async () => {
-  const { sandbox, scripts, requests, events, client } = page('https://example.test/admin/__auth/', false);
+  const { sandbox, scripts, requests, events, sockets, client } = page('https://example.test/admin/__auth/', false);
   assert.equal(requests.length, 0);
+  assert.equal(sockets.length, 0);
   assert.equal(events.length, 0);
   const pending = client.mount({ menu: {}, root: {}, language: 'en-US' });
   assert.equal(scripts.length, 1);

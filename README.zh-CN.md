@@ -16,6 +16,7 @@ docker run ─┬─ labwc       虚拟 Wayland 桌面(DISPLAY_BACKEND=x11 时�
             ├─ PulseAudio  虚拟音频
             ├─ Selkies ─── selkies.sock ─────────┐
             ├─ gateway ─┬─ console.sock ─────────┤
+            │           ├─ desktop-ws.sock ──────┤
             │           ├─ cdp-gateway.sock ─────┼─ nginx: HTTP / HTTPS / CDP
             │           └─ Chrome (CDP 管道)    │
             └─ auth ────── auth.sock ────────────┘
@@ -69,6 +70,8 @@ docker run ─┬─ labwc       虚拟 Wayland 桌面(DISPLAY_BACKEND=x11 时�
 | Xvfb / PulseAudio   | Ubuntu 软件包                | X11 显示器(`DISPLAY_BACKEND=x11`)+ 音频,供串流                  |
 
 nginx 是唯一的对外门面,且每个代理都支持 WebSocket(CDP 和 Selkies 信令都需要)。nginx 后面的服务不监听任何 TCP 端口,回环地址上也没有:Selkies、控制台、CDP 和鉴权服务分别使用 `/tmp/agentene` 下的 unix socket(`selkies.sock`、`console.sock`、`cdp-gateway.sock`、`auth.sock`),浏览器只通过管道(`--remote-debugging-pipe`)与网关说 CDP —— 浏览器根本没有 DevTools 端口。回环端口从浏览器内部是能访问到的:打开该地址的网页就能绕过 nginx 的登录和网关的检查,直接与监听者通信。
+
+启用 Web 登录时，nginx 会将桌面的 WebSocket 升级请求发送到网关的 `desktop-ws.sock`。会话失效后，网关同时关闭该观看端和 Selkies 的连接。WebRTC 模式下只有信令经过这层代理。桌面 HTTP 请求以及关闭 Web 登录时的串流都由 nginx 直接转发给 Selkies。
 
 ## 快速开始
 
@@ -295,9 +298,9 @@ location /tools/ {
 独立控制台与桌面侧栏共用 Web 登录。`ENABLE_AUTH=true`（默认）时，两者都要求登录。`ENABLE_AUTH=false` 时，两者都直接打开，即使 `auth.json` 中已有账号。重新启用 Web 登录后，原账号仍可使用。
 
 * **首次访问。** 启用 Web 登录且尚未配置账号时，两个页面都会要求创建管理员用户名和密码（至少 8 个字符）。旧版中选择过“跳过登录”的部署也会进入初始化。**设置码**可以从容器日志（`docker compose logs browser`）中查看。启用 Web 登录时，每次启动都会生成新的设置码，也可以通过 `AUTH_SETUP_CODE` 指定。脚本初始化可向 `POST <Web 源地址>/console/__auth/api/setup` 发送 `{"code":"…","username":"…","password":"…"}`。
-* **登录。** 启用登录后,Web 入口的所有桌面和控制台请求(页面、API、侧边栏及 WebSocket)都需要会话。未登录时，页面会就地提示输入用户名和密码（HTTP 401）。会话是 `HttpOnly`、`SameSite=Lax` 的 cookie,有效期 7 天,并会自动续期:只要还开着任一 web UI 或控制台页面(包括闲置在后台的标签页),它大约每天换一次新 cookie(只用一个定时器,每天至多一个很小的请求),所以会话要在最后一个页面关闭 6–7 天后才过期。可以同时在任意多个浏览器里登录;桌面和控制台共用 Web 会话。携带该 cookie 的跨源写请求和 WebSocket 会被拒绝(403)。同一地址 15 分钟内密码错误 10 次后,在该时间窗内返回 429。
+* **登录。** 启用登录后,Web 入口的所有桌面和控制台请求(页面、API、侧边栏及 WebSocket)都需要会话。未登录时，页面会就地提示输入用户名和密码（HTTP 401）。会话是 `HttpOnly`、`SameSite=Lax` 的 cookie,有效期 7 天,并会自动续期:只要还开着任一 web UI 或控制台页面(包括闲置在后台的标签页),它大约每天换一次新 cookie,所以会话要在最后一个页面关闭 6–7 天后才过期。可以同时在任意多个浏览器里登录;桌面和控制台共用 Web 会话。携带该 cookie 的跨源写请求和 WebSocket 会被拒绝(403)。同一地址 15 分钟内密码错误 10 次后,在该时间窗内返回 429。
 * **CDP API Key。** 无论是否启用 Web 登录，只要设置了 Key，CDP 发现接口（`/json/*`）和每次 WebSocket 握手（`/devtools/*`）都要求携带 `Authorization: Bearer <key>` 或 `X-API-Key: <key>`。Key 缺失或错误时返回 HTTP 401，即使请求带有有效的 Web 会话 cookie。未设置 Key 时，CDP 客户端可以直接连接。
-* **访问控制。** 打开独立控制台或桌面侧栏中的齿轮。启用 Web 登录时，**登录 → 修改…** 要求输入当前密码、用户名和新密码，保存后其他会话需要重新登录。**CDP API Key → 修改…** 支持手动输入、随机生成、复制或留空移除。启用 Web 登录时，修改 Key 需要当前密码。关闭 Web 登录时，更换或移除已有 Key 需要当前 Key。账号页 `<Web 源地址>/console/__auth/` 提供相同的控件。启用 CDP 时才显示 Key 设置。
+* **访问控制。** 打开独立控制台或桌面侧栏中的齿轮。启用 Web 登录时，**登录 → 修改…** 要求输入当前密码、用户名和新密码。保存后，当前登录会话及其标签页保持连接。其他会话的 Selkies 视频、音频和输入连接会立即断开，已打开的桌面、控制台和账号页会在原地址显示登录表单。**CDP API Key → 修改…** 支持手动输入、随机生成、复制或留空移除。启用 Web 登录时，修改 Key 需要当前密码。关闭 Web 登录时，更换或移除已有 Key 需要当前 Key。账号页 `<Web 源地址>/console/__auth/` 提供相同的控件。启用 CDP 时才显示 Key 设置。
 * **存储与恢复。** 持久化挂载中的 `/browser/settings/auth.json`（权限 0600）保存密码的加盐 scrypt 哈希、API Key 的 SHA-256 哈希和会话密钥。请在设置时复制 Key。忘记密码时可删除该文件来重置访问权限，这也会移除 CDP API Key 并使所有会话失效。若启用了 Web 登录，下次访问时可使用当前容器的设置码重新初始化。文件无法读取或解析时，CDP 和已启用的 Web 登录会保持锁定，直到修复或删除该文件。
 
 Web 登录作用于桌面和控制台的 Web 监听端口。`PORT_FORWARDS` 转发端口独立于 Web 登录。

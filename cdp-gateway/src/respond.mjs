@@ -1,6 +1,12 @@
 // HTTP response helpers.
 
+import { STATUS_CODES } from 'node:http';
 import { PUBLIC_FALLBACK } from './config.mjs';
+
+export function refuseUpgrade(socket, status) {
+  if (socket.destroyed || socket.writableEnded) return;
+  socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+}
 
 // The public host:port the client dialed (nginx passes the original Host through).
 export function publicHost(req) {

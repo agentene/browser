@@ -1,6 +1,7 @@
 // Unit tests for the hashing, session and header helpers (node --test).
 
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { test } from 'node:test';
 import {
   apiKeyFrom, hashApiKey, hashPassword, parseCookies, safeEqual, signSession, verifyApiKey, verifyPassword,
@@ -31,7 +32,10 @@ test('sessions: signed, bound to the secret, expire', () => {
   const now = 1_000_000;
   const token = signSession('s1', 'admin', 1000, now);
   assert.equal(verifySession('s1', token, now + 999), 'admin');
-  assert.deepEqual(readSession('s1', token, now), { u: 'admin', exp: now + 1000 });
+  const { sid } = readSession('s1', token, now);
+  assert.ok(sid);
+  assert.deepEqual(readSession('s1', token, now), { u: 'admin', exp: now + 1000, sid });
+  assert.notEqual(signSession('s1', 'admin', 1000, now), token); // two logins in the same millisecond
   assert.equal(readSession('s1', token, now + 1000), null);
   assert.equal(verifySession('s1', token, now + 1000), null); // expired
   assert.equal(verifySession('s2', token, now), null); // other secret
@@ -41,6 +45,16 @@ test('sessions: signed, bound to the secret, expire', () => {
   assert.equal(verifySession('s1', `${payload}.`, now), null);
   assert.equal(verifySession('s1', 'nonsense', now), null);
   assert.equal(verifySession('', token, now), null);
+});
+
+test('cookies issued before session ids keep one identity through renewal', () => {
+  const payload = Buffer.from(JSON.stringify({ u: 'admin', exp: 5000 })).toString('base64url');
+  const token = payload + '.' + createHmac('sha256', 's1').update(payload).digest('base64url');
+  const session = readSession('s1', token, 1000);
+  assert.ok(session.sid);
+  assert.equal(readSession('s1', token, 2000).sid, session.sid);
+  const renewed = signSession('s1', 'admin', 5000, 3000, session.sid);
+  assert.equal(readSession('s1', renewed, 4000).sid, session.sid);
 });
 
 test('cookies and API key headers', () => {

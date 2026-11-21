@@ -44,12 +44,14 @@
 // nginx maps that public prefix to the internal /console/ routes below.
 //
 // The modules, in src/:
-//   server.mjs          startup, dedicated CDP and console HTTP servers
-//   listeners.mjs       bind both Unix sockets, roll back failures, close connections
+//   server.mjs          startup, dedicated CDP, console and desktop listeners
+//   listeners.mjs       bind Unix sockets, roll back failures, close connections
 //   shutdown.mjs        orderly exit for signals and console container restart
 //   http.mjs            HTTP dispatch -> routes-json.mjs (/json/*),
 //                       routes-console.mjs (/console/*), respond.mjs
 //   upgrade.mjs         WebSocket dispatch -> mux.mjs, relay.mjs, console-live.mjs
+//   desktop-stream.mjs  relay protected desktop WebSockets to stock Selkies
+//   web-session.mjs     register a live web connection with the auth service
 //   language.mjs        per-request/connection Accept-Language for Auto
 //   cdp-origin.mjs      who may use the CDP API from a web page (CDP_ALLOW_ORIGINS)
 //   mux.mjs             per-connection CDP multiplexer (main <-> context routing)

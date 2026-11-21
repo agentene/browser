@@ -6,6 +6,7 @@
 <meta name="robots" content="noindex">
 <link rel="icon" href="data:,">
 <title>Browser</title>
+{{CLIENT}}
 <style>
   :root {
     --bg: #f6f7f9; --card: #ffffff; --text: #1d2330; --muted: #667085;
@@ -188,7 +189,7 @@
     $('#setup-lead').textContent = t('setupLead');
     for (const node of document.querySelectorAll('[data-t]')) node.textContent = t(node.dataset.t);
     for (const b of document.querySelectorAll('[data-lang]')) b.setAttribute('aria-pressed', String(b.dataset.lang === lang));
-    window.AgenteneAuth?.setLang(lang);
+    window.AgenteneAuthClient?.setLang(lang);
   }
   for (const b of document.querySelectorAll('[data-lang]')) b.addEventListener('click', () => setLang(b.dataset.lang, true));
 
@@ -239,13 +240,8 @@
       $('#account .error').textContent = state.broken || t('signInFirst');
       return;
     }
-    const script = document.createElement('script');
-    script.src = `${BASE}ui.js`;
-    script.onload = () => {
-      window.AgenteneAuth.setLang(lang);
-      window.AgenteneAuth.mount({ menu: $('#account-box'), root: document.body, onError: (err) => { $('#account .error').textContent = err ? err.message : ''; } });
-    };
-    document.head.append(script);
+    window.AgenteneAuthClient.mount({ language: lang, menu: $('#account-box'), root: document.body,
+      onError: (err) => { $('#account .error').textContent = err ? err.message : ''; } });
   }
 
   if (MODE === 'reload') location.reload();

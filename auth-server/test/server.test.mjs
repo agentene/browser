@@ -8,8 +8,8 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { hashApiKey } from '../src/secrets.mjs';
-import { AuthStore } from '../src/store.mjs';
+import { hashApiKey, signSession } from '../src/secrets.mjs';
+import { AuthStore, SESSION_RENEW_AFTER_MS, SESSION_TTL_MS } from '../src/store.mjs';
 
 const SERVER = path.resolve(import.meta.dirname, '../server.mjs');
 const CODE = 'test-setup-code';
@@ -58,6 +58,40 @@ async function service(t, { webLogin = true, seed } = {}) {
   }
   throw new Error('auth server did not start');
 }
+
+test('credential changes end every other live session and retain the editor across renewals', { timeout: 8000 }, async (t) => {
+  const credentials = { username: 'admin', password: 'password1' };
+  let editor;
+  const { get, api, socket } = await service(t, { async seed(file) {
+    const store = new AuthStore(file);
+    await store.setup(credentials);
+    const old = Date.now() - SESSION_RENEW_AFTER_MS - 1000;
+    editor = { Cookie: store.cookieName + '=' + signSession(store.data.session, 'admin', SESSION_TTL_MS, old) };
+  } });
+  const cookie = (response) => ({ Cookie: response.headers['set-cookie'][0].split(';')[0] });
+  const viewer = cookie(await api('POST', 'login', credentials));
+  const watch = (headers) => new Promise((resolve, reject) => {
+    http.get({ socketPath: socket, path: '/api/watch', headers, agent: false }, (res) => {
+      res.resume();
+      resolve(res);
+    }).on('error', reject);
+  });
+  const [kept, desktop, consolePage] = await Promise.all([watch(editor), watch(viewer), watch(viewer)]);
+  assert.ok([kept, desktop, consolePage].every(res => res.statusCode === 200));
+  const renewed = cookie(await api('POST', 'renew', {}, editor));
+  const change = { username: 'admin', currentPassword: credentials.password, password: 'password2' };
+  assert.equal((await api('PUT', 'credentials', { ...change, currentPassword: 'wrong' }, renewed)).status, 403);
+  assert.equal((await api('PUT', 'apikey', { apiKey: 'test-api-key', currentPassword: credentials.password }, renewed)).status, 200);
+  assert.equal(desktop.readableEnded, false);
+  const disconnected = Promise.all([once(desktop, 'end'), once(consolePage, 'end')]);
+  const saved = cookie(await api('PUT', 'credentials', change, renewed));
+  await disconnected;
+  assert.equal((await get('/api/watch', viewer)).status, 401);
+  assert.equal((await get('/check/web', renewed)).status, 401);
+  assert.equal((await get('/check/web', saved)).status, 204);
+  assert.equal(kept.readableEnded, false);
+  kept.destroy();
+});
 
 // A raw request target, as a client could send it past nginx.
 function rawStatus(socketPath, target) {

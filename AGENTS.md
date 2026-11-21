@@ -54,7 +54,7 @@ for f in cdp-gateway/gateway.mjs cdp-gateway/src/*.mjs cdp-gateway/panel.js cdp-
 npm ci --prefix cdp-gateway && npm test --prefix cdp-gateway   # gateway unit tests
 for f in auth-server/server.mjs auth-server/src/*.mjs auth-server/ui.js auth-server/client.js; do node --check "$f"; done
 npm test --prefix auth-server                                  # auth server unit tests (no deps)
-python3 -m py_compile entrypoint/helpers/*.py .github/tests/*.py
+python3 -m py_compile entrypoint/helpers/*.py patches/*.py .github/tests/*.py
 python3 .github/tests/compose-paths.py                         # unset/empty/override forwarding
 python3 .github/tests/compose-ports.py                         # bridge publishing and host listeners
 python3 .github/tests/listen-address.py                        # default, empty, IPv4 and IPv6 addresses
@@ -185,8 +185,16 @@ node update-chrome-node.mjs --node 22        # force the Node major
   a broken pair fails fast, never gets silently replaced.
 * **Built-in login (`ENABLE_AUTH`).** nginx stays the only enforcement
   point. With web login enabled, desktop and console requests go through
-  `auth_request` to the auth service's `check/web`. The CDP listener always
-  uses `check/cdp`. On a web 401 nginx serves the auth service's page in place
+  `auth_request` to the auth service's `check/web`. With both login and
+  Selkies enabled, nginx sends desktop upgrades to the gateway's
+  `desktop-ws.sock`. The gateway registers the viewer on `auth.sock` before
+  upgrading on `selkies.sock`. Revocation sends a WebSocket Close to both
+  peers so stock Selkies tears down the viewer's WebRTC media and input too.
+  Desktop HTTP and Selkies' internal signaling peer use `selkies.sock`
+  directly. Console WebSockets share the same session watch. The page's idle
+  `/console/ws/session` connection works with the sidebar closed and with CDP
+  disabled. The CDP listener always uses `check/cdp`. On a web 401 nginx
+  serves the auth service's page in place
   (no redirects); a CDP 401 is JSON. Public account routes live only at
   the web listener's `<CONSOLE_SUBPATH>/__auth/`. Its own
   locations are exempt (`auth_request off`). The CDP API stays open while no
@@ -262,7 +270,7 @@ supervised on `console.sock`, serves the console settings and restart action,
 and refuses browser operations. Neither the CDP socket nor its public listener
 is opened in that mode. The web HTTP listener (and HTTPS when enabled) always
 serves `CONSOLE_SUBPATH` (default `/console`), including with Selkies disabled. The gateway uses distinct
-HTTP and WebSocket handlers for its two sockets; never select a handler from a
+HTTP and WebSocket handlers for its sockets; never select a handler from a
 request header. nginx maps the public console prefix to the socket's fixed
 internal `/console/`; internal probes and stop hooks use that socket path.
 `BROWSER_SUBPATH` controls only the desktop (default `/browser`). Both prefixes share validation,

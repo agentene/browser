@@ -15,6 +15,7 @@
 //   GET  /client.js       shared account-controls bootstrap and session renewal
 //                         (injected by nginx into both console interfaces)
 //   GET  /api/state       {setUp, login, authorized, username, apiKey, cdp}
+//   GET  /api/watch       stays open on auth.sock while a web session is valid
 //   POST /api/setup       {code, username, password}
 //                         (first start; code: the setup code the entrypoint
 //                         prints in the container log, AUTH_SETUP_CODE)
@@ -37,6 +38,7 @@ import { fileURLToPath } from 'node:url';
 import { Limiter } from './src/limiter.mjs';
 import { apiKeyFrom, parseCookies, randomToken, safeEqual } from './src/secrets.mjs';
 import { AuthStore, InputError, SESSION_RENEW_AFTER_MS, SESSION_TTL_MS } from './src/store.mjs';
+import { extendWatches, revokeOtherSessions, watchSession } from './src/session-watches.mjs';
 
 const env = process.env;
 // A unix socket, not a loopback port: a page in the browser can open any
@@ -140,7 +142,9 @@ function pathHeader(req, name, fallback) {
 // The page in a mode, with its API base (nginx: X-Auth-Base) and the page
 // it links back to (X-Auth-Home: the configured console entry path).
 function page(req, res, mode, status) {
-  const html = PAGE.replace('{{BASE}}', pathHeader(req, 'x-auth-base', '/__auth/'))
+  const base = pathHeader(req, 'x-auth-base', '/__auth/');
+  const client = mode === 'account' ? `<script src="${base}client.js" data-web-login="${WEB_LOGIN}"></script>` : '';
+  const html = PAGE.replace('{{CLIENT}}', client).replace('{{BASE}}', base)
     .replace('{{HOME}}', pathHeader(req, 'x-auth-home', '/'))
     .replace('{{MODE}}', mode).replace('{{CDP}}', String(CDP));
   send(res, status, html, { 'Content-Type': 'text/html; charset=UTF-8' });
@@ -169,6 +173,12 @@ function requirePassword(req, password) {
 
 async function api(req, res, name) {
   if (name === 'state' && req.method === 'GET') return send(res, 200, state(req));
+  if (name === 'watch' && req.method === 'GET' && WEB_LOGIN) {
+    if (!sameOrigin(req)) return send(res, 403);
+    const session = sessionOf(req);
+    if (!session) return send(res, 401);
+    return watchSession(session, res);
+  }
   if (!['POST', 'PUT'].includes(req.method)) return send(res, 405, { error: 'method not allowed' });
   if (!sameOrigin(req)) return send(res, 403, { error: 'cross-origin request' });
   if (!WEB_LOGIN && name !== 'apikey' && name !== 'renew') {
@@ -206,16 +216,22 @@ async function api(req, res, name) {
     if (!session) return send(res, 401, { error: 'sign in first' });
     const renewIn = AuthStore.renewIn(session);
     if (renewIn > 0) return send(res, 200, { renewIn });
-    return send(res, 200, { renewIn: SESSION_RENEW_AFTER_MS }, { 'Set-Cookie': sessionCookie(req, store.newSession()) });
+    const token = store.newSession(session.sid);
+    extendWatches(store.session(token));
+    return send(res, 200, { renewIn: SESSION_RENEW_AFTER_MS }, { 'Set-Cookie': sessionCookie(req, token) });
   }
 
   if (store.broken) return send(res, 409, { error: store.broken });
-  if (!authorized(req)) return send(res, 401, { error: 'sign in first' });
+  const session = WEB_LOGIN ? sessionOf(req) : null;
+  if (WEB_LOGIN && !session) return send(res, 401, { error: 'sign in first' });
 
   if (name === 'credentials' && req.method === 'PUT') {
     await requirePassword(req, body.currentPassword);
     await store.setLogin(body.username, body.password);
-    return send(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, store.newSession()) });
+    const token = store.newSession(session.sid);
+    extendWatches(store.session(token));
+    revokeOtherSessions(session.sid);
+    return send(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, token) });
   }
   if (name === 'apikey' && req.method === 'PUT') {
     if (WEB_LOGIN) await requirePassword(req, body.currentPassword);
@@ -227,7 +243,7 @@ async function api(req, res, name) {
 }
 
 async function route(req, res) {
-  store.refresh();
+  if (store.refresh()) revokeOtherSessions();
   // like the CDP gateway (respond.mjs: requestPath): only request targets
   // nginx and the WHATWG URL parser read alike (not //, which the parser
   // reads as a host; no backslash, no whitespace)
@@ -282,4 +298,7 @@ server.listen(SOCKET, () => {
   const cdp = store.broken ? 'locked' : store.apiKeySet ? 'key required' : 'open';
   log(`listening on ${SOCKET}; ${FILE}: ${web}; CDP ${cdp}`);
 });
-for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => server.close(() => process.exit(0)));
+for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
+  server.close(() => process.exit(0));
+  revokeOtherSessions();
+});

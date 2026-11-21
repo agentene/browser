@@ -3,9 +3,9 @@
 #
 # One nginx instance serves the web HTTP/HTTPS listeners and the public CDP
 # port. CONSOLE_SUBPATH goes to CONSOLE_SOCKET; the desktop under
-# BROWSER_SUBPATH goes to SELKIES_SOCKET when enabled. The CDP listener
-# goes only to CDP_GATEWAY_SOCKET. The gateway shares browser state between
-# its two Unix listeners; neither exposes an internal TCP port.
+# BROWSER_SUBPATH goes to SELKIES_SOCKET, via DESKTOP_WS_SOCKET for protected
+# desktop upgrades. The CDP listener goes only to CDP_GATEWAY_SOCKET. The
+# gateway shares browser state between its CDP and console Unix listeners.
 # Web pages and console operations use the login session (check/web), while
 # CDP uses the API key (check/cdp). Account endpoints are under the console
 # prefix's /__auth/ on the web listeners.
@@ -218,6 +218,12 @@ http {
         default upgrade;
         ''      close;
     }
+    # Desktop HTTP goes directly to Selkies. With web login enabled its
+    # WebSockets go through the gateway so a revoked session can be closed.
+    map \$http_upgrade \$agentene_desktop_upstream {
+        ''      unix:${SELKIES_SOCKET};
+        default unix:${DESKTOP_WS_SOCKET:-${SELKIES_SOCKET}};
+    }
 ${host_map}
 
     # proxy defaults inherited by every server block below
@@ -249,7 +255,7 @@ nginx_web_servers() {
     if [ "${ENABLE_SELKIES}" = "true" ]; then
         locations="${locations}
         location ${BROWSER_SUBPATH}/ {
-            proxy_pass http://unix:${SELKIES_SOCKET};
+            proxy_pass http://\$agentene_desktop_upstream;
         }
 $(nginx_web_entry_locations)"
         if [ -n "${BROWSER_SUBPATH}" ]; then
@@ -420,6 +426,8 @@ EOF
 # Public account pages and APIs belong exclusively to the web listeners.
 nginx_auth_ui_locations() {
     cat <<EOF
+        # Stream owners register over the auth service's Unix socket.
+        location = ${AUTH_SUBPATH}/api/watch { return 404; }
         location ${AUTH_SUBPATH}/ {
             auth_request off;
             absolute_redirect off;

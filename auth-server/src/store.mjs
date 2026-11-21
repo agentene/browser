@@ -105,11 +105,15 @@ export class AuthStore {
     this.data = {};
   }
 
-  // Picks up a file edited or deleted by hand, at most once a second.
+  // Picks up manual edits at most once a second. Report when the cookies
+  // used by live connections have lost their signing key, name or user.
   refresh(now = Date.now()) {
-    if (now - this.checked < RELOAD_EVERY_MS) return;
+    if (now - this.checked < RELOAD_EVERY_MS) return false;
     this.checked = now;
+    const { session, instance } = this.data;
+    const username = this.username;
     this.load();
+    return session !== this.data.session || instance !== this.data.instance || username !== this.username;
   }
 
   save(next) {
@@ -139,7 +143,7 @@ export class AuthStore {
   // keep their sessions apart
   get cookieName() { return `agentene_session_${this.data.instance || 'new'}`; }
 
-  // A session token's {u: user, exp}, or null.
+  // A session token's {u: user, exp, sid}, or null.
   session(token, now = Date.now()) {
     if (!this.hasLogin) return null;
     const s = readSession(this.data.session, token, now);
@@ -156,8 +160,8 @@ export class AuthStore {
     return session.exp - SESSION_TTL_MS + SESSION_RENEW_AFTER_MS - now;
   }
 
-  newSession() {
-    return signSession(this.data.session, this.data.web.username, SESSION_TTL_MS);
+  newSession(sid) {
+    return signSession(this.data.session, this.data.web.username, SESSION_TTL_MS, Date.now(), sid);
   }
 
   async checkLogin(username, password) {

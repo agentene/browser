@@ -80,7 +80,7 @@ jobs:
           node --check update-chrome-node.mjs
           for f in cdp-gateway/gateway.mjs cdp-gateway/src/*.mjs cdp-gateway/panel.js cdp-gateway/overlay.js cdp-gateway/settings-ui.js cdp-gateway/i18n.js; do node --check "$f"; done
           for f in auth-server/server.mjs auth-server/src/*.mjs auth-server/ui.js auth-server/client.js; do node --check "$f"; done
-          python3 -m py_compile entrypoint/helpers/*.py
+          python3 -m py_compile entrypoint/helpers/*.py patches/*.py
           python3 -m py_compile .github/tests/*.py
 
       - name: CDP gateway unit tests
@@ -551,6 +551,8 @@ jobs:
           [ "$(code $W/browser/)" = 401 ]
           [ "$(code $W/console/)" = 401 ]
 
+          docker exec -i auth-smoke node --input-type=module - boss password2 websockets < .github/tests/web-session-revocation.mjs
+
           # Recreate with the saved account and key. Both web pages open directly.
           docker rm -fv auth-smoke >/dev/null
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name auth-smoke -p 9228:9222 -p 8084:80 -e ENABLE_AUTH=false \
@@ -584,13 +586,16 @@ jobs:
           # Re-enabling the web login uses the saved credentials and the rotated key.
           docker rm -fv auth-smoke >/dev/null
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name auth-smoke -p 9228:9222 -p 8084:80 \
-            -v "$auth_settings:/browser/settings" -e AUTH_SETUP_CODE=ci-setup-code localhost/ci:${{ env.IMAGE_NAME }}
+            -v "$RUNNER_TEMP/context-hibernation/node_modules:/test-deps/node_modules:ro" \
+            -v "$auth_settings:/browser/settings" -e AUTH_SETUP_CODE=ci-setup-code -e SELKIES_EXTRA_ARGS=--mode=webrtc localhost/ci:${{ env.IMAGE_NAME }}
           for i in $(seq 1 60); do
             [ "$(code $W/console/)" = 401 ] && break
             sleep 1
           done
           curl -s $W/console/ | grep -c 'data-mode="login"' >/dev/null
           json -d '{"username":"boss","password":"password2"}' $W/console/__auth/api/login | jq -e '.ok' >/dev/null
+          docker exec -i auth-smoke node --input-type=module - boss password2 webrtc < .github/tests/web-session-revocation.mjs
+          docker exec -i auth-smoke node --input-type=module - boss password2 < .github/tests/webrtc-revocation.mjs
           [ "$(code $C/json/version)" = 401 ]
           [ "$(code -H 'X-API-Key: ci-key-4567' $C/json/version)" = 200 ]
           docker exec auth-smoke rm /browser/settings/auth.json

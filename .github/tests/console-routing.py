@@ -184,6 +184,10 @@ def smoke(label, stream, cdp, prefix, user, https, auth, backend="wayland", host
             else:
                 request(viewer, origin + desktop_path + "/", 404)
         docker("exec", name, "test", "-S", "/tmp/agentene/console.sock")
+        if stream and auth:
+            docker("exec", name, "test", "-S", "/tmp/agentene/desktop-ws.sock")
+        else:
+            docker("exec", name, "test", "!", "-S", "/tmp/agentene/desktop-ws.sock")
         if cdp:
             key = {"X-API-Key": "routing-api-key"}
             # Use HTTPS after a secure session cookie was issued.

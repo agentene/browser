@@ -4,40 +4,38 @@
 //                           the client uses the default context
 //   /devtools/page/<id>     a relay to the browser owning the target (relay.mjs)
 //   /console/ws             the console's live state (console-live.mjs)
+//   /console/ws/session     idle connection for web session notifications
 //   /console/overlay        the clients' input, for the Selkies page's
 //                           overlay (input-overlay.mjs; CDP_INPUT_OVERLAY)
 // The CDP ones get their upstream — a connection on a browser's pipe
 // (pipe.mjs) — before the handshake is answered, so a target that does not
 // exist is a 404, as on chromium's own DevTools port.
 
-import http from 'node:http';
 import { WebSocketServer } from 'ws';
 import { targetAddress } from './browsers.mjs';
 import { cdpOriginDenied } from './cdp-origin.mjs';
-import { OVERLAY_AVAILABLE, WS_OPTIONS } from './config.mjs';
+import { OVERLAY_AVAILABLE, WEB_SESSION_SOCKET, WS_OPTIONS } from './config.mjs';
 import { consoleDenied, consoleOriginDenied } from './console-auth.mjs';
 import { subscribe } from './console-live.mjs';
 import { subscribeOverlay } from './input-overlay.mjs';
 import { mainBrowser } from './main-browser.mjs';
 import { Mux } from './mux.mjs';
 import { relay } from './relay.mjs';
-import { requestPath } from './respond.mjs';
+import { refuseUpgrade, requestPath } from './respond.mjs';
 import { log } from './util.mjs';
 import { withRequestLanguage } from './language.mjs';
+import { watchWebSession } from './web-session.mjs';
 
 const wss = new WebSocketServer({ noServer: true, ...WS_OPTIONS });
 // the console's WebSockets, the only ones the web UI port may open
-const CONSOLE_SOCKETS = new Set(['/console/ws', '/console/overlay']);
+const CONSOLE_SOCKETS = new Map([['/console/ws', 'console']]);
+if (OVERLAY_AVAILABLE) CONSOLE_SOCKETS.set('/console/overlay', 'overlay');
+if (WEB_SESSION_SOCKET) CONSOLE_SOCKETS.set('/console/ws/session', 'session');
 
 // nginx names the client; a request on the gateway's socket without it is
 // a local one (the entrypoint's)
 function clientAddress(req) {
   return req.headers['x-real-ip'] || 'local';
-}
-
-function refuse(socket, status) {
-  if (socket.destroyed) return;
-  socket.end(`HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
 }
 
 // What the upgrade connects to, or the HTTP status to refuse it with.
@@ -70,14 +68,16 @@ async function resolveCdp(req, p) {
   return { refuse: 404 };
 }
 
-async function resolveConsole(req, p) {
-  if (CONSOLE_SOCKETS.has(p)) {
-    if (p === '/console/overlay' && !OVERLAY_AVAILABLE) return { refuse: 404 };
-    const denied = (await consoleDenied(req)) ?? consoleOriginDenied(req);
-    if (denied) return { refuse: denied[0] };
-    return { kind: p === '/console/ws' ? 'console' : 'overlay' };
+async function resolveConsole(req, p, socket) {
+  const kind = CONSOLE_SOCKETS.get(p);
+  if (!kind) return { refuse: 404 };
+  const denied = (await consoleDenied(req)) ?? consoleOriginDenied(req);
+  if (denied) return { refuse: denied[0] };
+  if (WEB_SESSION_SOCKET && req.headers['x-real-ip']) {
+    const status = await watchWebSession(WEB_SESSION_SOCKET, req, socket, () => socket.destroy());
+    if (status !== 200) return { refuse: status };
   }
-  return { refuse: 404 };
+  return { kind };
 }
 
 export function handleCdpUpgrade(req, socket, head) {
@@ -98,13 +98,13 @@ async function upgrade(req, socket, head, resolveTarget) {
   const p = requestPath(req);
   let target;
   try {
-    target = p === null ? { refuse: 400 } : await resolveTarget(req, p);
+    target = p === null ? { refuse: 400 } : await resolveTarget(req, p, socket);
   } catch (err) {
     log(`upgrade ${p}: ${err.message}`);
     target = { refuse: 502 };
   }
   if (target.refuse) {
-    refuse(socket, target.refuse);
+    refuseUpgrade(socket, target.refuse);
     return;
   }
   if (socket.destroyed) {
@@ -121,6 +121,7 @@ async function upgrade(req, socket, head, resolveTarget) {
     if (target.kind === 'browser') new Mux(client, clientAddress(req), target.upstream);
     else if (target.kind === 'console') subscribe(client);
     else if (target.kind === 'overlay') subscribeOverlay(client);
+    else if (target.kind === 'session') client.on('error', () => { /* close follows */ });
     else relay(client, target.upstream);
   });
 }

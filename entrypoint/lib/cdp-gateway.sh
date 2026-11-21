@@ -12,8 +12,8 @@
 # main browser: it starts it from CHROMIUM_MAIN_FLAGS_FILE on demand and outlives it, so the
 # browser closing or crashing does not stop the container. It is the only
 # way to the browsers: they speak CDP on a pipe to it (no DevTools port),
-# Its console listens on CONSOLE_SOCKET, and CDP on CDP_GATEWAY_SOCKET when
-# enabled. nginx fronts each separately; neither listens on TCP.
+# Its console listens on CONSOLE_SOCKET, CDP on CDP_GATEWAY_SOCKET and
+# protected desktop WebSockets on DESKTOP_WS_SOCKET when enabled.
 
 cdp_gateway_start() {
     local flags_file=""
@@ -45,11 +45,13 @@ cdp_gateway_start() {
 
     local endpoints="console=${CONSOLE_SOCKET}"
     [ "${ENABLE_CDP}" = "true" ] && endpoints="${endpoints} CDP=${CDP_GATEWAY_SOCKET}"
+    [ -n "${DESKTOP_WS_SOCKET}" ] && endpoints="${endpoints} desktop WebSockets=${DESKTOP_WS_SOCKET}"
     log "starting CDP gateway on ${endpoints} (main browser on demand, max ${CDP_CONTEXTS_MAX} running contexts, overflow=${CDP_CONTEXTS_OVERFLOW}, max ${CDP_CONTEXTS_HIBERNATED_MAX} sleepers, desktop=${DISPLAY_BACKEND}, data in ${CDP_CONTEXTS_DIR}, web page origins allowed: ${CDP_ALLOW_ORIGINS:-none}, client Browser.close reaches the browser: ${CDP_ALLOW_BROWSER_CLOSE}, local files clients may name: ${CDP_FILE_DIRS}, input overlay: ${CDP_INPUT_OVERLAY})"
     start_service /tmp/cdp-gateway.log \
         env CHROME_BIN="${CHROME_BIN:-}" CHROMIUM_USER_DATA_DIR="${CHROMIUM_USER_DATA_DIR}" \
         CDP_PORT="${CDP_PORT}" CDP_GATEWAY_SOCKET="${CDP_GATEWAY_SOCKET}" \
-        CONSOLE_SOCKET="${CONSOLE_SOCKET}" \
+        CONSOLE_SOCKET="${CONSOLE_SOCKET}" WEB_SESSION_SOCKET="${WEB_SESSION_SOCKET}" \
+        DESKTOP_WS_SOCKET="${DESKTOP_WS_SOCKET}" \
         CDP_CONSOLE_ACTIONS="${CDP_CONSOLE_ACTIONS}" \
         CDP_CONSOLE_RESTART="${CDP_CONSOLE_RESTART}" \
         CDP_CONTEXTS_DIR="${CDP_CONTEXTS_DIR}" \

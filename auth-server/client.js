@@ -1,21 +1,15 @@
 // auth-server/client.js — shared authentication client for the standalone
 // console and the Selkies sidebar. nginx injects it into both entry pages
 // when web login or CDP is enabled. It mounts the same access controls and
-// keeps the session alive, including in idle background tabs.
+// keeps the session alive and returns a signed-out page to its login form.
 //
 // Served by the auth service next to its API (<console prefix>/__auth/client.js). The session
 // cookie is HttpOnly, so the server decides: POST api/renew hands out a fresh
 // cookie once the current one is due (store.mjs: SESSION_RENEW_AFTER_MS) and
 // says how long until the next one is — about one request per page load and
-// per day. In between the page holds a single timer, nothing else:
-//   * it sleeps at most an hour at a time and then compares the wall clock,
-//     because timers stall while the machine sleeps or the tab is frozen;
-//   * waking up (tab shown again, unfrozen, back online, restored from the
-//     back/forward cache) re-checks at once, still without a request until
-//     one is due;
-//   * several tabs need no coordination: whichever asks first renews the
-//     shared cookie, the others then hear "not due yet" and go back to sleep;
-//   * signed out (401) or no login at all (renewIn null) = it stops.
+// per day. An idle WebSocket closes when the session is revoked, even with
+// the sidebar shut. After a disconnect or a suspended page resumes, check
+// the current cookie. A 401 reloads the original URL to show the login form.
 (() => {
   'use strict';
   if (window.AgenteneAuthClient) return;
@@ -54,12 +48,29 @@
   if (document.currentScript.dataset.webLogin === 'false') return;
 
   const RENEW = new URL('api/renew', BASE).href;
+  const WATCH = new URL('../ws/session', BASE);
+  WATCH.protocol = WATCH.protocol === 'https:' ? 'wss:' : 'ws:';
   const MAX_SLEEP_MS = 3600 * 1000;
-  const RETRY_MS = 5 * 60 * 1000; // network or server trouble
 
   let due = 0; // wall-clock time of the next renewal; Infinity = stopped
   let timer = 0;
   let busy = false;
+  let watch;
+  let retry = 1000;
+
+  function watchSession() {
+    if (watch) return;
+    watch = new WebSocket(WATCH.href);
+    let opened = false;
+    watch.onopen = () => { opened = true; retry = 1000; };
+    watch.onclose = () => {
+      watch = null;
+      // A disconnect can also mean a network outage. Only a confirmed 401
+      // should navigate away. Failed handshakes retry with backoff.
+      if (opened) recheck();
+      else retryLater();
+    };
+  }
 
   function arm() {
     clearTimeout(timer);
@@ -69,6 +80,16 @@
   function after(ms) {
     due = typeof ms === 'number' ? Date.now() + ms : Infinity;
     arm();
+  }
+
+  function retryLater() {
+    after(retry);
+    retry = Math.min(retry * 2, 30000);
+  }
+
+  function recheck() {
+    due = 0;
+    check();
   }
 
   async function check() {
@@ -83,18 +104,24 @@
         headers: { 'Content-Type': 'application/json' },
         body: '{}',
       });
-      if (res.status === 401) after(null);
-      else after(res.ok ? (await res.json()).renewIn : RETRY_MS);
+      if (res.status === 401) {
+        after(null);
+        window.location.reload();
+      } else if (res.ok) {
+        const { renewIn } = await res.json();
+        after(renewIn);
+        if (renewIn !== null) watchSession();
+      } else retryLater();
     } catch {
-      after(RETRY_MS);
+      retryLater();
     } finally {
       busy = false;
     }
   }
 
   document.addEventListener('visibilitychange', () => document.hidden || check());
-  document.addEventListener('resume', check);
-  window.addEventListener('online', check);
-  window.addEventListener('pageshow', (e) => e.persisted && check());
+  document.addEventListener('resume', recheck);
+  window.addEventListener('online', recheck);
+  window.addEventListener('pageshow', (e) => e.persisted && recheck());
   check();
 })();
