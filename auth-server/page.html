@@ -91,9 +91,9 @@
     <form id="setup-form" autocomplete="on">
       <label><span data-t="setupCode"></span><input name="code" id="setup-code" autocomplete="off" spellcheck="false" required maxlength="128" autofocus></label>
       <p class="hint" data-t="setupCodeHint"></p>
-      <label><span data-t="username"></span><input name="username" autocomplete="username" required maxlength="64"></label>
-      <label><span data-t="password"></span><input name="password" type="password" autocomplete="new-password" required minlength="8"></label>
-      <label><span data-t="confirm"></span><input name="confirm" type="password" autocomplete="new-password" required minlength="8"></label>
+      <label><span data-t="username"></span><input name="username" autocomplete="username" required pattern="[\s\S]{1,32}"></label>
+      <label><span data-t="password"></span><input name="password" type="password" autocomplete="new-password" required minlength="4" pattern="[\s\S]{4,32}"></label>
+      <label><span data-t="confirm"></span><input name="confirm" type="password" autocomplete="new-password" required minlength="4" pattern="[\s\S]{4,32}"></label>
       <div class="error"></div>
       <button class="primary" type="submit" data-t="create"></button>
     </form>
@@ -128,7 +128,7 @@
   const STRINGS = {
     en: {
       setupTitle: 'Welcome', setupSub: 'First start: secure this browser',
-      setupLead: 'Create the administrator login for the remote desktop and the CDP console. You can change it later in the console settings.',
+      setupLead: 'Create an administrator account for the remote desktop and the CDP console. Use 1–32 characters for the user name and 4–32 for the password.',
       loginTitle: 'Sign in',
       brokenTitle: 'Login locked', brokenSub: 'Configuration error',
       brokenLead: 'The login configuration cannot be read, so the web UI and the CDP endpoint stay locked. Fix the file, or delete it to set the login up again:',
@@ -142,7 +142,7 @@
     },
     zh: {
       setupTitle: '欢迎', setupSub: '首次启动：为浏览器设置访问保护',
-      setupLead: '为远程桌面和 CDP 控制台创建管理员账号。之后可以在控制台的设置中修改。',
+      setupLead: '为远程桌面和 CDP 控制台创建管理员账号。用户名为 1–32 个字符，密码为 4–32 个字符。',
       loginTitle: '登录',
       brokenTitle: '登录已锁定', brokenSub: '配置错误',
       brokenLead: '无法读取登录配置，Web 界面和 CDP 接口保持锁定。请修复该文件，或删除它以重新设置登录：',
@@ -165,8 +165,9 @@
     ['wrong user name or password', '用户名或密码错误'],
     ['the current password is wrong', '当前密码错误'],
     ['too many failed attempts', '失败次数过多，请稍后再试'],
-    ['the password needs at least 8 characters', '密码至少需要 8 个字符'],
+    ['the password must be 4 to 32 characters long', '密码长度须为 4–32 个字符'],
     ['the user name is empty', '用户名不能为空'],
+    ['the user name is longer than 32 characters', '用户名最多 32 个字符'],
     ['the user name may not contain', '用户名不能包含空格、冒号或控制字符'],
     ['the API key needs at least 8 characters', 'API Key 至少需要 8 个字符'],
     ['the API key may only contain', 'API Key 只能包含可见 ASCII 字符（不含空格）'],

@@ -25,9 +25,15 @@ test('validation', () => {
   assert.notEqual(usernameProblem(''), '');
   assert.notEqual(usernameProblem('a b'), '');
   assert.notEqual(usernameProblem('a:b'), '');
-  assert.notEqual(usernameProblem('x'.repeat(65)), '');
-  assert.equal(passwordProblem('12345678'), '');
-  assert.notEqual(passwordProblem('1234567'), '');
+  assert.equal(usernameProblem('x'), '');
+  assert.equal(usernameProblem('😀'.repeat(32)), '');
+  assert.notEqual(usernameProblem('x'.repeat(33)), '');
+  assert.equal(passwordProblem('1234'), '');
+  assert.notEqual(passwordProblem('123'), '');
+  assert.notEqual(passwordProblem('🔑🔑🔑'), '');
+  assert.equal(passwordProblem('🔑🔑🔑🔑'), '');
+  assert.equal(passwordProblem('🔑'.repeat(32)), '');
+  assert.notEqual(passwordProblem('a'.repeat(33)), '');
   assert.notEqual(passwordProblem(undefined), '');
   assert.equal(apiKeyProblem(''), '');
   assert.equal(apiKeyProblem('abcdefgh'), '');
@@ -41,7 +47,7 @@ test('setup requires credentials, creates sessions, and preserves the account on
   const store = new AuthStore(file);
   assert.equal(store.hasLogin, false);
   assert.equal(store.cdpAllowed(''), true); // no key before setup
-  assert.equal(await error(() => store.setup({ username: 'admin', password: 'short' })), 400);
+  assert.equal(await error(() => store.setup({ username: 'admin', password: '123' })), 400);
   await store.setup({ username: 'admin', password: 'password1' });
   assert.equal(store.hasLogin, true);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);

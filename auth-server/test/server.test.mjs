@@ -8,7 +8,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { hashApiKey, signSession } from '../src/secrets.mjs';
+import { hashApiKey, hashPassword, signSession } from '../src/secrets.mjs';
 import { AuthStore, SESSION_RENEW_AFTER_MS, SESSION_TTL_MS } from '../src/store.mjs';
 
 const SERVER = path.resolve(import.meta.dirname, '../server.mjs');
@@ -123,6 +123,41 @@ test('login pages and the shared client support a configured console prefix', as
   assert.equal(client.status, 200);
   assert.match(client.headers['content-type'], /javascript/);
   assert.match(client.text, /AgenteneAuthClient/);
+});
+
+test('setup and account changes enforce the same inclusive character limits', async (t) => {
+  const { get, api } = await service(t);
+  const credentials = { username: '😀'.repeat(32), password: '🔑'.repeat(32) };
+  const invalid = [{ username: '', password: '1234' }, { username: 'a'.repeat(33), password: '1234' },
+    { username: 'a', password: '123' }, { username: 'a', password: '1'.repeat(33) }];
+  for (const fields of invalid) {
+    assert.equal((await api('POST', 'setup', { code: CODE, ...fields })).status, 400);
+  }
+  const setup = await api('POST', 'setup', { code: CODE, ...credentials });
+  assert.equal(setup.status, 200);
+  const session = { Cookie: setup.headers['set-cookie'][0].split(';')[0] };
+  for (const fields of invalid) {
+    assert.equal((await api('PUT', 'credentials', { currentPassword: credentials.password, ...fields }, session)).status, 400);
+  }
+  const update = { username: 'a', password: '四个字符' };
+  assert.equal((await api('PUT', 'credentials', { currentPassword: credentials.password, ...update }, session)).status, 200);
+  assert.equal((await get('/check/web', session)).status, 401);
+  assert.equal((await api('POST', 'login', update)).status, 200);
+});
+
+test('an existing account over the new limits can still sign in and change credentials', async (t) => {
+  const username = 'a'.repeat(64), password = 'p'.repeat(64);
+  const { get, api } = await service(t, { async seed(file) {
+    fs.writeFileSync(file, JSON.stringify({ instance: 'legacy', session: 'test-secret',
+      web: { login: true, username, password: await hashPassword(password) } }));
+  } });
+  assert.match((await get('/page')).text, /data-mode="login"/);
+  assert.equal((await api('POST', 'setup', { code: CODE, username: 'new', password: '1234' })).status, 409);
+  const login = await api('POST', 'login', { username, password });
+  assert.equal(login.status, 200);
+  const session = { Cookie: login.headers['set-cookie'][0].split(';')[0] };
+  assert.equal((await api('PUT', 'credentials', { currentPassword: password, username: 'new', password: '1234' }, session)).status, 200);
+  assert.equal((await api('POST', 'login', { username: 'new', password: '1234' })).status, 200);
 });
 
 test('a legacy skipped login requires setup and keeps the existing CDP API key', async (t) => {

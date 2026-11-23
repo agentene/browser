@@ -37,17 +37,21 @@ export class InputError extends Error {
 
 // What a user name / password / API key may be; each returns the error
 // message, or '' when the value is fine.
-export function usernameProblem(v) {
+function usernameFormatProblem(v) {
   if (typeof v !== 'string' || !v) return 'the user name is empty';
-  if (v.length > 64) return 'the user name is longer than 64 characters';
   if (/[\s:]/.test(v) || /[\u0000-\u001f\u007f]/.test(v)) return 'the user name may not contain spaces, colons or control characters';
   return '';
 }
 
+export function usernameProblem(v) {
+  const problem = usernameFormatProblem(v);
+  if (problem) return problem;
+  return Array.from(v).length > 32 ? 'the user name is longer than 32 characters' : '';
+}
+
 export function passwordProblem(v) {
-  if (typeof v !== 'string' || v.length < 8) return 'the password needs at least 8 characters';
-  if (v.length > 1024) return 'the password is longer than 1024 characters';
-  return '';
+  const length = typeof v === 'string' ? Array.from(v).length : 0;
+  return length < 4 || length > 32 ? 'the password must be 4 to 32 characters long' : '';
 }
 
 export function apiKeyProblem(v) {
@@ -135,7 +139,9 @@ export class AuthStore {
 
   get hasLogin() {
     const web = this.data.web;
-    return !usernameProblem(web?.username) && typeof web.password === 'string' && web.password.length > 0;
+    // The current length policy applies when saving credentials. An older,
+    // longer user name must still require its original password.
+    return !usernameFormatProblem(web?.username) && typeof web.password === 'string' && web.password.length > 0;
   }
   get username() { return this.hasLogin ? this.data.web.username : null; }
   get apiKeySet() { return !this.broken && this.data.cdp?.apiKey !== undefined; }
