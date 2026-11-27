@@ -2,8 +2,11 @@
 // closes the WebSocket when the response ends, even if the page has gone idle.
 const sessions = new Map();
 
-function revoke(sid) {
+// Ends the watches of one session (a logout): its owner closes the
+// WebSockets it registered, like a login change does for every other one.
+export function revokeSession(sid) {
   const group = sessions.get(sid);
+  if (!group) return;
   sessions.delete(sid);
   clearTimeout(group.timer);
   for (const res of group.watches) res.end();
@@ -11,7 +14,7 @@ function revoke(sid) {
 
 export function revokeOtherSessions(keepSid) {
   for (const sid of sessions.keys()) {
-    if (sid !== keepSid) revoke(sid);
+    if (sid !== keepSid) revokeSession(sid);
   }
 }
 
@@ -20,7 +23,7 @@ export function extendWatches({ sid, exp }) {
   if (!group || group.exp >= exp) return;
   group.exp = exp;
   clearTimeout(group.timer);
-  group.timer = setTimeout(() => revoke(sid), Math.max(0, exp - Date.now())).unref();
+  group.timer = setTimeout(() => revokeSession(sid), Math.max(0, exp - Date.now())).unref();
 }
 
 export function watchSession(session, res) {

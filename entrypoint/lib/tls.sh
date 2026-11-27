@@ -15,14 +15,22 @@ tls_pair_issue() {
         echo "certificate is not parseable (openssl x509 rejected $1)"
         return 1
     fi
-    if ! openssl pkey -noout -in "$2" >/dev/null 2>&1; then
-        echo "private key is not parseable (openssl pkey rejected $2)"
+    # -passin pass: an empty passphrase, handed over up front. An encrypted
+    # key then fails right here, with the message below; without it openssl
+    # asks for the passphrase interactively, and a startup nobody can answer
+    # hangs for good.
+    if ! openssl pkey -noout -passin pass: -in "$2" >/dev/null 2>&1; then
+        if grep -q 'ENCRYPTED' "$2" 2>/dev/null; then
+            echo "private key $2 is encrypted: decrypt it (openssl pkey -in $2 -out $2.unencrypted) and mount that; the container cannot prompt for a passphrase"
+        else
+            echo "private key is not parseable (openssl pkey rejected $2)"
+        fi
         return 1
     fi
     local cert_pub key_pub
     cert_pub="$(openssl x509 -in "$1" -noout -pubkey 2>/dev/null \
         | openssl pkey -pubin -outform DER 2>/dev/null | openssl sha256 2>/dev/null)"
-    key_pub="$(openssl pkey -in "$2" -pubout -outform DER 2>/dev/null | openssl sha256 2>/dev/null)"
+    key_pub="$(openssl pkey -passin pass: -in "$2" -pubout -outform DER 2>/dev/null | openssl sha256 2>/dev/null)"
     if [ -z "${cert_pub}" ] || [ "${cert_pub}" != "${key_pub}" ]; then
         echo "certificate $1 does not match private key $2"
         return 1

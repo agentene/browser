@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { mock, test } from 'node:test';
-import { ACK_LEAD_MS, Screencast } from '../src/screencast.mjs';
+import { ACK_LEAD_MS, RETRY_MAX_MS, RETRY_MS, Screencast } from '../src/screencast.mjs';
 
 // A page connection as CdpClient sees it; answers every command at once.
 class FakeConn extends EventEmitter {
@@ -99,4 +99,59 @@ test('coming to the front pulls a waiting ack in', async (t) => {
   advance(1000);
   cast.close();
   assert.equal(conn.acks.length, 1);
+});
+
+test('a startScreencast that keeps failing is retried where the cast is, each time later, and said once', async (t) => {
+  t.after(() => mock.timers.reset());
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const said = [];
+  t.mock.method(console, 'log', (...args) => said.push(args.join(' ')));
+  let connects = 0;
+  let ended = 0;
+  const cast = new Screencast({ connect: async () => { connects++; throw new Error('No target with given id found'); } }, 'T', {
+    interval: () => 2000, onFrame() {}, onEnd: () => { ended++; },
+  });
+  await settle();
+  assert.equal(connects, 1);
+  assert.deepEqual(said.map((line) => line.replace(/^.*\[cdp-gateway\] /, '')), ['screencast of T: No target with given id found; retrying with backoff']);
+  assert.equal(RETRY_MS, 1000);
+  advance(RETRY_MS);
+  await settle();
+  assert.equal(connects, 2, 'a second later, as a console tick used to be');
+  advance(RETRY_MS);
+  await settle();
+  assert.equal(connects, 2, 'the next pause is twice as long');
+  advance(RETRY_MS);
+  await settle();
+  assert.equal(connects, 3);
+  advance(RETRY_MAX_MS * 4);
+  await settle();
+  assert.equal(connects, 4, 'and it stays at one try per pause in between, 30 s at most');
+  assert.equal(said.length, 1, 'one line for the whole streak');
+  assert.equal(ended, 0, 'not ended: the cast itself does the retrying');
+  cast.close();
+  advance(RETRY_MAX_MS * 8);
+  await settle();
+  assert.equal(connects, 4, 'closed: nothing is retried any more');
+});
+
+test('a startScreencast that fails once works on its retry', async (t) => {
+  t.after(() => mock.timers.reset());
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const conn = new FakeConn();
+  let connects = 0;
+  const frames = [];
+  const cast = new Screencast({ connect: async () => {
+    if (++connects === 1) throw new Error('target is closing');
+    return conn;
+  } }, 'T', { interval: () => 2000, onFrame: (jpeg) => { frames.push(jpeg); }, onEnd: () => assert.fail('a running cast does not end') });
+  await settle();
+  assert.equal(connects, 1);
+  advance(RETRY_MS);
+  await settle();
+  assert.equal(connects, 2);
+  conn.frame('f0');
+  advance(10);
+  assert.deepEqual(frames, ['f0']);
+  cast.close();
 });

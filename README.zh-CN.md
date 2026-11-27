@@ -32,7 +32,7 @@ docker run ─┬─ labwc       虚拟 Wayland 桌面(DISPLAY_BACKEND=x11 时�
 
 - [镜像里有什么](#镜像里有什么)
 - [快速开始](#快速开始)
-  - [Docker Compose](#docker-compose-1)
+  - [Docker Compose](#docker-compose)
   - [纯 docker run](#纯-docker-run)
 - [端口](#端口)
 - [通过 CDP 接入 Playwright](#通过-cdp-接入-playwright)
@@ -44,7 +44,7 @@ docker run ─┬─ labwc       虚拟 Wayland 桌面(DISPLAY_BACKEND=x11 时�
   - [环境变量](#环境变量)
   - [权限降级(`RUN_USER`)](#权限降级run_user)
   - [时区与语言](#时区与语言)
-- [HTTPS](#https-1)
+- [HTTPS](#https)
 - [GPU 直通(可选)](#gpu-直通可选)
   - [Wayland 桌面(`DISPLAY_BACKEND=wayland`)](#wayland-桌面display_backendwayland)
 - [持久化](#持久化)
@@ -76,6 +76,8 @@ nginx 是唯一的对外门面,且每个代理都支持 WebSocket(CDP 和 Selkie
 ## 快速开始
 
 ### Docker Compose
+
+需要 Docker Compose v2.24 或更新版本（host 网络 overlay 使用的 `!reset` 标签，旧版本无法解析）。
 
 ```bash
 git clone https://github.com/agentene/browser.git
@@ -128,9 +130,9 @@ docker run -d --name agentene-browser \
 * **Bridge(默认):** Docker 在宿主机的 `LISTEN_ADDR` 上发布这三个端口,映射到容器的 HTTP / HTTPS / CDP 端口(`80` / `443` / `9222`)。容器内固定监听 `0.0.0.0` 以接收转发;同网络的其他容器仍使用容器端口。
 * **[Host 网络](#host-网络compose):** nginx 直接在宿主机的 `LISTEN_ADDR` 上监听配置的访问端口,没有端口映射。切换模式后访问地址保持一致。
 
-`LISTEN_ADDR` 未设置或留空时均为 `127.0.0.1`。需要从其他机器访问时，设为指定的宿主机 IP，或用 `0.0.0.0` 监听所有 IPv4 接口。IPv6 地址直接填写，例如 `::1`。
+`LISTEN_ADDR` 未设置或留空时均为 `127.0.0.1`。需要从其他机器访问时，设为指定的宿主机 IP，或用 `0.0.0.0` 监听所有 IPv4 接口。IPv6 地址可以不带方括号（`::1`），也可以带（`[::1]`）。它必须是不带端口的字面量地址，启动时校验：`1.2.3.4:5`、`[::1]:443` 或格式错误的 IPv4 会让容器启动失败并给出明确报错。
 
-例如,设置 `HTTP_PORT=18080` 后,两种模式都通过 `http://localhost:18080/console/` 访问控制台。HTTPS 默认关闭:bridge 模式用 `compose.https.yaml` 开启并发布端口,host 模式设置 `ENABLE_HTTPS=true` 即可(见 [HTTPS](#https-1))。
+例如,设置 `HTTP_PORT=18080` 后,两种模式都通过 `http://localhost:18080/console/` 访问控制台。HTTPS 默认关闭:bridge 模式用 `compose.https.yaml` 开启并发布端口,host 模式设置 `ENABLE_HTTPS=true` 即可(见 [HTTPS](#https))。
 
 直接使用 `docker run` 时，这三个变量指定服务的监听端口，默认分别为 `80`、`443` 和 `9222`。例如，要在宿主机的 `18080` 端口访问控制台，bridge 模式使用 `-e LISTEN_ADDR=0.0.0.0 -p 127.0.0.1:18080:80`，host 模式使用 `--network host -e HTTP_PORT=18080`。
 
@@ -206,7 +208,7 @@ CDP 控制台在 **`http://localhost:8080/console/`**,由 Web HTTP/HTTPS 入口�
 
 浏览器有多个窗口时,网关通过一个类型为 `other` 的临时隐藏 CDP 目标读取最近获得焦点的窗口 ID。这个目标不会出现在标签栏中,网关会在观察结束时释放它。
 
-顶部的 **+** 图标按钮（新建浏览器）会复制主浏览器配置，打开带有空白标签页的独立浏览器。它与 CDP 创建的 context 共用 **隔离浏览器运行上限** 上限，关闭控制台不会结束它；删除其卡片会停止浏览器并清理副本。鼠标悬停或键盘聚焦标签行时，行内右侧才显示 **×** 按钮，标签行宽度保持不变（触屏设备始终显示），平时标题使用完整行宽。按钮仅关闭对应标签（包括自动化正在使用的标签）。侧边栏提供相同操作；`CDP_CONSOLE_ACTIONS=false` 会隐藏这两个入口并禁用对应 API。
+顶部的 **+** 图标按钮（新建浏览器）会复制主浏览器配置，打开带有空白标签页的独立浏览器。它与 CDP 创建的 context 共用 **隔离浏览器运行上限** 上限，关闭控制台不会结束它；删除其卡片会停止浏览器并清理副本。鼠标悬停或键盘聚焦标签行时，行内右侧才显示 **×** 按钮，标签行宽度保持不变（触屏设备始终显示），平时标题使用完整行宽。按钮仅关闭对应标签（包括自动化正在使用的标签）。侧边栏提供相同操作；`CDP_CONSOLE_ACTIONS=false` 会隐藏这两个入口并禁用对应 API。新建、启动浏览器或把窗口切到最前失败时，控制台会显示具体原因（运行名额已满、浏览器未能启动），而不是笼统的错误。
 
 在 Selkies 关闭 context 的最后一个窗口,或关闭最后一个标签时,会清空标签并退出浏览器进程,释放运行名额。context、profile(包括 cookie 和 localStorage)及所属 CDP 连接保留。控制台和侧边栏中的 **关闭中**、**已停止**、**启动中** 只显示状态,不附带标签数量。已停止的卡片提供 **启动浏览器** 按钮,打开的新窗口只含一个空白标签,不恢复已关闭的标签;**正在唤醒** 专用于休眠恢复。CDP 指令也能重新启动同一个 context;`newPage()` 只创建一个新页面。**休眠** 则先保存打开的标签再退出进程,**唤醒** 时恢复。多个窗口只关闭其中一个时,其他窗口继续运行。新建后尚未打开过页面的 context 会保持运行,供客户端完成初始化。若还有额外无痕 context 或无法跨进程保留的活跃 CDP 状态,空浏览器会继续运行。已停止的 profile 保留到删除、客户端断开或容器重启;休眠保留上限只作用于已休眠的 profile。
 
@@ -216,16 +218,17 @@ CDP 控制台在 **`http://localhost:8080/console/`**,由 Web HTTP/HTTPS 入口�
 
 **重启** 会立即重启整个容器，不弹出确认，也不保存待提交的修改。CDP 客户端会断开，隔离 context 会被清理；主浏览器正常关闭，将配置数据写入磁盘。页面等待网关恢复后自动刷新。此操作依赖 Docker 的重启策略：Compose 已设置 `restart: always`；使用 `docker run` 时需加 `--restart always`（没有重启策略时，容器退出后会保持停止）。`CDP_CONSOLE_RESTART=false` 隐藏按钮并禁用重启 API。`GET /console/api/restart` 返回 `{ "enabled": true|false }`；`POST` 接受重启后返回 HTTP 202 和 `{ "ok": true }`，沿用控制台写操作的 Web 登录校验及 `X-CDP-Console: 1` 请求头。
 
-桌面上新打开的浏览器窗口(例如新隔离 context 的窗口)默认会切到最前,和一般窗口管理器的行为一样。在同一个配置页里关闭 *最新活跃窗口切到最前*,之后新窗口就会开在当前最前窗口的后面,自动化任务不会抢走你正在看的窗口;「Show」仍然可以把任意窗口切到最前。开关只影响之后新打开的窗口,并保存在服务端:控制台的设置存放在 `/browser` 挂载下的 `/browser/settings/settings.json`(按分组组织的 JSON 对象,例如 `{"desktop": {"raiseNewWindows": false}}`),容器重启或重建后依然保留;这些设置没有对应的环境变量,控制台通过 `GET` / `PATCH /console/api/settings` 读取和修改。语言设置因人而异,仍保存在各自的浏览器里。桌面服务开启时可使用这个开关。Wayland 下由 labwc 在新窗口映射时、画出第一帧之前把它放到底层;X11 下由屏幕跟随进程代替缺失的窗口管理器(Chromium 改为请求它激活窗口,而不是自己置顶),因此不存在事后再切回去的过程。
+桌面上新打开的浏览器窗口(例如新隔离 context 的窗口)默认会切到最前,和一般窗口管理器的行为一样。在同一个配置页里关闭 *最新活跃窗口切到最前*,之后新窗口就会开在当前最前窗口的后面,自动化任务不会抢走你正在看的窗口;「Show」仍然可以把任意窗口切到最前。开关只影响之后新打开的窗口,并保存在服务端:控制台的设置存放在 `/browser` 挂载下的 `/browser/settings/settings.json`(按分组组织的 JSON 对象,例如 `{"desktop": {"raiseNewWindows": false}}`),容器重启或重建后依然保留;这些设置没有对应的环境变量,控制台通过 `GET` / `PATCH /console/api/settings` 读取和修改。语言设置因人而异,仍保存在各自的浏览器里。桌面服务开启时可使用这个开关。Wayland 下由 labwc 在新窗口映射时、画出第一帧之前把它放到底层;X11 下由屏幕跟随进程代替缺失的窗口管理器(Chromium 改为请求它激活窗口,而不是自己置顶),因此不存在事后再切回去的过程。开关开启时，控制台不会去动它刚打开的窗口，由 labwc 自行把该窗口放到最前。
 
 同一个控制台也放在了**实时桌面旁边**:把鼠标移到 Selkies 页面的右边缘,点出现的拉手即可展开(触屏上拉手常显)。拖动侧边栏的左边缘可以调整宽度,最宽为页面宽度的一半或 1000px(取较小者,按浏览器记住),卡片随宽度自适应,空间足够时并排显示。侧边栏提供与 `/console/` 相同的卡片和操作;*Show* 会直接在你正在看的串流里置顶对应窗口。nginx 把侧边栏脚本(`cdp-gateway/panel.js`)注入 Selkies 页面,使用与独立控制台相同的 `/console/api/` 和 `/console/ws` 入口,不依赖 `BROWSER_SUBPATH`。两者都跟随内置登录;WebSocket 还只接受同源页面的连接。Selkies 启用时侧边栏就会出现；关闭 CDP 时提供配置入口。
 
 **看到 AI Agent 在做什么。** CDP 输入(`Input.dispatchMouseEvent`、`Input.dispatchKeyEvent`、`Input.insertText` 等)直接送进页面:串流里能看到页面的反应(悬停样式、点击效果、输入的文字),却看不到指针移动和按键,原生弹出物也跟着桌面自己的指针走(tooltip 出现在桌面指针停留的位置,而不是 Agent 指向的位置)。因此 Selkies 页面会在串流上叠加画出 CDP 客户端的输入(**AI 操作展示**,默认开启):每个 CDP 连接一个彩色指针(`AI #1`、`AI #2`……),每次点击一个圆环(右键为虚线、双击标 `×2`),滚轮显示箭头,左下角一行显示它按下的组合键(`Ctrl+A`、`Enter`)和输入的文字。网关本来就会经手每条发往浏览器的客户端命令,所以客户端和页面都不需要任何改动,也不会往页面里注入任何东西;网关根据窗口位置和页面缩放把视口的 CSS 像素换算到桌面坐标,并把每个标记延迟约一个串流延迟再画,让它和画面同步。
-* 在密码、一次性验证码、银行卡字段里(或焦点在 frame 内、无法判断是哪个字段时)输入的文字显示为 `••••` 加字数。**AI 操作展示** = `keys` 对所有文字都只显示字数;`off` 关闭叠加层(脚本保留以便在线重新开启，网关停止观察和发送输入)。
+* 在密码、一次性验证码、银行卡字段里(或焦点在 frame 内、无法判断是哪个字段时)输入的文字一律显示为 `••••` 加字数 —— 无论焦点是怎么移过去的，包括客户端用 `fill()` 填入。**AI 操作展示** = `keys` 对所有文字都只显示字数;`off` 关闭叠加层(脚本保留以便在线重新开启，网关停止观察和发送输入)。
 * 串流看不到的指针输入(后台标签页、不在最前的窗口)不画指针,改为显示一个徽标说明 Agent 正在哪里操作;它的按键和输入照常显示,卡片上会标出所在标签页:标签页标题,所在浏览器窗口不在前台时加上浏览器名(主浏览器、`context-1` 等),两个标签页同名时再加上网站域名,如 `AI #2 (context-1 › Pull requests)`。
 * CDP 控制台(侧边栏和 `/console/`)会在 Agent 正在操作的标签页上加同样编号、同样颜色的 `AI #2` 标记:标签页列表里的那一行和浏览器卡片标题上都有,点卡片上的标记即可切到那个标签页;Agent 最后一次输入后一分钟内保留。
 * 只有侧边栏的用户能看到(内置登录;叠加层的 WebSocket 是同源的 `/console/overlay`),**AI 操作展示**统一控制所有观看端，旧的浏览器本地显示开关不再使用。没人观看时没有任何开销;有人观看时,网关对每个要画的页面每秒最多查询一次它在桌面上的位置。
-* 局限:客户端仿真了视口(`Emulation.setDeviceMetricsOverride`,例如 Playwright 在自己新建的页面上用 `viewport` 选项)时指针变为虚线,位置是近似的;用脚本完成的点击(通过 `Runtime.evaluate` 执行 `element.click()`)不是输入,不会显示。
+* 哪些内容需要遮蔽、页面位于何处，由网关在隔离的执行环境（isolated world）里向页面本身查询：页面自己的脚本既看不到这个查询，也无法冒充 DOM 作答。
+* 局限:客户端仿真了视口(`Emulation.setDeviceMetricsOverride`,例如 Playwright 的 `viewport` 选项 —— 每个新建的 Playwright context 默认都带一个)时，指针画在该视口在窗口里所在的位置，即内容区顶部，并用虚线表示近似;用脚本完成的点击(通过 `Runtime.evaluate` 执行 `element.click()`)不是输入,不会显示。
 
 **主浏览器归网关所有。** 容器监管的常驻服务是网关而不是浏览器:主浏览器由网关作为子进程启动,因此关闭浏览器(关掉它的窗口、点卡片上的 **Stop**、`CDP_ALLOW_BROWSER_CLOSE=true` 时客户端的 `Browser.close`)或浏览器崩溃都不会让容器退出,只会断开它上面没有隔离 context 的 CDP 客户端。容器启动时不启动主浏览器,闲置的容器里完全没有 Chromium 进程。已停止的主浏览器会在以下时机按需启动:
 
@@ -298,7 +301,7 @@ location /tools/ {
 独立控制台与桌面侧栏共用 Web 登录。`ENABLE_AUTH=true`（默认）时，两者都要求登录。`ENABLE_AUTH=false` 时，两者都直接打开，即使 `auth.json` 中已有账号。重新启用 Web 登录后，原账号仍可使用。
 
 * **首次访问。** 启用 Web 登录且尚未配置账号时，两个页面都会要求创建管理员账号。创建或修改账号时，用户名为 1–32 个字符，密码为 4–32 个字符。旧账号的用户名或密码超出新上限时，仍可使用原凭据登录。旧版中选择过“跳过登录”的部署也会进入初始化。**设置码**可以从容器日志（`docker compose logs browser`）中查看。启用 Web 登录时，每次启动都会生成新的设置码，也可以通过 `AUTH_SETUP_CODE` 指定。脚本初始化可向 `POST <Web 源地址>/console/__auth/api/setup` 发送 `{"code":"…","username":"…","password":"…"}`。
-* **登录。** 启用登录后,Web 入口的所有桌面和控制台请求(页面、API、侧边栏及 WebSocket)都需要会话。未登录时，页面会就地提示输入用户名和密码（HTTP 401）。会话是 `HttpOnly`、`SameSite=Lax` 的 cookie,有效期 7 天,并会自动续期:只要还开着任一 web UI 或控制台页面(包括闲置在后台的标签页),它大约每天换一次新 cookie,所以会话要在最后一个页面关闭 6–7 天后才过期。可以同时在任意多个浏览器里登录;桌面和控制台共用 Web 会话。携带该 cookie 的跨源写请求和 WebSocket 会被拒绝(403)。同一地址 15 分钟内密码错误 10 次后,在该时间窗内返回 429。
+* **登录。** 启用登录后,Web 入口的所有桌面和控制台请求(页面、API、侧边栏及 WebSocket)都需要会话。未登录时，页面会就地提示输入用户名和密码（HTTP 401）。会话是 `HttpOnly`、`SameSite=Lax` 的 cookie,有效期 7 天,并会自动续期:只要还开着任一 web UI 或控制台页面(包括闲置在后台的标签页),它大约每天换一次新 cookie,所以会话要在最后一个页面关闭 6–7 天后才过期。可以同时在任意多个浏览器里登录;桌面和控制台共用 Web 会话。携带该 cookie 的跨源写请求和 WebSocket 会被拒绝(403)。同一地址 15 分钟内密码错误 10 次后,在该时间窗内返回 429。退出登录时服务端也会终止该会话：登出后被复制的 cookie 立即失效（服务端记住已登出的会话，直到它随容器重启）。
 * **CDP API Key。** 无论是否启用 Web 登录，只要设置了 Key，CDP 发现接口（`/json/*`）和每次 WebSocket 握手（`/devtools/*`）都要求携带 `Authorization: Bearer <key>` 或 `X-API-Key: <key>`。Key 缺失或错误时返回 HTTP 401，即使请求带有有效的 Web 会话 cookie。未设置 Key 时，CDP 客户端可以直接连接。
 * **访问控制。** 打开独立控制台或桌面侧栏中的齿轮。启用 Web 登录时，**登录 → 修改…** 要求输入当前密码、用户名和新密码。保存后，当前登录会话及其标签页保持连接。其他会话的 Selkies 视频、音频和输入连接会立即断开，已打开的桌面、控制台和账号页会在原地址显示登录表单。**CDP API Key → 修改…** 支持手动输入、随机生成、复制或留空移除。启用 Web 登录时，修改 Key 需要当前密码。关闭 Web 登录时，更换或移除已有 Key 需要当前 Key。账号页 `<Web 源地址>/console/__auth/` 提供相同的控件。启用 CDP 时才显示 Key 设置。
 * **存储与恢复。** 持久化挂载中的 `/browser/settings/auth.json`（权限 0600）保存密码的加盐 scrypt 哈希、API Key 的 SHA-256 哈希和会话密钥。请在设置时复制 Key。忘记密码时可删除该文件来重置访问权限，这也会移除 CDP API Key 并使所有会话失效。若启用了 Web 登录，下次访问时可使用当前容器的设置码重新初始化。文件无法读取或解析时，CDP 和已启用的 Web 登录会保持锁定，直到修复或删除该文件。
@@ -311,7 +314,7 @@ Web 登录作用于桌面和控制台的 Web 监听端口。`PORT_FORWARDS` 转�
 
 ### Web 配置与升级迁移
 
-浏览器、实例容量、桌面和 AI 操作展示偏好统一在 console / panel 的**配置**页修改，保存在挂载目录 `/browser/settings/settings.json`。每行的设置名称靠左，输入控件沿所在分组的右边缘对齐。点击下拉框内任意位置可展开选项，点击复选框或左侧名称可切换勾选状态。点击**保存并应用**提交草稿，或点击**取消**丢弃草稿。多数设置保存即生效。若变更适用于新启动的浏览器，或需要点击**重启**来重启容器，设置项下方会注明。
+浏览器、实例容量、桌面和 AI 操作展示偏好统一在 console / panel 的**配置**页修改，保存在挂载目录 `/browser/settings/settings.json`。文件不是 JSON 对象时，会被改名保留为 `settings.json.corrupt-<时间戳>`：默认值生效，配置页会提示（*配置文件*），下一次保存写入全新的文件。每行的设置名称靠左，输入控件沿所在分组的右边缘对齐。点击下拉框内任意位置可展开选项，点击复选框或左侧名称可切换勾选状态。点击**保存并应用**提交草稿，或点击**取消**丢弃草稿。多数设置保存即生效。若变更适用于新启动的浏览器，或需要点击**重启**来重启容器，设置项下方会注明。
 
 | 已移除的环境变量 | Web 配置项 | 默认值 | 生效方式 |
 | --- | --- | --- | --- |
@@ -348,12 +351,20 @@ Web 登录作用于桌面和控制台的 Web 监听端口。`PORT_FORWARDS` 转�
 | --- | --- | --- |
 | `CHROME_VERSION` | `158.0.8127.107` | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) 版本(默认钉 Stable 通道;CfT known-good 列表中的任意版本均可) |
 | `NODE_VERSION` | `26` | Node.js 主版本(由 [`update-chrome-node.mjs`](#版本联动脚本) 保持同步) |
-| `SELKIES_VERSION` | `2.2.1` | Selkies 上游 release;其 wheel 及 pixelflux/pcmflux 依赖 wheel 从 GitHub release 下载,摄像头/手柄 interposer 由同一 tag 的源码编译(见 `Dockerfile`) |
-| `TZ` | `UTC` | 容器时区,以 `ENV TZ` 暴露(运行时可覆盖) |
+| `SELKIES_VERSION` | `2.2.1` | Selkies 上游 release;其 wheel 及 pixelflux/pcmflux 依赖 wheel 从 GitHub release 下载,摄像头/手柄 interposer 由同一 tag 的源码编译(见 [`Dockerfile`](Dockerfile))。换版本时必须同时给出匹配的 `*_SHA256` 参数，否则构建会卡在哈希校验上。Compose 只转发这一个参数、不转发哈希 —— 请用 `docker compose build --build-arg …` 一并传入(见 [`compose.yaml`](compose.yaml) 中的注释) |
+| `SELKIES_SRC_SHA256` | *(见 [`Dockerfile`](Dockerfile))* | `SELKIES_VERSION` 的 Selkies 源码包(用于编译 interposer)的 sha256。首次使用时记录：钉住当天该 URL 实际返回内容的哈希 —— GitHub 按需生成的源码包没有可对照的公开摘要 |
+| `SELKIES_WHEEL_SHA256` | *(见 [`Dockerfile`](Dockerfile))* | `selkies` release wheel 的 sha256 |
+| `PIXELFLUX_VERSION`、`PCMFLUX_VERSION` | *(见 [`Dockerfile`](Dockerfile))* | 与 `SELKIES_VERSION` 配套的 `pixelflux` / `pcmflux` 版本(即其 release 所钉的版本);二者的 wheel 从 GitHub release 下载 |
+| `PIXELFLUX_SHA256`、`PCMFLUX_SHA256` | *(见 [`Dockerfile`](Dockerfile))* | 上述两个 release wheel 的 sha256 |
+| `SELKIES_PYTAG` | *(见 [`Dockerfile`](Dockerfile))* | 下载 `pixelflux`/`pcmflux` wheel 所用的 Python 标签：跟随基础镜像的 Python，只有更换基础镜像时才会变 |
+| `NODESOURCE_PGP_FINGERPRINT` | *(见 [`Dockerfile`](Dockerfile))* | NodeSource 软件源签名密钥的指纹，apt 信任该源之前先校验 —— 密钥不符则构建失败。首次使用时记录：取自钉住当天 NodeSource 实际提供的密钥，因为 NodeSource 没有公布这把密钥的指纹。更换前请先向 NodeSource 核实新指纹 |
+| `TZ` | `UTC` | 容器时区,以 `ENV TZ` 暴露(运行时可覆盖;Compose 不把它作为构建参数转发 —— `.env` 里的 `TZ` 在下次启动时生效，无需重新构建) |
 
 ```bash
 docker compose build --build-arg CHROME_VERSION=<version>
 ```
+
+Selkies 的 wheel 由 `pip --require-hashes` 连同完整的依赖锁文件 [`requirements/runtime.txt`](requirements/runtime.txt) 一起安装：每个包都按版本和 sha256 钉住，没有任何未加锁的内容进入镜像。上面任一版本变动后都要重新生成它 —— 步骤见该文件的头注释。
 
 ### 环境变量
 
@@ -361,8 +372,8 @@ docker compose build --build-arg CHROME_VERSION=<version>
 
 | 变量             | 默认值 | 说明                                               |
 | ---------------- | ------ | -------------------------------------------------- |
-| `ENABLE_SELKIES` | `true` | `false` = 跳过桌面串流 + 音频，保留 HTTP/HTTPS 控制台和虚拟桌面 |
-| `ENABLE_CDP`     | `true` | `false` = 跳过 Chromium + 公共 CDP，保留 Web 配置服务(纯远程桌面容器) |
+| `ENABLE_SELKIES` | `true` | `true` \| `false` —— `false` = 跳过桌面串流 + 音频，保留 HTTP/HTTPS 控制台和虚拟桌面。其他取值(`1`、`yes`、`on`)会让容器在启动时直接退出 |
+| `ENABLE_CDP`     | `true` | `true` \| `false` —— `false` = 跳过 Chromium + 公共 CDP，保留 Web 配置服务(纯远程桌面容器)。其他取值会让容器在启动时直接退出 |
 | `CONSOLE_SUBPATH` | `/console` | 控制台及其 API、WebSocket 和共享 `__auth/` 接口的公开路径前缀;首尾斜杠可选,支持多级路径,显式为空表示站点根目录。见[挂载到子路径](#挂载到子路径) |
 | `ENABLE_AUTH`    | `true` | 桌面与控制台要求登录。设为 `false` 时两者都可直接进入。两种模式都会校验已配置的 CDP API Key。见[登录与 CDP API Key](#登录与-cdp-api-key) |
 | `AUTH_SETUP_CODE` | *(空)* | Web 登录的初始化设置码（至少 8 个可见字符，不含空格）。启用 Web 登录时，留空会在每次启动时随机生成设置码并写入容器日志。脚本初始化时可指定此值。 |
@@ -375,15 +386,15 @@ docker compose build --build-arg CHROME_VERSION=<version>
 
 | 变量                             | 默认值                                        | 说明                                                                                                                                                             |
 | -------------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `LISTEN_ADDR` | `127.0.0.1` | 访问地址;未设置或为空均为 IPv4 回环。Compose bridge 模式控制宿主机端口绑定(容器内使用 `0.0.0.0`);host 模式与直接 `docker run` 控制 nginx 的所有监听(Web UI、CDP、`PORT_FORWARDS`)。`0.0.0.0` = 所有 IPv4 网卡;IPv6 使用不带方括号的地址 |
-| `ALLOWED_HOSTS`                  | *(空)*                                        | Web UI 与 CDP 端口接受的主机名,逗号分隔(`.example.com` / `*.example.com` = 同时包括其子域名),IP 地址和 `localhost` 始终接受;其他 `Host` 返回 421。用于保护开放的 Web UI / 控制台(`ENABLE_AUTH=false`)免受 DNS rebinding —— 见[安全注意事项](#安全注意事项)。空 = 任意主机名 |
-| `ENABLE_HTTPS`                   | `false`                                       | `true` = nginx 同时提供 TLS 的 Web UI;端口发布与证书配置见 [HTTPS](#https-1)                                                                                       |
+| `LISTEN_ADDR` | `127.0.0.1` | 访问地址;未设置或为空均为 IPv4 回环。Compose bridge 模式控制宿主机端口绑定(容器内使用 `0.0.0.0`);host 模式与直接 `docker run` 控制 nginx 的所有监听(Web UI、CDP、`PORT_FORWARDS`)。`0.0.0.0` = 所有 IPv4 网卡。必须是不带端口的字面量地址 —— IPv4、裸 IPv6(`::1`)或带方括号(`[::1]`);`1.2.3.4:5`、`[::1]:443` 以及格式错误的 IPv4 会在启动时被拒绝 |
+| `ALLOWED_HOSTS`                  | *(空)*                                        | Web UI 与 CDP 端口接受的主机名,逗号分隔(`.example.com` / `*.example.com` = 同时包括其子域名),IP 地址和 `localhost` 始终接受;其他 `Host` 返回 421。用于保护开放的 Web UI / 控制台(`ENABLE_AUTH=false`)免受 DNS rebinding —— 见[安全注意事项](#安全注意事项)。`cafe.de` 这类全十六进制字符的名称也是主机名而非 IPv6 地址:设置了列表时,必须列入才会被接受。空 = 任意主机名 |
+| `ENABLE_HTTPS`                   | `false`                                       | `true` \| `false` —— `true` = nginx 同时提供 TLS 的 Web UI;端口发布与证书配置见 [HTTPS](#https)。其他取值会让容器在启动时直接退出                                                                                       |
 
 **额外端口转发**
 
 | 变量            | 默认值 | 说明                                                                                                                                                                                                    |
 | --------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `PORT_FORWARDS` | *(空)* | 空格/逗号分隔的 `LISTEN=HOST:PORT` 列表:nginx 额外监听每个 `LISTEN` 端口,反向代理(支持 WebSocket)到 `HOST:PORT` —— 通常是同一 docker 网络里的兄弟容器。详见 [Docker 网络(compose)](#docker-网络compose) |
+| `PORT_FORWARDS` | *(空)* | 空格/逗号分隔的 `LISTEN=HOST:PORT` 列表:nginx 额外监听每个 `LISTEN` 端口,反向代理(支持 WebSocket)到 `HOST:PORT` —— 通常是同一 docker 网络里的兄弟容器。每个条目都在启动时校验:目标必须是 `HOST:PORT`(DNS 主机名、IPv4 或 `[IPv6]`,端口 1–65535),监听端口必须是 1–65535 且不带前导零;不合法的条目会让容器带明确错误直接退出,而不是等到 nginx 启动后才失败。详见 [Docker 网络(compose)](#docker-网络compose) |
 
 **Selkies**
 
@@ -410,6 +421,7 @@ docker compose build --build-arg CHROME_VERSION=<version>
 | `CHROMIUM_SANDBOX`          | `auto`                                                                                              | Chromium 自身的沙箱(主浏览器和 context 浏览器):`auto` = 浏览器以非特权用户运行(`RUN_USER` 不为 `0`,即默认情况)**且**容器允许创建 user namespace 时开启,否则使用 `--no-sandbox`;`off` = 始终 `--no-sandbox`。见[权限降级(`RUN_USER`)](#权限降级run_user) |
 | `CHROMIUM_ALLOW_FILE_URLS`  | `false`                                                                                             | `true` = 浏览器可以打开 `file://` URL。默认禁止(托管策略 `URLBlocklist`),因为网页或 CDP 客户端可以借浏览器读取其用户能读的任何文件 —— 包括登录的会话密钥。按路径指定文件的 CDP 命令由 `CDP_FILE_DIRS` 管 |
 | `CHROMIUM_ALLOW_DEVTOOLS`   | `true`                                                                                              | `false` = 浏览器不打开任何 DevTools 窗口(托管策略 `URLBlocklist`:`devtools://*`、`chrome://inspect`)。DevTools 窗口通过一条自己的通道向页面发送 CDP,绕过 CDP 网关的检查,而 CDP 客户端可以打开它(按一个快捷键,或在 `chrome://inspect` 里点一下)—— 不允许 CDP 客户端越过 `CDP_FILE_DIRS` 时设为 `false`。CDP 端点本身不受影响 |
+| `CHROME_BIN`                | `/opt/chrome-for-testing/chrome`                                                                   | 每个浏览器(主浏览器和隔离浏览器)运行的可执行文件 —— 默认是镜像安装的 Chrome for Testing。很少改动:用于衍生镜像,或挂载进容器的自行构建。路径不可执行时容器在启动时直接退出 |
 
 **CDP 网关**(见 [CDP 网关](#cdp-网关带登录态的隔离-context))
 
@@ -428,6 +440,8 @@ docker compose build --build-arg CHROME_VERSION=<version>
 | `TZ`                | `UTC`          | 容器时区(任意 IANA 时区,如 `Asia/Shanghai`)                                                                                                                                                                          |
 | `DISPLAY_BACKEND`   | `wayland`      | 有头浏览器所在的桌面:`wayland` = labwc,一个无头 Wayland 合成器 + 窗口管理器,由 Selkies 在 GPU 上采集 —— 挂了 GPU 时,动画页面的 CPU 占用降低数倍,见 [Wayland 桌面](#wayland-桌面display_backendwayland);`x11` = Xvfb(+ picom)—— 使用 NVIDIA GPU 时请选它 |
 | `RUN_USER`          | `browser`      | 桌面栈(Xvfb 或 labwc、picom、PulseAudio、selkies、chromium、CDP 网关、认证服务)与 nginx *worker* 的运行用户 —— 未设置/为空 = `browser`(uid 1001,镜像内置);也可填已存在的用户名或 `uid[:gid]`;`0` = 全部以 root 运行。PID 1 与 nginx master 保持 root。见[权限降级(`RUN_USER`)](#权限降级run_user) |
+
+`XDG_RUNTIME_DIR`、`PULSE_RUNTIME_PATH` 和 `PULSE_SERVER` 是桌面服务的标准环境变量，由镜像自行设置。它们可以被覆盖，但镜像不校验它们，各服务也按镜像自己的取值工作：覆盖它们不受支持，风险自负。
 
 ### 权限降级(`RUN_USER`)
 
@@ -449,8 +463,8 @@ RUN_USER=0             # 不降权:所有进程以 root 运行
 
 * 接受已存在的用户名(镜像内置 `browser`,uid 1001)或 `uid[:gid]`;数字 id 缺失的 passwd/group 条目会在启动时合成。`0`(以及 `0:<gid>` 或 `root`)关闭降权 —— 此时下面各条都不适用。
 * PID 1 与 nginx **master** 保持 root:nginx 绑定(默认为特权的)监听端口并读取 TLS 密钥,监督进程负责准备浏览器 profile。其余进程经 `setpriv` 以无 capability 状态启动。
-* 浏览器 profile(`/browser/user-data`)每次启动都会 `chown` 给该用户 —— 首次迁移较大的 root 属主 profile(例如 0.2.0 之前的版本默认以 root 运行留下的)需要一点时间,之后只是空遍历。
-* GPU 设备节点保持可用:`/dev/dri` / NVIDIA 节点的宿主机 gid 会被加入补充组。
+* 浏览器 profile(`/browser/user-data`)每次启动都会 `chown` 给该用户 —— 首次迁移较大的 root 属主 profile(例如 0.1.5 之前的版本默认以 root 运行留下的)需要一点时间,之后只是空遍历。
+* 运行用户保留自己的补充组(镜像的 `browser` 用户属于 `users`,自定义用户的组关系同理),另外还会加上每个 `/dev/dri` / NVIDIA 节点在宿主机上的 gid,因此 GPU 设备节点保持可用。
 * CDP/web 端口保持不变。收益是文件系统/权限隔离 —— 浏览器被攻破后不再能以 root 写文件。
 * 如果容器还允许创建 user namespace,**Chromium 沙箱**(`CHROMIUM_SANDBOX=auto`)也会随之开启:Chromium 会把渲染进程限制在独立的 user、PID、network namespace 中,并加上 seccomp-BPF(可在 `chrome://sandbox` 查看)。Docker 默认的 seccomp 配置禁止 user namespace,因此需要一个允许它的配置 —— 例如在 compose override 里写 `security_opt: ["seccomp=unconfined"]`(`docker run` 用 `--security-opt seccomp=unconfined`),代价是容器本身失去 syscall 过滤。入口脚本每次启动都会探测,并在日志里输出 `chromium: sandboxed …` 或没有开启的原因;条件不满足时浏览器继续使用 `--no-sandbox`。Chromium 的 setuid 辅助程序绕不过这个限制(它创建同样的 namespace 也需要 `CAP_SYS_ADMIN`),所以镜像里没有安装它。以 root 运行(`RUN_USER=0`)时 Chromium 根本无法启用沙箱。
 
@@ -480,7 +494,7 @@ COMPOSE_FILE=compose.yaml:compose.https.yaml
 
 一条配置同时发布 `https://localhost:8443` 并开启 HTTPS。
 
-**方式 B —— 使用自己的证书:** 把 `fullchain.pem` + `privkey.pem` 放进宿主机 `./tls` 目录,再用上面的 overlay(或设 `ENABLE_HTTPS=true`)。已存在的有效证书对永远原样复用;损坏的证书对(无法解析、证书与私钥不匹配,或只存在其中一个文件)会让容器带明确错误直接退出,而不是被悄悄替换。
+**方式 B —— 使用自己的证书:** 把 `fullchain.pem` + `privkey.pem` 放进宿主机 `./tls` 目录,再用上面的 overlay(或设 `ENABLE_HTTPS=true`)。已存在的有效证书对永远原样复用;损坏的证书对(无法解析、证书与私钥不匹配,或只存在其中一个文件)会让容器带明确错误直接退出,而不是被悄悄替换。加密的私钥同样会被拒绝 —— 容器无法回应口令提示:先解密(`openssl pkey -in privkey.pem -out decrypted.pem`),再把解密后的文件作为 `privkey.pem` 挂载。
 
 bridge 模式下,`ENABLE_HTTPS=true` 但*不*用 overlay = HTTPS 只在 docker 网络内可用(例如挂在另一个反向代理后面),宿主端口不发布。使用 `compose.host.yaml` 时,`ENABLE_HTTPS=true` 会直接在 `HTTPS_PORT` 提供 HTTPS;若要挂载 `./tls` 持久化证书,把 `compose.https.yaml` 放在它前面(端口映射被丢弃,挂载保留)。没有 `./tls` 挂载时,自签证书对只留在容器内,容器重建时会重新生成。
 
@@ -587,6 +601,7 @@ COMPOSE_FILE=compose.yaml:compose.host.yaml
 
 * 容器启动 == 服务启动:入口脚本是一个极简 PID 1 监管器,**任一服务退出即退出**,配合 `--restart always` / `restart: always` 即为自动恢复。
 * Compose 共用的健康检查脚本按与启动时相同的规则规范化两个路径前缀。每 30 秒探测 Web 入口的 `<控制台前缀>/api/settings`；启用 Selkies 时同时检查 `<桌面前缀>/`,启用 CDP 时同时检查 CDP 入口的 `/json/list`。使用容器侧监听端口,正常响应或受保护入口的 401 均视为就绪,桌面首页的重定向也视为正常。这些探测不会启动浏览器。直接 `docker run` 没有健康检查(镜像本身未定义)。
+* `ENABLE_SELKIES`、`ENABLE_CDP`、`ENABLE_HTTPS` 和 `ENABLE_AUTH` 只接受 `true` 或 `false`。其他取值(`1`、`yes`、`on`)会让容器在启动时直接退出，报错里写明是哪个变量。
 * 同时设置 `ENABLE_SELKIES=false` 和 `ENABLE_CDP=false` 是配置错误,会立即失败。
 * 日志在容器内 `/tmp/*.log`(`xvfb.log` 或 `labwc.log`、`picom.log`、`desktop-background.log`、`pulseaudio.log`、`chromium.log`、`cdp-gateway.log`、`nginx/*.log` 等);`docker compose logs` 显示入口脚本自身以及 Selkies、nginx 的输出。`nginx/access.log` 不记录 CDP 端口上的 `/json/*` 请求(CDP 客户端会轮询它们,常常每秒一次)。
 
@@ -596,7 +611,15 @@ COMPOSE_FILE=compose.yaml:compose.host.yaml
 docker compose build            # 或:docker build -t agentene/browser .
 ```
 
-单阶段 Dockerfile,各部分各自成层地安装:Node.js、Chrome for Testing 及其系统依赖、nginx、Xvfb/PulseAudio/labwc、Selkies 官方 release wheel,以及 CDP 网关的 npm 依赖(按 lockfile `npm ci`)。Chrome 直接从 Chrome for Testing 官方存储桶下载(不经过 Playwright);Selkies 及其 `pixelflux`/`pcmflux` 依赖从各自的 GitHub release 下载。
+[`Dockerfile`](Dockerfile) 共三个 stage。两个小的构建 stage 编译没有现成软件包的东西：Selkies 设备 interposer(摄像头/手柄的 `LD_PRELOAD` 库，由 `SELKIES_VERSION` 的源码包编译)以及打过补丁的 `swaybg` 和 X11 背景 helper。最后一个 stage 是 `ubuntu:26.04` 运行镜像，每一层各管一件事：Node.js(`browser` 用户也在这一层创建)、nginx、桌面栈及 Selkies 的系统依赖(Xvfb、picom、labwc、PulseAudio、Mesa / VA-API / Vulkan 用户态)、Selkies release wheel 及其带哈希的 pip 锁文件、CDP 网关的 npm 依赖(按 lockfile `npm ci`)、Chrome for Testing 及其系统依赖和字体，最后是各服务的源码和监管脚本(`COPY` 层)。Chrome 直接从 Chrome for Testing 官方存储桶下载(不经过 Playwright);Selkies 及其 `pixelflux`/`pcmflux` 依赖从各自的 GitHub release 下载。
+
+Chrome 层刻意排在所有大层之后：`CHROME_VERSION` 是唯一每天都会变的钉版，升级时只重建这一层 —— Node、nginx、Selkies 和 npm 依赖都不动。
+
+各项下载分别用什么校验(构建参数见上面的表格):
+
+* Selkies 源码包和三个 Selkies release wheel 按 sha256 钉住(`*_SHA256`),pip 以 `--require-hashes` 把它们和带哈希的锁文件 [`requirements/runtime.txt`](requirements/runtime.txt) 一起安装。
+* NodeSource 软件源密钥先与 `NODESOURCE_PGP_FINGERPRINT` 核对，apt 才信任它。
+* 只有 `chrome.zip` 故意不钉 sha256：Chrome for Testing 不公布校验和，而且钉版每天都在变。作为替代，构建时检查压缩包自带的 CRC、`chrome --version` 输出的正好是 `CHROME_VERSION`，以及启动后的构建在 `/json/version` 里报告同一版本。
 
 `docker build --check .` 通过,无警告。
 
@@ -615,14 +638,16 @@ node update-chrome-node.mjs --node 22        # 强制指定 Node 主版本,而�
 
 [![ci](https://github.com/agentene/browser/actions/workflows/ci.yaml/badge.svg)](https://github.com/agentene/browser/actions/workflows/ci.yaml)
 
-每个 pull request 以及每次推送到 `main` 或 `dev` 都会运行相同的 `lint` 和 `verify` 作业。`lint` 运行静态检查（hadolint、`docker build --check`、shellcheck、`node --check`、`py_compile`）和单元测试。随后，`verify` 构建 `linux/amd64` 镜像，将其加载到运行器的本地 Docker，再用该镜像对 CDP 端点、Web UI、CDP 网关以及 Wayland 和 X11 桌面运行冒烟测试。推送到 `dev` 的流水线在 `verify` 后结束。[CI 工作流](.github/workflows/ci.yaml)
+每个 pull request 以及每次推送到 `main` 或 `dev` 都会运行相同的 `lint` 和 `verify` 作业。`lint` 运行静态检查（hadolint、`docker build --check`、shellcheck、`node --check`、`py_compile`）和单元测试，Node 版本是镜像钉住的主版本。随后，`verify` 构建 `linux/amd64` 镜像，再用该镜像对 CDP 端点、Web UI、CDP 网关以及 Wayland 和 X11 桌面运行冒烟测试。推送到 `dev` 的流水线在 `verify` 后结束。[CI 工作流](.github/workflows/ci.yaml)
 
 关窗测试会检查隔离浏览器进程是否退出、配置目录是否保留。如果 `wlrctl` 在关闭 Wayland 窗口时收到 `SIGSEGV`，测试还会检查目标窗口是否已从合成器的窗口列表中消失。在桌面缩放测试前后，CI 都会通过 Selkies 的 Unix 套接字访问 `/browser/`，确认桌面仍可用。
 
-只有 `main` 会发布版本 —— `dev` 与特性分支只做测试。合入 `main` 的变更构成一次发布时(见下文),同一次 CI 运行会构建并发布 `linux/amd64` 镜像(Dockerfile 只支持这一种架构);只有改了 `VERSION` 的发布才打 git 标签:
+发布的镜像就是被测试过的镜像。在可能发布的运行里（推送到 `main`、推送 `v*` 标签、在 `main` 上手动运行），`verify` 把构建出的镜像以临时的 `verify-<run>-<attempt>-<sha>` 标签推到 GHCR，冒烟测试跑在按摘要（digest）拉取的同一个镜像上；随后 `publish` 只是把该摘要重新打上下面的发布标签 —— 绝不二次构建。pull request 和推送到 `dev` 的运行只加载镜像。
+
+只有 `main` 会发布版本 —— `dev` 与特性分支只做测试。合入 `main` 的变更构成一次发布时(见下文),同一次 CI 运行会发布 `linux/amd64` 镜像(Dockerfile 只支持这一种架构);只有改了 `VERSION` 的发布才打 git 标签:
 
 * **GHCR**:`ghcr.io/agentene/browser`(使用内置 `GITHUB_TOKEN`)
-* **Docker Hub**:`agentene/browser`(与 GHCR 同为 `<owner>/<repo>` 路径;需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`,且该账号有权推送到此命名空间;未配置则跳过)
+* **Docker Hub**:`agentene/browser`(与 GHCR 同为 `<owner>/<repo>` 路径;需要仓库 secrets `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`,且该账号有权推送到此命名空间;未配置则跳过。Docker Hub 登录失败只是一条警告 —— GHCR 照常发布)
 
 版本规则:项目自身版本 `X.Y.Z`(semver)记录在 [`VERSION`](VERSION) 文件中,手动升级。发布分两类:
 
@@ -637,7 +662,11 @@ node update-chrome-node.mjs --node 22        # 强制指定 Node 主版本,而�
 | `<X.Y.Z>` | `0.1.0` | 该项目版本下最新的构建(随每次 Chrome 升级移动) |
 | `latest` | | 最新发布 |
 
+浮动标签 `<X.Y.Z>` 和 `latest` 只在提交位于 `main` 最前端时才移动：各发布作业一次只跑一个，重跑旧运行或在旧提交上手动运行时只推不可变标签，因此 `latest` 永远不会退回旧代码。
+
 合入 `main` 时既没改 `VERSION` 也没改 Chrome 版本,则不发布任何版本(运行中会留下 notice)—— 所以请在 `dev` 上先升级 `VERSION` 再合并。`publish` job 会拒绝既不是所在提交的 `v<VERSION>`、也不是 `v<VERSION>-<chrome 版本>` 的 git 标签,以及所在提交不在 `main` 上的标签。发布版本不推 `sha-<短哈希>` 标签;只有在 `main` 上手动运行 workflow(无标签)时才推,且只推这一个。
+
+各 workflow 把用到的每个 GitHub Action 都钉到 commit SHA;由 [Dependabot](.github/dependabot.yaml) 保持更新(每周一次;它的 PR 以 `dev` 为目标，因此每次升级合并前都会跑 CI)。
 
 ### 上游版本自动更新
 
@@ -647,10 +676,10 @@ node update-chrome-node.mjs --node 22        # 强制指定 Node 主版本,而�
 2. 自动开启一个包含变更 diff 的 bump PR;
 3. `ci.yaml` 在该 PR 上运行(lint + 完整构建 + 冒烟测试);
 4. CI 全绿后 PR 以 squash 方式自动合并;
-5. 同一次运行中的 `publish` job 构建镜像 → 以 `<X.Y.Z>-<chrome 版本>` 发布到 GHCR / Docker Hub(Chrome 升级不打 git 标签);
-6. `ci.yaml` 中的 `cleanup-update-branch` job 删除已合并的 `chore/chrome-update` 分支(若新一轮 bump 已复用该分支则保留)。
+5. 同一次运行中的 `publish` job 给被测试过的镜像重新打标签 → 以 `<X.Y.Z>-<chrome 版本>` 发布到 GHCR / Docker Hub(Chrome 升级不打 git 标签);
+6. `ci.yaml` 中的 `cleanup-update-branch` job 删除已合并的 `chore/chrome-update` 分支(若新一轮 bump 已复用该分支则保留);
 
-合入 main 的 `VERSION` 变更仍由 `release-tag` job 打成代码版本标签 `v<X.Y.Z>`(一次合并同时改了 `VERSION` 和 Chrome 版本时,以代码版本为准)。每个 git 标签只发布一次:标签已存在时 job 跳过并给出警告 —— 要再次发布代码改动,请升级 `VERSION`。
+合入 main 的 `VERSION` 变更仍由 `release-tag` job 打成代码版本标签 `v<X.Y.Z>`(一次合并同时改了 `VERSION` 和 Chrome 版本时,以代码版本为准)。每个 git 标签只发布一次:标签已存在于另一个提交上时 job 跳过并给出警告 —— 要再次发布代码改动,请升级 `VERSION`。如果是某次发布运行的重跑(标签已指向本提交),则会再次触发发布，镜像不会被静默漏发。
 
 要实现全自动,需一次性配置:
 
@@ -681,6 +710,7 @@ node update-chrome-node.mjs --node 22        # 强制指定 Node 主版本,而�
 
 | 现象                                           | 处理                                                                                                                                                                                                                    |
 | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 容器一启动就退出，日志里有一行点名某个变量的 `ERROR:` | 该变量的取值镜像不接受，例如 `ENABLE_…=1`、`LISTEN_ADDR=1.2.3.4:5` 或格式不对的 `PORT_FORWARDS` 条目。这一行会写明接受什么 —— 见[配置](#环境变量);用 Compose 时 `docker compose logs browser` 可以看到。 |
 | `curl :9222/json/version` 失败                 | `docker compose logs`;查看容器内 `/tmp/chromium.log`。端口被占?改 `CDP_PORT`。                                                                                                                                          |
 | 使用 host 网络时容器反复重启 | 查看 `docker compose logs` 或 `/tmp/nginx/error.log`，找到已被占用的端口，然后将对应的 `HTTP_PORT`、`HTTPS_PORT` 或 `CDP_PORT` 改为空闲端口。 |
 | 桌面或控制台打不开                                  | 查看 `/tmp/nginx/error.log` 和 `/tmp/cdp-gateway.log`。桌面串流需要 `ENABLE_SELKIES=true`,控制台 `/console/` 独立可用。                                                                                                     |
@@ -688,7 +718,7 @@ node update-chrome-node.mjs --node 22        # 强制指定 Node 主版本,而�
 | 隔离 session 报错 `CDP context limit reached`  | 当前为 `reject` 模式,或所有运行浏览器均暂不可休眠。查看卡片原因、关闭空闲 session,或提高 **隔离浏览器运行上限**。网关日志在 `/tmp/cdp-gateway.log`,各 context 的 Chromium 日志在 `$CDP_CONTEXTS_DIR/<context>/chromium.log`(仅在 context 存活期间存在:目录随 context 一起删除,启动失败时也一样 —— 此时原因见网关日志)。     |
 | 重启后提示 profile "in use by another process" | 正常情况会自动清理;仍出现就 `rm browser/user-data/Singleton*`。                                                                                                                                                          |
 | 旧配置目录语言未生效                           | 在 Web 配置页选择并保存**浏览器语言**，随后重新启动目标浏览器；无需重启容器。                                                                                                                                           |
-| HTTPS 报错                                     | 证书对损坏或不完整时会快速失败 —— 修复或删除 `tls/fullchain.pem` + `tls/privkey.pem`(删掉后重新生成自签对)。                                                                                                                    |
+| HTTPS 报错 | 证书对损坏或不完整时会快速失败 —— 修复或删除 `tls/fullchain.pem` + `tls/privkey.pem`(删掉后重新生成自签对)。加密的私钥同样会被拒绝：请挂载解密后的私钥。 |
 
 ## 参与贡献
 

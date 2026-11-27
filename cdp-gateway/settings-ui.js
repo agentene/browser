@@ -125,9 +125,8 @@
         } else if (field.apply === 'restart') {
           hints.push(t('settingRestart'));
         } else if (name === 'browser.language') {
+          // the schema's one 'next-start' setting: this hint says so for it
           hints.push(t(state.capabilities.browser ? 'settingLanguage' : 'settingLanguageOnly'));
-        } else if (field.apply === 'next-start') {
-          hints.push(t('settingNextStart'));
         }
         if (name === 'browser.language') hints.push(t('settingLanguageAuto'));
         if (field.available && name === 'desktop.resolution') hints.push(t('settingResolution'));
@@ -154,15 +153,21 @@
     }
     // Keep hidden edits in the draft for switching back, but do not apply them.
     const editedFields = () => [...dirty].filter((name) => !rows.get(name).element.hidden);
+    // The settings a save takes up again: one the gateway could not apply is
+    // sent once more. An error under the name of no setting — the unreadable
+    // settings file, "browser.settingsFile" — is only reported: nothing of it
+    // goes into a patch, and it does not by itself make Save available (it
+    // goes with whatever is saved next).
+    const failed = () => Object.keys(state?.errors || {}).filter((name) => rows.has(name));
     return {
       update, open, render,
       close() { draft = null; dirty.clear(); onDirty(); },
       ready: () => !!state?.revision,
-      dirty: () => editedFields().length > 0 || Object.keys(state?.errors || {}).length > 0,
+      dirty: () => editedFields().length > 0 || failed().length > 0,
       async save(call, ask) {
         if (!draft || !state) throw new Error(t('settingsNotLoaded'));
         const patch = {};
-        const changed = new Set([...editedFields(), ...Object.keys(state.errors || {})]);
+        const changed = new Set([...editedFields(), ...failed()]);
         for (const name of changed) {
           const [s, k] = name.split('.');
           (patch[s] ??= {})[k] = rows.get(name)?.element.hidden ? state.values[s][k] : draft[s][k];

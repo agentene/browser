@@ -49,10 +49,10 @@ let aiSent = '[]';
 let tickRunning = Promise.resolve();
 let tickQueued = null;
 
-export function broadcast(ops, to = subscribers) {
+export function broadcast(ops) {
   if (!ops.length) return;
   const msg = JSON.stringify({ ops });
-  for (const ws of to) {
+  for (const ws of subscribers) {
     if (ws.readyState !== WebSocket.OPEN) continue;
     if (ws.bufferedAmount > MAX_BUFFERED) {
       log(`console subscriber too slow (${ws.bufferedAmount} bytes waiting): disconnected`);
@@ -235,10 +235,16 @@ export async function subscribe(ws) {
   ws.on('close', () => {
     subscribers.delete(ws);
     if (subscribers.size) return;
-    if (tickTimer) unwatchInput(); // watched since the first subscriber came in
+    // Only what this console started is stopped: the tick loop is what
+    // switched the watchers on (below). A subscription that leaves before
+    // its first tick completed started nothing — an unwatch on its behalf
+    // would end the front watcher the input overlay is using.
+    if (tickTimer) {
+      unwatchInput();
+      if (DESKTOP_ENABLED) unwatchFront();
+    }
     clearInterval(tickTimer);
     tickTimer = null;
-    if (DESKTOP_ENABLED) unwatchFront();
     for (const view of views.values()) stopCast(view);
     tickRunning.then(() => {
       if (!subscribers.size) closeTabListingsExcept();

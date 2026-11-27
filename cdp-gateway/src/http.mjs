@@ -24,7 +24,7 @@ async function handleRequest(req, res, route, restart) {
     if (await route(req, res, url, restart)) return;
     send(res, 404, { error: `not found: ${url.pathname}` });
   } catch (err) {
-    log(`HTTP ${req.method} ${url.pathname}: ${err.message}`);
+    log(`HTTP ${req.method} ${url.pathname}: ${err?.message ?? err}`);
     if (res.headersSent) {
       res.destroy();
     } else if (err instanceof HttpError) {

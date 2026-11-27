@@ -76,6 +76,12 @@ const MAIN_TRACKED = /^\{"method":"Target\.(attachedToTarget|detachedFromTarget|
 // Context chromium replies the gateway reads: the window id it rewrites.
 const READ_CONTEXT_REPLIES = new Set(['Browser.getWindowForTarget']);
 
+// Commands whose result carries nothing the gateway tracks (no target,
+// context or window id): a context chromium's reply to one of them needs no
+// look through the frame. Every other domain's is looked at as before, so a
+// command yet unknown here keeps its bookkeeping.
+const PLAIN_RESULTS = /^(Runtime|Page|Network|Fetch|DOM|CSS|Emulation|Input|Log|Performance|Profiler|Security|Console|Debugger|HeapProfiler|Accessibility|Animation|WebAuthn|Storage)\./;
+
 // The window id a client gets for a context chromium window, and back: the
 // negated id. Each chromium numbers its windows on its own (SessionID), and
 // the context chromium's profile is a clone of the main's, so it carries on
@@ -87,6 +93,17 @@ export function contextWindowId(windowId) {
 }
 
 const realWindowId = contextWindowId;
+
+// A context's teardown is not awaited where the client is told of it. A
+// failure in it is logged: left alone it would be an unhandled rejection,
+// which used to take the whole gateway — and with it every browser — down.
+function destroyContext(context, reason) {
+  try {
+    context.destroy(reason).catch((err) => log(`${context.name}: destroying (${reason}): ${err.message}`));
+  } catch (err) {
+    log(`${context.name}: destroying (${reason}): ${err.message}`);
+  }
+}
 
 // A client command's params as an object: chromium refuses any other kind
 // itself, but the gateway reads them first (and a null would throw).
@@ -203,11 +220,17 @@ export class Mux {
       }
       return;
     }
+    let wire = msg;
     if (msg.id !== undefined) {
-      this.mainInFlight.set(msg.id, msg);
-      if (READ_MAIN_REPLIES.has(msg.method)) this.pending.set(msg.id, { origin: 'main', msg });
+      // The gateway's own commands count up from INTERNAL_ID_BASE; a client
+      // id that is one of those in flight goes up under a fresh id, and its
+      // reply gets the client's own back (fromUpstream) — the same as on a
+      // context chromium (toContext)
+      if (msg.id >= INTERNAL_ID_BASE && this.internal.get(msg.id)?.target === 'main') wire = { ...msg, id: this.freshId() };
+      this.mainInFlight.set(wire.id, msg);
+      if (wire !== msg || READ_MAIN_REPLIES.has(msg.method)) this.pending.set(wire.id, { origin: 'main', msg });
     }
-    this.sendMain(msg);
+    this.sendMain(wire);
   }
 
   sendContext(msg) {
@@ -232,7 +255,7 @@ export class Mux {
       // the gateway's own commands there count up from INTERNAL_ID_BASE; a
       // client id that is one of those in flight goes up under a fresh id,
       // and its reply gets the client's back (fromUpstream)
-      if (this.internal.has(msg.id)) msg = { ...msg, id: this.nextInternalId++ };
+      if (this.internal.has(msg.id)) msg = { ...msg, id: this.freshId() };
       this.pending.set(msg.id, { origin: 'context', msg: answerAs });
     }
     this.sendContext(msg);
@@ -267,10 +290,17 @@ export class Mux {
     this.sendClient({ id: msg.id, sessionId: msg.sessionId, error: { code: -32000, message } });
   }
 
+  // An upstream id that is nobody's at the moment: not one of the gateway's
+  // own (the counter has left those behind), and not a client's in flight.
+  freshId() {
+    let id;
+    do id = this.nextInternalId++; while (this.pending.has(id) || this.mainInFlight.has(id));
+    return id;
+  }
+
   // A command of the gateway's own on an upstream; resolves with its result.
   internalSend(target, method, params) {
-    let id;
-    do id = this.nextInternalId++; while (this.pending.has(id)); // not a client's id in flight
+    const id = this.freshId();
     return new Promise((resolve, reject) => {
       this.internal.set(id, { resolve, reject, method, target });
       const msg = { id, method, params };
@@ -319,7 +349,7 @@ export class Mux {
         if (this.alias && params.browserContextId === this.alias) {
           const context = this.context;
           this.reply(msg, {});
-          context?.destroy('context disposed by client');
+          if (context) destroyContext(context, 'context disposed by client');
           return;
         }
         if (this.innerContexts.delete(params.browserContextId)) {
@@ -565,7 +595,7 @@ export class Mux {
       this.alias = `CONTEXT${context.name.replace(/\D/g, '')}${Date.now().toString(16).toUpperCase()}`;
       ws.on('message', (data) => this.fromUpstream('context', data));
       ws.on('close', () => {
-        if (this.context === context) context.destroy('context connection closed');
+        if (this.context === context) destroyContext(context, 'context connection closed');
       });
       // mirror the client's target-tracking setup onto the new browser so
       // its pages reach the client the same way the main browser's do
@@ -817,6 +847,13 @@ export class Mux {
         if (pending.msg.id !== id || READ_MAIN_REPLIES.has(pending.msg.method)) return true;
         if (origin === 'context' && READ_CONTEXT_REPLIES.has(pending.msg.method)) return true;
         this.pending.delete(id);
+        // The reply is nobody's to rewrite now. On a context chromium its
+        // result may still carry a target or a context to track
+        // (trackContextMessage), so only a command known to carry none is
+        // let through unread — and never while a stand-in session exists,
+        // whose id a reply's sessionId may need back. Unread, a screenshot
+        // costs nothing here; read, it was searched five times end to end.
+        if (origin === 'context' && !this.browserSessionOf.size && PLAIN_RESULTS.test(pending.msg.method)) return false;
       }
     }
     if (origin === 'main') return MAIN_TRACKED.test(head);
@@ -896,7 +933,7 @@ export class Mux {
     this.closed = true;
     muxes.delete(this);
     notifyChange();
-    this.context?.destroy(reason);
+    if (this.context) destroyContext(this.context, reason);
     this.main?.close();
     if (this.client.readyState === WebSocket.OPEN) this.client.close();
   }

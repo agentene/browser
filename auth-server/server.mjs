@@ -20,15 +20,22 @@
 //                         (first start; code: the setup code the entrypoint
 //                         prints in the container log, AUTH_SETUP_CODE)
 //   POST /api/login       {username, password}
-//   POST /api/logout
+//   POST /api/logout      ends the presented session: its tokens are refused
+//                         from then on (revocations.mjs)
 //   POST /api/renew       a fresh session cookie once the current one is due;
 //                         {renewIn: ms until the next one is due | null = none
 //                         to keep alive}, 401 without a session
 //   PUT  /api/credentials {currentPassword, username, password}
-//   PUT  /api/apikey      {apiKey, currentPassword | currentApiKey}; empty key removes it
+//   PUT  /api/apikey      {apiKey, currentPassword | currentApiKey}; "" (or
+//                         null) removes the key — a request without the
+//                         apiKey field is refused (400), it must not remove
+//                         it by accident
 // With web login enabled, both changes require a session and the current
 // password. With web login disabled, stored credentials are ignored and an
 // existing API key is required to change or remove it.
+// An error reply is {error: message, code}: code is the stable name of a
+// message the pages translate (ui.js: errorText); an unexpected failure is
+// only logged and answered as {error: 'internal error', code: 'internal'}.
 // The state lives in AUTH_FILE (store.mjs).
 
 import fs from 'node:fs';
@@ -36,9 +43,10 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Limiter } from './src/limiter.mjs';
+import { Revocations } from './src/revocations.mjs';
 import { apiKeyFrom, parseCookies, randomToken, safeEqual } from './src/secrets.mjs';
 import { AuthStore, InputError, SESSION_RENEW_AFTER_MS, SESSION_TTL_MS } from './src/store.mjs';
-import { extendWatches, revokeOtherSessions, watchSession } from './src/session-watches.mjs';
+import { extendWatches, revokeOtherSessions, revokeSession, watchSession } from './src/session-watches.mjs';
 
 const env = process.env;
 // A unix socket, not a loopback port: a page in the browser can open any
@@ -55,9 +63,17 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 // prints it in the container log): reaching the page first is not enough to
 // claim the browser. One of its own (in its log) when started without one.
 const SETUP_CODE = WEB_LOGIN && (env.AUTH_SETUP_CODE || randomToken(9));
+// docker stop SIGKILLs the service two seconds after its SIGTERM
+// (entrypoint/lib/supervisor.sh): a connection still open this long after
+// is closed, not waited for.
+const STOP_GRACE_MS = 1000;
 
 const log = (msg) => console.log(`[auth] ${new Date().toISOString()} ${msg}`);
 const store = new AuthStore(FILE, log);
+// Sessions ended by a logout. In memory only: a restart of the service
+// forgets them — it rotates nothing else either, the tokens are stateless
+// by design.
+const revocations = new Revocations();
 const limiter = new Limiter();
 const PAGE = fs.readFileSync(path.join(ROOT, 'page.html'), 'utf8');
 const UI = fs.readFileSync(path.join(ROOT, 'ui.js'));
@@ -74,6 +90,12 @@ function send(res, status, body, headers = {}) {
     ...headers,
   });
   res.end(body === undefined ? undefined : isText ? body : JSON.stringify(body));
+}
+
+// An error reply. `code` names the message for the pages' translations;
+// they show `message` when they do not know the code.
+function fail(res, status, message, code) {
+  return send(res, status, code ? { error: message, code } : { error: message });
 }
 
 const clientAddress = (req) => req.headers['x-real-ip'] || req.socket.remoteAddress || '?';
@@ -96,7 +118,11 @@ function sessionCookie(req, token) {
   return `${store.cookieName}=${token || ''}; ${attrs.join('; ')}`;
 }
 
-const sessionOf = (req) => store.session(parseCookies(req.headers.cookie).get(store.cookieName));
+// The request's session: a valid token that was not logged out.
+const sessionOf = (req) => {
+  const session = store.session(parseCookies(req.headers.cookie).get(store.cookieName));
+  return session && revocations.has(session.sid) ? null : session;
+};
 
 function authorized(req) {
   return !WEB_LOGIN || !!sessionOf(req);
@@ -139,34 +165,39 @@ function pathHeader(req, name, fallback) {
   return /^\/[A-Za-z0-9._~/-]*$/.test(v) ? v : fallback;
 }
 
-// The page in a mode, with its API base (nginx: X-Auth-Base) and the page
-// it links back to (X-Auth-Home: the configured console entry path).
+const escapeHtml = (text) => String(text).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+
+// The page in a mode, with its API base (nginx: X-Auth-Base), the page it
+// links back to (X-Auth-Home: the configured console entry path) and the
+// credentials file it names when that cannot be read (AUTH_FILE).
 function page(req, res, mode, status) {
   const base = pathHeader(req, 'x-auth-base', '/__auth/');
   const client = mode === 'account' ? `<script src="${base}client.js" data-web-login="${WEB_LOGIN}"></script>` : '';
-  const html = PAGE.replace('{{CLIENT}}', client).replace('{{BASE}}', base)
-    .replace('{{HOME}}', pathHeader(req, 'x-auth-home', '/'))
-    .replace('{{MODE}}', mode).replace('{{CDP}}', String(CDP));
+  // (replaceAll: {{BASE}} is in more than one place)
+  const html = PAGE.replaceAll('{{CLIENT}}', client).replaceAll('{{BASE}}', base)
+    .replaceAll('{{HOME}}', pathHeader(req, 'x-auth-home', '/'))
+    .replaceAll('{{FILE}}', escapeHtml(FILE))
+    .replaceAll('{{MODE}}', mode).replaceAll('{{CDP}}', String(CDP));
   send(res, status, html, { 'Content-Type': 'text/html; charset=UTF-8' });
 }
 
 // Checks a secret the caller has to know against `ok`, rate-limited like the
-// login; throws `message` (403) when it is wrong.
-async function requireSecret(req, ok, message) {
+// login; throws `message` (403, `code`) when it is wrong.
+async function requireSecret(req, ok, message, code = '') {
   const address = clientAddress(req);
   const wait = limiter.blockedFor(address);
-  if (wait) throw new InputError(`too many failed attempts, try again in ${Math.ceil(wait / 60)} min`, 429);
+  if (wait) throw new InputError(`too many failed attempts, try again in ${Math.ceil(wait / 60)} min`, 429, 'tooManyAttempts');
   if (!(await ok())) {
     limiter.fail(address);
     log(`${message} (from ${address})`);
-    throw new InputError(message, 403);
+    throw new InputError(message, 403, code);
   }
   limiter.succeed(address);
 }
 
 // Checks the current password for a change; throws when it is wrong.
 function requirePassword(req, password) {
-  return requireSecret(req, () => store.checkLogin(store.username, password), 'the current password is wrong');
+  return requireSecret(req, () => store.checkLogin(store.username, password), 'the current password is wrong', 'currentPasswordWrong');
 }
 
 // --- routes ----------------------------------------------------------------------
@@ -179,41 +210,50 @@ async function api(req, res, name) {
     if (!session) return send(res, 401);
     return watchSession(session, res);
   }
-  if (!['POST', 'PUT'].includes(req.method)) return send(res, 405, { error: 'method not allowed' });
-  if (!sameOrigin(req)) return send(res, 403, { error: 'cross-origin request' });
+  if (!['POST', 'PUT'].includes(req.method)) return fail(res, 405, 'method not allowed');
+  if (!sameOrigin(req)) return fail(res, 403, 'cross-origin request');
   if (!WEB_LOGIN && name !== 'apikey' && name !== 'renew') {
-    return send(res, 404, { error: 'web login is disabled' });
+    return fail(res, 404, 'web login is disabled');
   }
   const body = await readJson(req);
 
   if (name === 'setup' && req.method === 'POST') {
     if (!store.hasLogin && !store.broken) {
-      await requireSecret(req, () => typeof body.code === 'string' && safeEqual(body.code.trim(), SETUP_CODE), 'the setup code is wrong');
+      await requireSecret(req, () => typeof body.code === 'string' && safeEqual(body.code.trim(), SETUP_CODE), 'the setup code is wrong', 'setupCodeWrong');
     }
     await store.setup(body);
     return send(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, store.newSession()) });
   }
   if (name === 'login' && req.method === 'POST') {
-    if (!store.hasLogin) return send(res, 409, { error: store.broken || 'not set up yet' });
+    if (!store.hasLogin) return fail(res, 409, store.broken || 'not set up yet');
     const address = clientAddress(req);
     const wait = limiter.blockedFor(address);
-    if (wait) return send(res, 429, { error: `too many failed attempts, try again in ${Math.ceil(wait / 60)} min` });
+    if (wait) return fail(res, 429, `too many failed attempts, try again in ${Math.ceil(wait / 60)} min`, 'tooManyAttempts');
     if (!(await store.checkLogin(body.username, body.password))) {
       limiter.fail(address);
       log(`failed login for "${String(body.username).slice(0, 64)}" from ${address}`);
-      return send(res, 401, { error: 'wrong user name or password' });
+      return fail(res, 401, 'wrong user name or password', 'wrongCredentials');
     }
     limiter.succeed(address);
     log(`"${store.username}" signed in from ${address}`);
     return send(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, store.newSession()) });
   }
   if (name === 'logout' && req.method === 'POST') {
+    const session = sessionOf(req);
+    if (session) {
+      // The cookie goes, and with it what it stood for: every token of
+      // this session (revocations.mjs) and the live connections it
+      // registered (their owners close their WebSockets).
+      revokeSession(session.sid);
+      revocations.revoke(session);
+      log(`"${session.u}" signed out from ${clientAddress(req)}`);
+    }
     return send(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, '') });
   }
   if (name === 'renew' && req.method === 'POST') {
     if (!WEB_LOGIN) return send(res, 200, { renewIn: null });
     const session = sessionOf(req);
-    if (!session) return send(res, 401, { error: 'sign in first' });
+    if (!session) return fail(res, 401, 'sign in first', 'signInFirst');
     const renewIn = AuthStore.renewIn(session);
     if (renewIn > 0) return send(res, 200, { renewIn });
     const token = store.newSession(session.sid);
@@ -221,9 +261,9 @@ async function api(req, res, name) {
     return send(res, 200, { renewIn: SESSION_RENEW_AFTER_MS }, { 'Set-Cookie': sessionCookie(req, token) });
   }
 
-  if (store.broken) return send(res, 409, { error: store.broken });
+  if (store.broken) return fail(res, 409, store.broken);
   const session = WEB_LOGIN ? sessionOf(req) : null;
-  if (WEB_LOGIN && !session) return send(res, 401, { error: 'sign in first' });
+  if (WEB_LOGIN && !session) return fail(res, 401, 'sign in first', 'signInFirst');
 
   if (name === 'credentials' && req.method === 'PUT') {
     await requirePassword(req, body.currentPassword);
@@ -235,11 +275,14 @@ async function api(req, res, name) {
   }
   if (name === 'apikey' && req.method === 'PUT') {
     if (WEB_LOGIN) await requirePassword(req, body.currentPassword);
-    else if (store.apiKeySet) await requireSecret(req, () => store.cdpAllowed(body.currentApiKey), 'the current API key is wrong');
+    else if (store.apiKeySet) await requireSecret(req, () => store.cdpAllowed(body.currentApiKey), 'the current API key is wrong', 'currentApiKeyWrong');
+    // The field has to be there: "" (or null) removes the key on purpose,
+    // a request that left it out must not.
+    if (!('apiKey' in body)) throw new InputError('the API key is missing: send the new key, or "" to remove the current one', 400, 'apiKeyMissing');
     store.setApiKey(body.apiKey ?? '');
     return send(res, 200, { ok: true });
   }
-  return send(res, 404, { error: `no such API: ${name}` });
+  return fail(res, 404, `no such API: ${name}`);
 }
 
 async function route(req, res) {
@@ -248,7 +291,7 @@ async function route(req, res) {
   // nginx and the WHATWG URL parser read alike (not //, which the parser
   // reads as a host; no backslash, no whitespace)
   const target = req.url || '';
-  if (!target.startsWith('/') || target.startsWith('//') || /[\\\x00-\x20\x7f]/.test(target)) return send(res, 400, { error: 'malformed request path' });
+  if (!target.startsWith('/') || target.startsWith('//') || /[\\\x00-\x20\x7f]/.test(target)) return fail(res, 400, 'malformed request path');
   const p = new URL(req.url, 'http://auth').pathname;
 
   if (p === '/check/web') {
@@ -275,13 +318,18 @@ async function route(req, res) {
   }
   const m = p.match(/^\/api\/([a-z]+)$/);
   if (m) return api(req, res, m[1]);
-  return send(res, 404, { error: `not found: ${p}` });
+  return fail(res, 404, `not found: ${p}`);
 }
 
 const server = http.createServer((req, res) => {
   route(req, res).catch((err) => {
-    if (!(err instanceof InputError)) log(`${req.method} ${req.url}: ${err.stack || err.message}`);
-    if (!res.headersSent) send(res, err.status ?? 500, { error: err.message });
+    // An unexpected error is logged with all it knows (a path, a system
+    // message); the client is only told that it happened.
+    const expected = err instanceof InputError;
+    if (!expected) log(`${req.method} ${req.url}: ${err.stack || err.message}`);
+    if (res.headersSent) return;
+    const { status, message, code } = expected ? err : { status: 500, message: 'internal error', code: 'internal' };
+    fail(res, status, message, code);
   });
 });
 fs.rmSync(SOCKET, { force: true });
@@ -298,7 +346,20 @@ server.listen(SOCKET, () => {
   const cdp = store.broken ? 'locked' : store.apiKeySet ? 'key required' : 'open';
   log(`listening on ${SOCKET}; ${FILE}: ${web}; CDP ${cdp}`);
 });
-for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
-  server.close(() => process.exit(0));
+// docker stop (the supervisor's SIGTERM, a SIGKILL two seconds later).
+// server.close() closes the connections that are idle at that moment and
+// then waits for the rest. The watches end first — but their connections
+// turn idle only once their last bytes are out, after that moment: so the
+// idle ones are closed again a tick later. What is in flight (a check, a
+// login) gets the grace to answer; what still lingers after it — a client
+// stuck mid-request, a connection nobody reads — is closed, then the
+// process exits.
+for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => {
   revokeOtherSessions();
+  server.close(() => process.exit(0));
+  setImmediate(() => server.closeIdleConnections());
+  setTimeout(() => {
+    server.closeAllConnections();
+    process.exit(0);
+  }, STOP_GRACE_MS);
 });

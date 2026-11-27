@@ -142,8 +142,9 @@ chromium_mode_flags() {
         # its rc.xml in display-wayland.sh), so no geometry is pinned here.
         MODE_FLAGS+=(--ozone-platform=wayland --start-maximized --no-first-run)
     else
-        # Headed on the Xvfb display (default): the browser window shows up in
-        # the Selkies stream, so automation can be watched live.
+        # Headed on the Xvfb display (DISPLAY_BACKEND=x11; wayland is the
+        # default): the browser window shows up in the Selkies stream, so
+        # automation can be watched live.
         # No window manager runs on this Xvfb display, so --start-maximized
         # would be inert; chrome would otherwise restore a stale window position
         # from the persisted profile (e.g. +184+163, off the screen) and
@@ -333,8 +334,11 @@ chromium_launch() {
     CHROMIUM_MAIN_FLAGS_FILE=/tmp/cdp-gateway-main-flags
     # NUL-separated, read by the gateway; the log file is pre-created for
     # the (possibly dropped) gateway, which appends a run per start
-    printf '%s\0' "${CHROMIUM_FLAGS[@]}" >"${CHROMIUM_MAIN_FLAGS_FILE}"
-    : >/tmp/chromium.log
-    give_to_run_user /tmp/chromium.log
+    printf '%s\0' "${CHROMIUM_FLAGS[@]}" >"${CHROMIUM_MAIN_FLAGS_FILE}" \
+        || die "cannot write the main browser's flags to ${CHROMIUM_MAIN_FLAGS_FILE}"
+    # The gateway refuses to launch a browser whose log it cannot open, so a
+    # log file that cannot be created or handed over must stop the startup.
+    { : >/tmp/chromium.log && give_to_run_user /tmp/chromium.log; } \
+        || die "cannot prepare the browser log /tmp/chromium.log"
     log "chromium: on demand — the CDP gateway starts it when a CDP client uses the default context or from the console"
 }

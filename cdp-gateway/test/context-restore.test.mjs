@@ -5,7 +5,7 @@ import { restoreTabs } from '../src/context-restore.mjs';
 
 // Restored targets may exist before their documents load. Advance the clock
 // on discovery to exercise slow navigation without changing tab selection.
-function restoredBrowser(t, { readyAt = 0, missing = false, loaded = false } = {}) {
+function restoredBrowser(t, { readyAt = 0, missing = false, loaded = false, vanishing = [] } = {}) {
   let now = 0;
   t.mock.method(Date, 'now', () => now);
   const key = '__agentene_restore_test';
@@ -20,6 +20,7 @@ function restoredBrowser(t, { readyAt = 0, missing = false, loaded = false } = {
   }]));
   const sessions = new Map();
   const closed = [];
+  const attachments = new Map();
   const loads = [];
   let serial = 0;
   const pipe = {
@@ -38,6 +39,9 @@ function restoredBrowser(t, { readyAt = 0, missing = false, loaded = false } = {
         return {};
       }
       if (method === 'Target.attachToTarget') {
+        // a vanishing page can be probed once, then is gone (closed by the page itself)
+        if (vanishing.includes(params.targetId) && attachments.get(params.targetId) >= 1) throw new Error('No target with given id found');
+        attachments.set(params.targetId, (attachments.get(params.targetId) ?? 0) + 1);
         const sessionId = `session-${++serial}`;
         sessions.set(sessionId, params.targetId);
         if (params.targetId.startsWith('tab-')) {
@@ -104,5 +108,18 @@ test('native restore still rejects missing identity on an identical URL within a
   await assert.rejects(restoreTabs(browser.context, true), /native tab identity could not be verified \(3\/4 tabs/);
   assert.ok(browser.time() <= 20_000, 'a missing marker must not wait forever');
   assert.deepEqual(browser.closed, []);
+  assert.equal(browser.sessions.size, 0);
+});
+
+test('native restore keeps its pages when the marker cannot be removed from one of them', async (t) => {
+  const logged = t.mock.method(console, 'log', () => {});
+  const browser = restoredBrowser(t, { vanishing: ['physical-second'] });
+  const pages = await restoreTabs(browser.context, true);
+  assert.deepEqual(pages.map((p) => p.id), ['first', 'second', 'third', 'fourth'], 'the restore itself is not failed');
+  // every page that can be reached is cleaned; the one that cannot keeps a
+  // marker nothing will ever read
+  assert.deepEqual([...browser.pages].filter(([, page]) => page.storage.has('__agentene_restore_test')).map(([id]) => id), ['physical-second']);
+  assert.equal(logged.mock.calls.length, 1);
+  assert.match(logged.mock.calls[0].arguments.join(' '), /tab second: restore marker not removed: No target with given id found/);
   assert.equal(browser.sessions.size, 0);
 });

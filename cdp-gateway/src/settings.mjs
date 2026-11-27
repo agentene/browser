@@ -7,7 +7,7 @@ import {
   SETTINGS_FILE, STARTUP_SAVED, STARTUP_SETTINGS, applyRuntimeSettings,
 } from './config.mjs';
 import { applyRaiseNewWindows } from './desktop.mjs';
-import { writeSettings } from './settings-file.mjs';
+import { unreadableSettings, writeSettings } from './settings-file.mjs';
 import { SCHEMA, isObject, resolve } from './settings-schema.mjs';
 import { HttpError } from './respond.mjs';
 import { log } from './util.mjs';
@@ -16,7 +16,6 @@ export { SCHEMA, resolve };
 const capabilities = {
   console: true,
   browser: BROWSER_ENABLED, desktop: DESKTOP_ENABLED, stream: STREAM_ENABLED, overlay: OVERLAY_AVAILABLE,
-  gpuDevice: process.env.CDP_GATEWAY_GPU_DEVICE || '',
 };
 const available = (field) => field.available ? field.available() : !!capabilities[field.scope];
 export function parsePatch(schema, patch) {
@@ -40,6 +39,13 @@ let saved = STARTUP_SAVED;
 let values = structuredClone(STARTUP_SETTINGS);
 const effective = structuredClone(STARTUP_SETTINGS);
 const errors = {};
+// A settings file that could not be read (settings-file.mjs): the defaults
+// are in effect until a save writes a sound file again. Reported where a
+// setting that could not be applied is — under a name of no setting, which
+// a client must not send back as one.
+const FILE_ERROR = 'browser.settingsFile';
+const unreadable = unreadableSettings();
+if (unreadable) errors[FILE_ERROR] = unreadable;
 const boot = randomUUID();
 let generation = 0;
 const revision = () => `${boot}:${generation}`;
@@ -78,13 +84,16 @@ export function updateSettings(body) {
 }
 
 async function update(body, contexts) {
+  const wentToSleep = new Date().toISOString();
   if (!isObject(body) || body.revision !== revision()) {
     const err = new HttpError(409, 'settings changed; review the current values before saving');
     err.details = { code: 'settings_conflict', settings: settingsView() };
     throw err;
   }
   const changes = parsePatch(SCHEMA, body.patch).filter(([s, k, v]) => values[s][k] !== v || errors[`${s}.${k}`]);
-  if (!changes.length) return settingsView();
+  // A save also settles an unreadable settings file: nothing changed, but
+  // what is in effect is written now and the notice goes.
+  if (!changes.length && !errors[FILE_ERROR]) return settingsView();
   const next = structuredClone(values);
   const nextSaved = structuredClone(saved);
   for (const [s, k, v] of changes) {
@@ -93,8 +102,11 @@ async function update(body, contexts) {
     nextSaved[s][k] = v;
   }
   const lowering = next.contexts.maxHibernated < effective.contexts.maxHibernated || !!errors['contexts.maxHibernated'];
-  const sleepers = contexts.values().filter((c) => c.state === 'hibernated' && !c.destroyed)
-    .sort((a, b) => a.hibernatedAt.localeCompare(b.hibernatedAt));
+  // A browser hibernating right now is a sleeper by the time the cap is
+  // applied: it counts, or a cap lowered meanwhile would delete it without
+  // the confirmation the exact list binds. It is the newest of them.
+  const sleepers = contexts.values().filter((c) => ['hibernated', 'hibernating'].includes(c.state) && !c.destroyed)
+    .sort((a, b) => (a.hibernatedAt ?? wentToSleep).localeCompare(b.hibernatedAt ?? wentToSleep));
   const victims = lowering ? sleepers.slice(0, Math.max(0, sleepers.length - next.contexts.maxHibernated)) : [];
   if (victims.length) {
     const confirmation = createHash('sha256').update(JSON.stringify([revision(), next, victims.map((c) => [c.name, c.createdAt])])).digest('hex');
@@ -105,11 +117,12 @@ async function update(body, contexts) {
     }
   }
   // A failed write changes neither the policy nor the desktop, and evicts nothing.
-  try { writeSettings(SETTINGS_FILE, nextSaved); }
+  try { writeSettings(SETTINGS_FILE, nextSaved, (message) => log(message)); }
   catch (err) { throw new HttpError(500, `settings were not saved: ${err.message}`); }
   saved = nextSaved;
   values = next;
   generation++;
+  delete errors[FILE_ERROR];
   const overlayChanged = changes.some(([s]) => s === 'overlay');
   for (const [s, k, v] of changes) {
     const name = `${s}.${k}`;
@@ -129,7 +142,8 @@ async function update(body, contexts) {
     try { await contexts.trim(); }
     catch (err) { errors['contexts.maxHibernated'] = err.message; }
   }
-  log(`settings saved: ${changes.map(([s, k]) => `${s}.${k}`).join(', ')}`);
+  log(changes.length ? `settings saved: ${changes.map(([s, k]) => `${s}.${k}`).join(', ')}`
+    : 'settings file written anew after an unreadable one');
   notifyChange();
   return settingsView();
 }

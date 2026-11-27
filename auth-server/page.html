@@ -6,6 +6,7 @@
 <meta name="robots" content="noindex">
 <link rel="icon" href="data:,">
 <title>Browser</title>
+<script src="{{BASE}}ui.js"></script>
 {{CLIENT}}
 <style>
   :root {
@@ -110,7 +111,7 @@
 
   <section id="broken" hidden>
     <p class="lead" data-t="brokenLead"></p>
-    <div class="error" id="broken-msg"></div>
+    <div class="error" id="broken-msg">{{FILE}}</div>
   </section>
 
   <section id="account" hidden>
@@ -160,22 +161,10 @@
   try { lang = localStorage.getItem(LANG_KEY) || ''; } catch { /* storage blocked */ }
   if (!STRINGS[lang]) lang = navigator.languages?.find((l) => /^(zh|en)\b/i.test(l))?.slice(0, 2).toLowerCase() || 'en';
   const t = (key) => STRINGS[lang][key];
-  // the auth service's error messages, in Chinese (prefix match)
-  const ZH_ERRORS = [
-    ['wrong user name or password', '用户名或密码错误'],
-    ['the current password is wrong', '当前密码错误'],
-    ['too many failed attempts', '失败次数过多，请稍后再试'],
-    ['the password must be 4 to 32 characters long', '密码长度须为 4–32 个字符'],
-    ['the user name is empty', '用户名不能为空'],
-    ['the user name is longer than 32 characters', '用户名最多 32 个字符'],
-    ['the user name may not contain', '用户名不能包含空格、冒号或控制字符'],
-    ['the API key needs at least 8 characters', 'API Key 至少需要 8 个字符'],
-    ['the API key may only contain', 'API Key 只能包含可见 ASCII 字符（不含空格）'],
-    ['already set up', '已经设置过了，请刷新页面'],
-    ['the setup code is wrong', '设置码错误（见容器日志）'],
-    ['sign in first', '请先登录'],
-  ];
-  const localize = (msg) => (lang === 'zh' ? ZH_ERRORS.find(([en]) => String(msg).startsWith(en))?.[1] : null) || msg;
+  // The auth service's error messages, in Chinese by the code the API sends
+  // with each; anything else shows the English text it came with (ui.js,
+  // which holds the one table both the forms here and the dialogs share).
+  const errorText = (data) => window.AgenteneAuth?.errorText(data) || data?.error || '';
 
   function setLang(next, save) {
     lang = next;
@@ -191,6 +180,7 @@
     for (const node of document.querySelectorAll('[data-t]')) node.textContent = t(node.dataset.t);
     for (const b of document.querySelectorAll('[data-lang]')) b.setAttribute('aria-pressed', String(b.dataset.lang === lang));
     window.AgenteneAuthClient?.setLang(lang);
+    window.AgenteneAuth?.setLang(lang === 'zh' ? 'zh-CN' : 'en-US');
   }
   for (const b of document.querySelectorAll('[data-lang]')) b.addEventListener('click', () => setLang(b.dataset.lang, true));
 
@@ -200,7 +190,7 @@
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(localize(data.error || `HTTP ${res.status}`));
+    if (!res.ok) throw new Error(errorText(data) || `HTTP ${res.status}`);
     return data;
   }
 
@@ -248,7 +238,6 @@
   if (MODE === 'reload') location.reload();
   const section = { setup: '#setup', login: '#login', reload: '#login', broken: '#broken', account: '#account' }[MODE];
   $(section).hidden = false;
-  if (MODE === 'broken') $('#broken-msg').textContent = '/browser/settings/auth.json';
   if (MODE === 'account') account();
   setLang(lang, false);
 </script>

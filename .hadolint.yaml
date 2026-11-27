@@ -1,5 +1,9 @@
-# hadolint configuration — `docker run --rm -i hadolint/hadolint < Dockerfile`
-# and the CI lint job both read this file.
+# hadolint configuration. The file must be mounted AND selected, or the
+# `ignored` list below is not applied — this is the command CI runs (it is
+# also in AGENTS.md):
+#
+#   docker run --rm -i -e HADOLINT_CONFIG=/.hadolint.yaml \
+#     -v "$PWD/.hadolint.yaml:/.hadolint.yaml" hadolint/hadolint:v2.12.0 < Dockerfile
 #
 # Warnings below the failure threshold and rules listed under `ignored` do not
 # fail the build; each ignore has a reason.
@@ -10,12 +14,14 @@ ignored:
   # package set so `docker build` picks up security updates. Rebuilds are not
   # meant to be bit-for-bit reproducible at the distro-package level (the
   # pieces that matter for reproducibility — Chrome for Testing, Node major,
-  # the Selkies release wheels — ARE pinned by version build args).
+  # the Selkies release wheels and their pip dependencies — ARE pinned).
   - DL3008
-  # pip install of the Selkies release wheels: pip installs local wheel
-  # files whose versions are pinned by build args (in the file names).
-  - DL3013
   # "commands that make no sense in a container" (kill, ps, ...): the chrome
   # layer runs a headless chrome once to capture its /json/protocol (the
   # browsers have no DevTools endpoint at runtime) and kills it again.
   - DL3001
+
+# DL3013 (pip version pinning) is deliberately NOT ignored: pip only ever gets
+# fully pinned, hashed requirement files (--require-hashes), so the rule has
+# nothing to flag — and an unpinned package that sneaks onto a pip command
+# line should fail the lint.

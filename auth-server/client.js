@@ -18,6 +18,9 @@
   let language = 'en-US';
   let uiReady;
   function controls() {
+    // The account page (page.html) loads ui.js itself, for the error texts
+    // of its forms: take that one, not a second copy.
+    if (window.AgenteneAuth) return Promise.resolve(window.AgenteneAuth);
     uiReady ??= new Promise((resolve, reject) => {
       const script = document.createElement('script');
       script.src = new URL('ui.js', BASE).href;

@@ -14,22 +14,31 @@ import { allowedPath, checkFiles, realLocation } from '../src/file-access.mjs';
 //   root/allowed/file.txt
 //   root/allowed/out -> root/secret          (a symlink out of the dir)
 //   root/allowed/sub/
+//   root/allowed/deep-link -> root/secret/deep  (a link whose parent lies outside)
+//   root/allowed/in-link -> root/allowed/sub    (a link that stays inside)
 //   root/secret/auth.json
+//   root/secret/deep/
 //   root/link-to-allowed -> root/allowed     (the dir itself through a link)
 let root;
 let allowed;
 let secret;
 let dirs;
 
+// A path string as a client sends it. Never path.join() for a `..` case:
+// it folds the `..` away, which is exactly what the check must not do.
+const raw = (...parts) => parts.join('/');
+
 before(() => {
   root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'file-access-')));
   allowed = path.join(root, 'allowed');
   secret = path.join(root, 'secret');
   fs.mkdirSync(path.join(allowed, 'sub'), { recursive: true });
-  fs.mkdirSync(secret);
+  fs.mkdirSync(path.join(secret, 'deep'), { recursive: true });
   fs.writeFileSync(path.join(allowed, 'file.txt'), 'ok');
   fs.writeFileSync(path.join(secret, 'auth.json'), '{}');
   fs.symlinkSync(secret, path.join(allowed, 'out'));
+  fs.symlinkSync(path.join(secret, 'deep'), path.join(allowed, 'deep-link'));
+  fs.symlinkSync(path.join(allowed, 'sub'), path.join(allowed, 'in-link'));
   fs.symlinkSync(allowed, path.join(root, 'link-to-allowed'));
   dirs = [allowed];
 });
@@ -51,6 +60,46 @@ test('realLocation: symlinks of the existing part resolved, the rest appended', 
   assert.equal(realLocation(path.join(allowed, 'new', 'deeper', 'f')), path.join(allowed, 'new', 'deeper', 'f'));
   assert.equal(realLocation(path.join(allowed, 'out', 'new.json')), path.join(secret, 'new.json'));
   assert.equal(realLocation(path.join(allowed, 'sub', '..', '..', 'secret')), secret);
+  // the walk itself: a plain `..` is taken in the directory reached so far
+  assert.equal(realLocation(raw(allowed, 'sub', '..', 'file.txt')), path.join(allowed, 'file.txt'));
+  assert.equal(realLocation(raw(allowed, 'sub', '.', 'x')), path.join(allowed, 'sub', 'x'));
+  assert.equal(realLocation(raw(allowed, 'new', '..', 'file.txt')), path.join(allowed, 'file.txt'));
+  assert.equal(realLocation(raw(allowed, 'in-link', 'x')), path.join(allowed, 'sub', 'x'));
+  // a `..` or `.` behind a link is refused, wherever it would end up
+  for (const rest of [['deep-link', '..', 'auth.json'], ['in-link', '..', 'file.txt'], ['in-link', '.', 'file.txt']]) {
+    assert.throws(() => realLocation(raw(allowed, ...rest)), /after a symbolic link/, rest.join('/'));
+  }
+  assert.throws(() => realLocation(raw(root, 'link-to-allowed', '..', 'secret')), /after a symbolic link/);
+});
+
+test('a `..` behind a directory symlink cannot leave CDP_FILE_DIRS: neither a read nor a write', () => {
+  // the string the kernel reads /secret/auth.json by (path.resolve() would
+  // turn it into allowed/auth.json, inside the dir)
+  const escape = raw(allowed, 'deep-link', '..', 'auth.json');
+  assert.equal(fs.readFileSync(escape, 'utf8'), '{}', 'the kernel does reach the file through this string');
+  assert.equal(allowedPath(escape, dirs), false, 'read refused');
+  const upload = { id: 1, method: 'DOM.setFileInputFiles', params: { files: [escape], nodeId: 1 } };
+  assert.match(checkFiles(upload, dirs).error, /outside CDP_FILE_DIRS/);
+  // a link whose target is only reached after a `..` out of a missing dir
+  assert.equal(allowedPath(raw(allowed, 'not-yet', '..', 'deep-link', 'auth.json'), dirs), false);
+  // a download directory there is redirected into the first dir, not taken
+  for (const method of ['Browser.setDownloadBehavior', 'Page.setDownloadBehavior']) {
+    const download = { id: 2, method, params: { behavior: 'allow', downloadPath: raw(allowed, 'deep-link', '..') } };
+    const r = checkFiles(download, dirs);
+    assert.equal(r.msg.params.downloadPath, allowed, method);
+    assert.match(r.note, /redirected/, method);
+  }
+});
+
+test('a plain `..` inside an allowed dir, and a symlink that stays inside it, are still allowed', () => {
+  assert.equal(allowedPath(raw(allowed, 'sub', '..', 'file.txt'), dirs), true, '`..` with no link before it');
+  assert.equal(allowedPath(raw(allowed, 'sub', '..', 'sub', '..', 'not-yet.txt'), dirs), true);
+  assert.equal(allowedPath(raw(allowed, 'in-link', 'x.txt'), dirs), true, 'a link to a dir inside');
+  assert.equal(allowedPath(raw(allowed, 'in-link'), dirs), true, 'the link itself (a directory upload)');
+  assert.equal(allowedPath(raw(root, 'link-to-allowed', 'sub', 'x.txt'), dirs), true, 'the dir through a link');
+  // ... but never out: a link to the outside is what it is, with or without `..`
+  assert.equal(allowedPath(raw(allowed, 'out', '..', 'secret', 'auth.json'), dirs), false);
+  assert.equal(allowedPath(raw(allowed, 'in-link', '..', '..', 'secret', 'auth.json'), dirs), false);
 });
 
 test('allowedPath: only real locations inside the dirs', () => {

@@ -1,5 +1,9 @@
 # docker compose configuration for agentene/browser
 #
+# Requires Docker Compose v2.24 or newer: compose.host.yaml drops keys
+# inherited from this file and earlier overlays with the `!reset` tag, which
+# older versions cannot parse.
+#
 #   build & start:   docker compose up -d --build
 #   logs:            docker compose logs -f
 #   stop:            docker compose down
@@ -43,6 +47,18 @@ services:
         # Selkies upstream release; its wheels (and the pixelflux/pcmflux
         # dependency wheels) are fetched from the GitHub releases
         SELKIES_VERSION: "${SELKIES_VERSION:-2.2.1}"
+        # The Dockerfile verifies those release artifacts by sha256 (its
+        # *_SHA256 build args), so another SELKIES_VERSION builds only
+        # together with the matching hashes. They are not forwarded from
+        # .env, so pass all of them on the command line:
+        #   docker compose build --build-arg SELKIES_VERSION=<version> \
+        #     --build-arg SELKIES_SRC_SHA256=<sha256> --build-arg SELKIES_WHEEL_SHA256=<sha256>
+        # (a SELKIES_VERSION in .env alone stops the build on that check)
+      # TZ is not a build arg on purpose. It is a runtime setting: a TZ in
+      # .env reaches the container through env_file below and overrides the
+      # image's TZ without a rebuild (the Dockerfile's build arg only bakes
+      # that default; forwarding it here would rebuild the image whenever
+      # .env's TZ changes).
     image: agentene/browser:latest
     container_name: agentene-browser
     hostname: agentene-browser
@@ -203,9 +219,12 @@ services:
       # Probe the console and every enabled public service without starting
       # Chromium. A protected endpoint's 401 counts as ready. Container-side
       # listen ports are independent of Docker's host-side published ports.
+      # The script makes up to three probes of 2 s each (curl --max-time 2),
+      # so it can take over 6 s when answers are slow to time out: the
+      # timeout stays above that or the probe is killed before it can fail.
       test: ["CMD", "/usr/local/lib/docker-entrypoint/helpers/healthcheck.sh"]
       interval: 30s
-      timeout: 5s
+      timeout: 10s
       retries: 3
       start_period: 20s
 

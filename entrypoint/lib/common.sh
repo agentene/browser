@@ -19,6 +19,25 @@ wait_until() {
     "$@"
 }
 
+# wait_within <seconds> <interval> <command...>: like wait_until, but with a
+# wall-clock budget: the command is polled until it succeeds or <seconds>
+# have passed (at least once). For a probe that hangs before it fails — curl
+# --max-time against a service that listens but does not answer — a count of
+# tries would stretch <tries> x <interval> to <tries> x (hang + interval);
+# with a budget only the last attempt can overrun it, by its own duration.
+# Returns the command's last status.
+wait_within() {
+    local seconds interval deadline
+    seconds="$1" interval="$2"
+    deadline=$((SECONDS + seconds))
+    shift 2
+    while :; do
+        "$@" && return 0
+        [ "${SECONDS}" -lt "${deadline}" ] || return 1
+        sleep "${interval}"
+    done
+}
+
 # give_to_run_user [-R] <path...>: chown to the RUN_USER (privileges.sh);
 # a no-op in root mode (RUN_USER=0).
 give_to_run_user() {
@@ -30,6 +49,46 @@ give_to_run_user() {
     fi
     # shellcheck disable=SC2153 # RUN_GID is set by privileges.sh
     chown "${opts[@]}" "${RUN_UID}:${RUN_GID}" "$@"
+}
+
+# ipv4_literal_ok <text>: whether <text> is a dotted-quad IPv4 address
+# (each octet 0-255, no leading zero — the form inet_pton accepts).
+ipv4_literal_ok() {
+    local o='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])' re
+    re="^${o}(\.${o}){3}\$"
+    [[ "$1" =~ ${re} ]]
+}
+
+# ipv6_literal_ok <text>: whether <text> is an IPv6 address in its text form
+# (RFC 4291; no zone id, no brackets) — the form nginx accepts in a listen
+# address or a proxy URL. An exact grammar: a group is 1-4 hex digits, a
+# trailing dotted quad counts as two, and "::" (at most one) replaces at
+# least one group. ERE cannot count across "::", so the group numbers on
+# either side of it are enumerated.
+ipv6_literal_ok() {
+    local h='[0-9A-Fa-f]{1,4}' o='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])' v4 forms
+    v4="${o}(\.${o}){3}"
+    forms=(
+        "${h}(:${h}){7}"                 # 1:2:3:4:5:6:7:8
+        "(${h}:){6}${v4}"                # 1:2:3:4:5:6:1.2.3.4
+        "::"                             # ::
+        ":(:${h}){1,7}"                  # ::8 … ::2:3:4:5:6:7:8
+        ":(:${h}){0,5}:${v4}"            # ::1.2.3.4 … ::2:3:4:5:6:1.2.3.4
+        "(${h}:){1,7}:"                  # 1:: … 1:2:3:4:5:6:7::
+        "(${h}:){1}(:${h}){1,6}"         # 1::8 … 1::2:3:4:5:6:7
+        "(${h}:){2}(:${h}){1,5}"
+        "(${h}:){3}(:${h}){1,4}"
+        "(${h}:){4}(:${h}){1,3}"
+        "(${h}:){5}(:${h}){1,2}"
+        "(${h}:){6}(:${h}){1}"           # 1:2:3:4:5:6::7
+        "(${h}:){1}(:${h}){0,4}:${v4}"   # 1::1.2.3.4 … 1::2:3:4:5:1.2.3.4
+        "(${h}:){2}(:${h}){0,3}:${v4}"
+        "(${h}:){3}(:${h}){0,2}:${v4}"
+        "(${h}:){4}(:${h}){0,1}:${v4}"
+        "(${h}:){5}:${v4}"               # 1:2:3:4:5::1.2.3.4
+    )
+    local IFS='|'
+    [[ "$1" =~ ^(${forms[*]})$ ]]
 }
 
 # sockets_init: SOCKET_DIR (config.sh) afresh — the unix sockets nginx

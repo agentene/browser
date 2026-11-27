@@ -10,22 +10,24 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
+# The shared harness lives in lib/ next to this script (on PYTHONPATH=/tests/lib
+# for the scripts a container runs).
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+import lib  # noqa: E402
 
-def docker(*args):
-    return subprocess.check_output(["docker", *args], text=True).strip()
+# docker() is the shared one (lib.docker): a failure raises DockerError, a
+# CalledProcessError whose message carries docker's stderr and stdout.
+docker = lib.docker
 
 
 def wait_for(check, timeout=90):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            if check():
-                return
-        except (OSError, ValueError, AssertionError, subprocess.CalledProcessError):
-            pass
-        time.sleep(0.5)
-    raise AssertionError("service did not become ready")
+    # A failed probe means "not yet" here — an AssertionError from a wrong
+    # status code too — and is retried.
+    return lib.wait_for(check, timeout=timeout, interval=0.5,
+                        ignore=(OSError, ValueError, AssertionError, subprocess.CalledProcessError),
+                        message="service did not become ready")
 
 
 # Internal probes use the gateway's socket, including when a CDP key is set.

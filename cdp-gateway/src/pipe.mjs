@@ -32,7 +32,6 @@ import { EventEmitter } from 'node:events';
 import { log } from './util.mjs';
 
 // WebSocket readyState values, so callers test both kinds alike
-export const CONNECTING = 0;
 export const OPEN = 1;
 export const CLOSED = 3;
 

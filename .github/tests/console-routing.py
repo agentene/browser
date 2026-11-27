@@ -14,13 +14,17 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+import lib  # noqa: E402
+
 IMAGE = sys.argv[1]
 TLS = ssl._create_unverified_context()  # disposable self-signed test certificates
 DESKTOP_LOGO = (Path(__file__).resolve().parents[2] / "entrypoint/assets/chrome-logo.png").read_bytes()
 
 
-def docker(*args):
-    return subprocess.check_output(["docker", *args], text=True, stderr=subprocess.STDOUT).strip()
+# docker() is the shared one (lib.docker): a failure raises DockerError, a
+# CalledProcessError whose message carries docker's stderr and stdout.
+docker = lib.docker
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -143,7 +147,7 @@ def smoke(label, stream, cdp, prefix, user, https, auth, backend="wayland", host
             _, console_page = request(viewer, origin + console_path + "/")
             bootstrap = f'src="{auth_path}client.js"'.encode()
             assert console_page.count(bootstrap) == int(auth or cdp)
-            for asset in ["i18n.js", "settings-ui.js", "panel.js", "overlay.js"]:
+            for asset in ["i18n.js", "settings-ui.js", "console-ui.js", "panel.js", "overlay.js"]:
                 request(viewer, origin + console_path + "/" + asset)
             _, raw = request(viewer, origin + console_path + "/api/settings")
             capabilities = json.loads(raw)["capabilities"]
@@ -222,17 +226,57 @@ def smoke(label, stream, cdp, prefix, user, https, auth, backend="wayland", host
         docker("rm", "-f", name)
 
 
-for console_prefix, desktop_prefix in [("/console", "/console"), ("/console", "/console/api"),
-                                       ("/desk/api/admin", "/desk"), ("", ""), ("", "/__auth"), ("", "/api"),
-                                       ("/index.html", ""), ("/api/admin", ""), ("/assets", ""),
-                                       ("/bad/../path", "/browser"), ("/bad//path", "/browser"), ("/bad path", "/browser")]:
-    result = subprocess.run(["docker", "run", "--rm", "-e", f"BROWSER_SUBPATH={desktop_prefix}",
-                             "-e", f"CONSOLE_SUBPATH={console_prefix}", IMAGE], capture_output=True, text=True, check=False)
-    assert result.returncode != 0 and "ERROR" in result.stdout + result.stderr, result.stdout + result.stderr
-result = subprocess.run(["docker", "run", "--rm", "-e", "ENABLE_SELKIES=false", "-e", "CDP_PORT=80", IMAGE], capture_output=True, text=True, check=False)
-assert result.returncode != 0 and "used more than once" in result.stdout + result.stderr, result.stdout + result.stderr
-result = subprocess.run(["docker", "run", "--rm", "-e", "ENABLE_SELKIES=false", "-e", "ENABLE_CDP=false", IMAGE], capture_output=True, text=True, check=False)
-assert result.returncode != 0 and "nothing to start" in result.stdout + result.stderr, result.stdout + result.stderr
+# Configurations the entrypoint must refuse, each with the error it must print
+# ([entrypoint] ERROR: <message>). One generic "ERROR" somewhere in the log
+# would also accept a container that fails for the wrong reason.
+INVALID_PREFIXES = [
+    # console prefix, desktop prefix, message
+    ("/console", "/console", "BROWSER_SUBPATH and CONSOLE_SUBPATH must use different paths"),
+    ("/console", "/console/api", "BROWSER_SUBPATH='/console/api' overlaps a console resource"),
+    ("/desk/api/admin", "/desk", "CONSOLE_SUBPATH='/desk/api/admin' overlaps a desktop resource"),
+    ("", "", "BROWSER_SUBPATH and CONSOLE_SUBPATH must use different paths"),
+    ("", "/__auth", "BROWSER_SUBPATH='/__auth' overlaps a console resource"),
+    ("", "/api", "BROWSER_SUBPATH='/api' overlaps a console resource"),
+    ("/index.html", "", "CONSOLE_SUBPATH='/index.html' overlaps a desktop resource"),
+    ("/api/admin", "", "CONSOLE_SUBPATH='/api/admin' overlaps a desktop resource"),
+    ("/assets", "", "CONSOLE_SUBPATH='/assets' overlaps a desktop resource"),
+    ("/bad/../path", "/browser", "CONSOLE_SUBPATH='bad/../path' must be a plain URL path like /desk or /a/b"),
+    ("/bad//path", "/browser", "CONSOLE_SUBPATH='bad//path' must be a plain URL path like /desk or /a/b"),
+    ("/bad path", "/browser", "CONSOLE_SUBPATH='bad path' must be a plain URL path like /desk or /a/b"),
+]
+INVALID_OTHER = [
+    ("CDP_PORT=80 with ENABLE_SELKIES=false", {"ENABLE_SELKIES": "false", "CDP_PORT": "80"}, "port 80 is used more than once"),
+    ("ENABLE_SELKIES=false with ENABLE_CDP=false", {"ENABLE_SELKIES": "false", "ENABLE_CDP": "false"},
+     "nothing to start (ENABLE_SELKIES and ENABLE_CDP both false?)"),
+]
+# The container has this long to exit with its refusal. Without it a validation
+# regression — the entrypoint accepting the configuration and the container
+# starting normally — would hold the step until the job's own timeout.
+REFUSAL_TIMEOUT = 60
+
+
+def refused(label, environment, message):
+    """The image must refuse this configuration: exit non-zero and say exactly why."""
+    name = f"console-routing-invalid-{os.getpid()}"
+    command = ["docker", "run", "--rm", "--name", name]
+    for key, value in environment.items():
+        command += ["-e", f"{key}={value}"]
+    try:
+        result = subprocess.run(command + [IMAGE], capture_output=True, text=True, timeout=REFUSAL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        subprocess.run(["docker", "rm", "-f", name], check=False, capture_output=True)
+        raise AssertionError(f"{label}: still running after {REFUSAL_TIMEOUT}s — the entrypoint accepted an invalid configuration") from None
+    output = result.stdout + result.stderr
+    assert result.returncode != 0 and f"[entrypoint] ERROR: {message}" in output, (
+        f"{label}: expected the entrypoint to refuse it with '{message}', got exit {result.returncode}: {output.strip()}")
+
+
+for console_prefix, desktop_prefix, message in INVALID_PREFIXES:
+    refused(f"BROWSER_SUBPATH={desktop_prefix!r} CONSOLE_SUBPATH={console_prefix!r}",
+            {"BROWSER_SUBPATH": desktop_prefix, "CONSOLE_SUBPATH": console_prefix}, message)
+for label, environment, message in INVALID_OTHER:
+    refused(label, environment, message)
+print(f"Invalid configurations refused with their own message: {len(INVALID_PREFIXES) + len(INVALID_OTHER)} cases", flush=True)
 
 smoke("defaults", True, True, None, "browser", False, True)
 smoke("root", True, True, "", "browser", False, True)

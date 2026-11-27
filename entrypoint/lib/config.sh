@@ -6,15 +6,16 @@
 # The former preference variables are warned about and ignored by settings.sh.
 #
 # Environment reference (Compose publishing and mounts are in compose.yaml):
-#   ENABLE_SELKIES=true           start desktop streaming and audio services
-#   ENABLE_CDP=true               enable on-demand browsers and public CDP; false keeps web settings
+#   ENABLE_SELKIES=true           true|false: start desktop streaming and audio services
+#   ENABLE_CDP=true               true|false: enable on-demand browsers and public CDP; false keeps web settings
 #   ENABLE_AUTH=true              require web login; CDP always checks its API key
 #   AUTH_SETUP_CODE=""            setup code; empty generates and logs one
-#   ENABLE_HTTPS=false            additionally serve TLS on the web UI
+#   ENABLE_HTTPS=false            true|false: additionally serve TLS on the web UI
 #   HTTP_PORT=80                  web HTTP listener (Compose access default 8080)
 #   HTTPS_PORT=443                web HTTPS listener (Compose access default 8443)
 #   CDP_PORT=9222                 public CDP listener
 #   LISTEN_ADDR=127.0.0.1         listener address; unset/empty = IPv4 loopback
+#                                (an IPv4 address, or an IPv6 one: bare ::1 or [::1]; no port)
 #   ALLOWED_HOSTS=""               accepted host names (IP addresses/localhost always work)
 #   PORT_FORWARDS=""               extra nginx proxies: LISTEN=HOST:PORT, space/comma separated
 #   BROWSER_SUBPATH=/browser      desktop path prefix; explicit empty = site root
@@ -83,8 +84,21 @@ config_display() {
     # official `selkies session` framebuffer (8192x4096).
     SCREEN_GEOMETRY_MAX="8192x4096x24"
 
+    # Strictly true or false, like ENABLE_AUTH — the two values the CDP
+    # gateway and the auth service decide on as well. The entrypoint tests
+    # with = "true", those with != "false", so a value such as 1 gave a
+    # console offering browser actions over a CDP listener that was never
+    # opened.
     ENABLE_SELKIES="${ENABLE_SELKIES:-true}"
+    case "${ENABLE_SELKIES}" in
+        true|false) : ;;
+        *) die "ENABLE_SELKIES='${ENABLE_SELKIES}' must be true or false" ;;
+    esac
     ENABLE_CDP="${ENABLE_CDP:-true}"
+    case "${ENABLE_CDP}" in
+        true|false) : ;;
+        *) die "ENABLE_CDP='${ENABLE_CDP}' must be true or false" ;;
+    esac
     [ "${ENABLE_SELKIES}" = "true" ] || [ "${ENABLE_CDP}" = "true" ] \
         || die "nothing to start (ENABLE_SELKIES and ENABLE_CDP both false?)"
     # Desktop the headed browser windows live on (display-x11.sh /
@@ -127,7 +141,7 @@ config_web_paths() {
         "${CONSOLE_SUBPATH}/"*)
             child="${BROWSER_SUBPATH#"${CONSOLE_SUBPATH}/"}"
             case "${child}" in
-                api|api/*|ws|ws/*|overlay|overlay/*|__auth|__auth/*|i18n.js|i18n.js/*|settings-ui.js|settings-ui.js/*|panel.js|panel.js/*|overlay.js|overlay.js/*)
+                api|api/*|ws|ws/*|overlay|overlay/*|__auth|__auth/*|i18n.js|i18n.js/*|settings-ui.js|settings-ui.js/*|console-ui.js|console-ui.js/*|panel.js|panel.js/*|overlay.js|overlay.js/*)
                     die "BROWSER_SUBPATH='${BROWSER_SUBPATH}' overlaps a console resource" ;;
             esac ;;
     esac
@@ -146,12 +160,29 @@ config_nginx() {
     HTTPS_PORT="${HTTPS_PORT:-443}"
     CDP_PORT="${CDP_PORT:-9222}"
     ENABLE_HTTPS="${ENABLE_HTTPS:-false}"
+    case "${ENABLE_HTTPS}" in
+        true|false) : ;;
+        *) die "ENABLE_HTTPS='${ENABLE_HTTPS}' must be true or false" ;;
+    esac
+    # LISTEN_ADDR is a literal address, never with a port (the listeners add
+    # theirs): validated as one, IPv6 bare (::1, as the README documents for
+    # Compose) or in brackets ([::1]). A character test alone let
+    # "1.2.3.4:5" and "[::1]:443" through to nginx -t, which runs after
+    # every service is already up.
     LISTEN_ADDR="${LISTEN_ADDR:-127.0.0.1}"
     case "${LISTEN_ADDR}" in
-        *[!0-9A-Fa-f.:\[\]]*) die "LISTEN_ADDR='${LISTEN_ADDR}' must be an IPv4/IPv6 address" ;;
-        \[*) LISTEN_PREFIX="${LISTEN_ADDR}:" ;;
-        *:*) LISTEN_PREFIX="[${LISTEN_ADDR}]:" ;;   # bare IPv6 -> [addr]:port
-        *) LISTEN_PREFIX="${LISTEN_ADDR}:" ;;
+        \[*\])
+            ipv6_literal_ok "${LISTEN_ADDR:1:${#LISTEN_ADDR}-2}" \
+                || die "LISTEN_ADDR='${LISTEN_ADDR}' must be an IPv6 address in brackets (like [::1]), without a port"
+            LISTEN_PREFIX="${LISTEN_ADDR}:" ;;
+        *:*)
+            ipv6_literal_ok "${LISTEN_ADDR}" \
+                || die "LISTEN_ADDR='${LISTEN_ADDR}' must be an IPv4/IPv6 address (IPv6 bare like ::1 or in brackets like [::1]), without a port"
+            LISTEN_PREFIX="[${LISTEN_ADDR}]:" ;;   # bare IPv6 -> [addr]:port
+        *)
+            ipv4_literal_ok "${LISTEN_ADDR}" \
+                || die "LISTEN_ADDR='${LISTEN_ADDR}' must be an IPv4/IPv6 address"
+            LISTEN_PREFIX="${LISTEN_ADDR}:" ;;
     esac
     # Extra reverse proxies served by the same nginx front door (empty = none).
     # Parsed and validated in nginx.sh.

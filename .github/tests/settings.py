@@ -11,26 +11,21 @@ import time
 import urllib.error
 import urllib.request
 
+# The shared harness lives in lib/ next to this script (on PYTHONPATH=/tests/lib
+# for the scripts a container runs).
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+import lib  # noqa: E402
+
 IMAGE = sys.argv[1]
 LEGACY = "CHROMIUM_AUTOSTART CHROMIUM_IDLE_TIMEOUT CHROMIUM_START_URL CHROMIUM_LANG CHROMIUM_HEADLESS CHROMIUM_GPU CDP_CONTEXTS_MAX CDP_CONTEXTS_OVERFLOW CDP_CONTEXTS_HIBERNATED_MAX CDP_INPUT_OVERLAY SCREEN_GEOMETRY SELKIES_ENABLE_RESIZE SELKIES_AUDIO_ON_START SELKIES_MANUAL_RESOLUTION SELKIES_MANUAL_WIDTH SELKIES_MANUAL_HEIGHT".split()
 
-
-def docker(*args):
-    return subprocess.check_output(["docker", *args], text=True, stderr=subprocess.STDOUT).strip()
+# docker() is the shared one (lib.docker): a failure raises DockerError, a
+# CalledProcessError whose message carries docker's stderr and stdout.
+docker = lib.docker
 
 
 def wait_for(fn, seconds=50):
-    end = time.monotonic() + seconds
-    last = None
-    while time.monotonic() < end:
-        try:
-            result = fn()
-            if result:
-                return result
-        except (OSError, ValueError, subprocess.CalledProcessError) as error:
-            last = error
-        time.sleep(0.25)
-    raise AssertionError(f"timed out: {last}")
+    return lib.wait_for(fn, timeout=seconds)
 
 
 def run(backend, cdp=True, stream=True):
@@ -281,11 +276,13 @@ def run(backend, cdp=True, stream=True):
                 assert args.index("--audio-on-start=true") > args.index("--audio-on-start=false|locked"), args
             print(f"Settings smoke OK: {backend}, CDP={cdp}, stream={stream}, authenticated, subpath, UID=1002", flush=True)
         except BaseException:
-            print(docker("logs", "--tail", "60", name), file=sys.stderr)
-            try:
-                print(docker("exec", name, "tail", "-50", "/tmp/cdp-gateway.log"), file=sys.stderr)
-            except subprocess.CalledProcessError:
-                pass
+            # The container's own logs make the failure legible; a diagnostic
+            # that fails itself must not hide the original error.
+            for args in (("logs", "--tail", "60", name), ("exec", name, "tail", "-50", "/tmp/cdp-gateway.log")):
+                try:
+                    print(docker(*args), file=sys.stderr)
+                except subprocess.CalledProcessError as error:
+                    print(error, file=sys.stderr)
             raise
         finally:
             docker("rm", "-fv", name)

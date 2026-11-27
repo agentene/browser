@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import http from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
+import { listing } from './lib/lib.mjs';
 
 const endpoint = process.env.CDP_ENDPOINT;
 const consoleEndpoint = process.env.CONSOLE_ENDPOINT;
@@ -51,18 +52,6 @@ function send(method, params = {}, sessionId) {
     const timer = setTimeout(() => { pending.delete(id); reject(new Error(`${method} timed out`)); }, 30000);
     pending.set(id, { resolve, reject, timer });
     ws.send(JSON.stringify({ id, method, params, sessionId }));
-  });
-}
-
-async function listing() {
-  const socket = new WebSocket(consoleEndpoint.replace(/^http/, 'ws') + '/console/ws');
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { socket.close(); reject(new Error('console snapshot timed out')); }, 10000);
-    socket.onerror = (err) => { clearTimeout(timer); reject(err); };
-    socket.onmessage = ({ data }) => {
-      const snapshot = JSON.parse(data).ops?.find((op) => op.t === 'snapshot');
-      if (snapshot) { clearTimeout(timer); socket.close(); resolve(snapshot); }
-    };
   });
 }
 

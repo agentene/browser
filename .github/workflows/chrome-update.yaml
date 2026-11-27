@@ -4,12 +4,14 @@
 #   1. update-chrome-node.mjs resolves the latest Stable Chrome for Testing
 #      (last-known-good-versions-with-downloads.json; plus the newest Node LTS
 #      major) and re-pins Dockerfile / compose.yaml / the README build-arg tables,
-#   2. a PR is opened with the re-pin diff,
+#   2. a PR is opened with the re-pin diff. Its title and body say what actually
+#      moved — the Chrome pin, the Node major, or both — and whether merging
+#      publishes an image at all,
 #   3. ci.yaml runs on the PR (lint + full build + smoke tests) — this needs
 #      the optional CHROME_UPDATE_TOKEN secret (see README): PRs created
 #      with the default GITHUB_TOKEN never fire `on: pull_request` workflows,
 #   4. the PR is marked auto-merge and is squashed once CI is green,
-#   5. ci.yaml's publish job builds the Chrome release in the same run
+#   5. ci.yaml's publish job publishes the Chrome release in the same run
 #      (GHCR + Docker Hub): image tag <VERSION>-<chrome-version> plus the
 #      floating <VERSION> and latest. A Chrome bump creates NO git tag —
 #      VERSION stays, the image tag records the Chrome rebuild (code
@@ -50,29 +52,53 @@ jobs:
       PR_TOKEN: ${{ secrets.CHROME_UPDATE_TOKEN || github.token }}
       HAS_PAT: ${{ secrets.CHROME_UPDATE_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           token: ${{ env.PR_TOKEN }}
+          # The job pushes the update branch with this token: checkout keeps
+          # it in the git config for that push.
+
+      # update-chrome-node.mjs runs on the Node major the image pins — the one
+      # ci.yaml's lint job tests it on — not on whatever the runner ships.
+      - name: Node major pinned in the Dockerfile
+        id: node
+        run: |
+          set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          major="$(dockerfile_pin NODE_VERSION)"
+          if [[ ! "$major" =~ ^[0-9]+$ ]]; then
+            echo "::error file=Dockerfile::ARG NODE_VERSION must pin a Node major, got '${major}'"
+            exit 1
+          fi
+          echo "major=${major}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ steps.node.outputs.major }}
 
       - name: Record currently pinned versions
         id: before
         run: |
           set -euo pipefail
-          # awk '{print $1}' drops inline comments (NODE_VERSION line has one)
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
           {
-            echo "chrome=$(grep -m1 '^ARG CHROME_VERSION=' Dockerfile | cut -d= -f2 | awk '{print $1}')"
-            echo "node=$(grep -m1 '^ARG NODE_VERSION=' Dockerfile | cut -d= -f2 | awk '{print $1}')"
+            echo "chrome=$(dockerfile_pin CHROME_VERSION)"
+            echo "node=$(dockerfile_pin NODE_VERSION)"
           } >> "$GITHUB_OUTPUT"
 
       - name: Re-pin to the latest Stable Chrome for Testing
         id: update
         run: |
           set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
           node update-chrome-node.mjs
           {
-            echo "chrome=$(grep -m1 '^ARG CHROME_VERSION=' Dockerfile | cut -d= -f2 | awk '{print $1}')"
-            echo "node=$(grep -m1 '^ARG NODE_VERSION=' Dockerfile | cut -d= -f2 | awk '{print $1}')"
-            echo "version=$(tr -d '[:space:]' < VERSION)"
+            echo "chrome=$(dockerfile_pin CHROME_VERSION)"
+            echo "node=$(dockerfile_pin NODE_VERSION)"
+            echo "version=$(project_version)"
             if git diff --quiet; then
               echo "changed=false"
             else
@@ -80,53 +106,128 @@ jobs:
             fi
           } >> "$GITHUB_OUTPUT"
 
-      - name: Report status
-        if: steps.update.outputs.changed == 'false'
+      - name: What moved (drives the PR title and body)
+        id: change
+        env:
+          # Values the re-pin took from the live feeds: they reach the PR
+          # title and body through this environment, never through a
+          # workflow expression spliced into a script.
+          CHROME_BEFORE: ${{ steps.before.outputs.chrome }}
+          CHROME_AFTER: ${{ steps.update.outputs.chrome }}
+          NODE_BEFORE: ${{ steps.before.outputs.node }}
+          NODE_AFTER: ${{ steps.update.outputs.node }}
+          VERSION: ${{ steps.update.outputs.version }}
+          CHANGED: ${{ steps.update.outputs.changed }}
+          PR_BODY_FILE: ${{ runner.temp }}/chrome-update-pr-body.md
         run: |
-          echo "Chrome for Testing pin already at the latest Stable ${{ steps.update.outputs.chrome }} — nothing to do."
+          set -euo pipefail
+          if [[ ! "$CHROME_AFTER" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=Dockerfile::the re-pin left ARG CHROME_VERSION='$CHROME_AFTER', which is not a 4-part version"
+            exit 1
+          fi
+          if [[ ! "$NODE_AFTER" =~ ^[0-9]+$ ]]; then
+            echo "::error file=Dockerfile::the re-pin left ARG NODE_VERSION='$NODE_AFTER', which is not a Node major"
+            exit 1
+          fi
+          chrome=false
+          node=false
+          if [ "$CHROME_BEFORE" != "$CHROME_AFTER" ]; then chrome=true; fi
+          if [ "$NODE_BEFORE" != "$NODE_AFTER" ]; then node=true; fi
+          kind=none
+          if [ "$chrome" = true ] && [ "$node" = true ]; then
+            kind=both
+          elif [ "$chrome" = true ]; then
+            kind=chrome
+          elif [ "$node" = true ]; then
+            kind=node
+          elif [ "$CHANGED" = true ]; then
+            kind=other # the script rewrote something without moving either pin
+          fi
+          if [ "$kind" = none ]; then
+            # The usual day: nothing to open a pull request for.
+            echo "kind=none" >> "$GITHUB_OUTPUT"
+            echo "neither the Chrome pin nor the Node major moved"
+            exit 0
+          fi
+          # A code span, for the Markdown of the PR body.
+          bt='`'
+          chrome_cell="${bt}${CHROME_AFTER}${bt}"
+          node_cell="${bt}${NODE_AFTER}${bt}"
+          [ "$chrome" = true ] || chrome_cell="${chrome_cell} (unchanged)"
+          [ "$node" = true ] || node_cell="${node_cell} (unchanged)"
+          chrome_release="Merging publishes image tag ${bt}${VERSION}-${CHROME_AFTER}${bt} (plus the floating ${bt}${VERSION}${bt} and ${bt}latest${bt}) from ci.yaml's ${bt}publish${bt} job in the same run (GHCR + Docker Hub) — no new git tag for a Chrome bump."
+          case "$kind" in
+            chrome)
+              title="chore: bump Chrome for Testing $CHROME_BEFORE -> $CHROME_AFTER"
+              publishes="$chrome_release"
+              ;;
+            both)
+              title="chore: bump Chrome for Testing $CHROME_BEFORE -> $CHROME_AFTER and Node to $NODE_AFTER"
+              publishes="$chrome_release"
+              ;;
+            node)
+              title="chore: bump the Node major $NODE_BEFORE -> $NODE_AFTER (Chrome for Testing unchanged)"
+              publishes="Merging publishes **no** image: a merge to main releases only when ${bt}VERSION${bt} or the Chrome pin changes (AGENTS.md, Releases). The new Node major ships with the next Chrome or code release."
+              echo "::notice::only the Node major moved ($NODE_BEFORE -> $NODE_AFTER) — merging this PR publishes no image"
+              ;;
+            other)
+              title="chore: update the Chrome for Testing / Node pins"
+              publishes="Neither the Chrome pin nor the Node major moved. ci.yaml decides from its own diff whether merging publishes anything."
+              ;;
+          esac
+          {
+            echo "### Automated re-pin by ${bt}update-chrome-node.mjs${bt}"
+            echo
+            echo "| pin | before | after |"
+            echo "| --- | --- | --- |"
+            echo "| Chrome for Testing (Stable) | ${bt}${CHROME_BEFORE}${bt} | ${chrome_cell} |"
+            echo "| Node major | ${bt}${NODE_BEFORE}${bt} | ${node_cell} |"
+            echo
+            echo "$publishes"
+            echo
+            if [ "$HAS_PAT" = true ]; then
+              echo "CI (lint + full build + smoke tests) must pass; this PR auto-merges (squash) once green."
+            else
+              echo "Note: ${bt}CHROME_UPDATE_TOKEN${bt} is not configured, so CI will NOT run on this PR (GitHub does not fire ${bt}pull_request${bt} for PRs created with the default token). Close & reopen the PR to force CI, then merge manually."
+            fi
+          } > "$PR_BODY_FILE"
+          echo "kind=${kind}" >> "$GITHUB_OUTPUT"
+          echo "title=${title}" >> "$GITHUB_OUTPUT"
+          echo "::group::Pull request: ${title}"
+          cat "$PR_BODY_FILE"
+          echo "::endgroup::"
+
+      - name: Report status
+        if: steps.change.outputs.kind == 'none'
+        env:
+          CHROME: ${{ steps.update.outputs.chrome }}
+          NODE: ${{ steps.update.outputs.node }}
+        run: |
+          set -euo pipefail
+          echo "Chrome for Testing pin already at the latest Stable $CHROME (Node major $NODE) — nothing to do."
 
       - name: Open / update the bump PR
-        if: steps.update.outputs.changed == 'true'
+        if: steps.change.outputs.kind != 'none'
         id: pr
-        uses: peter-evans/create-pull-request@v8
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
           token: ${{ env.PR_TOKEN }}
           branch: chore/chrome-update
           delete-branch: true
-          title: "chore: bump Chrome for Testing ${{ steps.before.outputs.chrome }} -> ${{ steps.update.outputs.chrome }} (Node ${{ steps.update.outputs.node }})"
-          commit-message: |
-            chore: bump Chrome for Testing to ${{ steps.update.outputs.chrome }} (Node ${{ steps.update.outputs.node }})
-
-            Re-pinned by update-chrome-node.mjs from the live Chrome for
-            Testing feed and Node release index.
-          body: |
-            ### Automated Chrome for Testing re-pin
-
-            | pin | before | after |
-            | --- | --- | --- |
-            | Chrome for Testing (Stable) | `${{ steps.before.outputs.chrome }}` | `${{ steps.update.outputs.chrome }}` |
-            | Node major | `${{ steps.before.outputs.node }}` | `${{ steps.update.outputs.node }}` |
-
-            Merging publishes image tag
-            `${{ steps.update.outputs.version }}-${{ steps.update.outputs.chrome }}`
-            (plus the floating `${{ steps.update.outputs.version }}` and `latest`) from
-            ci.yaml's `publish` job in the same run (GHCR + Docker Hub) — no new
-            git tag for a Chrome bump.
-
-            ${{ env.HAS_PAT == 'true' && 'CI (lint + full build + smoke tests) must pass; this PR auto-merges (squash) once green.' || 'Note: `CHROME_UPDATE_TOKEN` is not configured, so CI will NOT run on this PR (GitHub does not fire `pull_request` for PRs created with the default token). Close & reopen the PR to force CI, then merge manually.' }}
+          title: ${{ steps.change.outputs.title }}
+          commit-message: ${{ steps.change.outputs.title }}
+          bodyPath: ${{ runner.temp }}/chrome-update-pr-body.md
           labels: |
             automated
             dependencies
 
       - name: Enable auto-merge (squash once CI is green)
-        if: >
-          steps.update.outputs.changed == 'true' &&
-          env.HAS_PAT == 'true'
+        if: steps.change.outputs.kind != 'none' && env.HAS_PAT == 'true'
         env:
           GH_TOKEN: ${{ env.PR_TOKEN }}
+          PR: ${{ steps.pr.outputs.pull-request-number }}
         run: |
           set -euo pipefail
-          PR="${{ steps.pr.outputs.pull-request-number }}"
           # --auto marks the PR for merge as soon as every check succeeds and
           # no review requirement blocks it (needs "Allow auto-merge" enabled
           # in repository settings).

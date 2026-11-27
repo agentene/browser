@@ -44,11 +44,60 @@ const SETTERS = new Set([
   'Fetch.enable', 'Fetch.disable',
 ]);
 
+// What one entry adds to the journal serialized as [key, value] pairs: the
+// pair itself and its separator.
+const entryBytes = (key, value) => JSON.stringify([key, value]).length + 1;
+// JSON.stringify([...map]).length, from the running sum of its entries.
+const listBytes = ({ count, bytes }) => (count ? bytes + 1 : 2);
+
 export class ContextJournal {
+  // The serialized size of each map, summed as its entries come and go: the
+  // size check in record() runs on every evaluate reply, and serializing
+  // the whole journal for it each time cost more than the reply itself.
+  #states = { count: 0, bytes: 0 };
+  #helpers = { count: 0, bytes: 0 };
+
   constructor() {
     this.states = new Map();
     this.helpers = new Map();
     this.blockers = new Map();
+  }
+
+  get bytes() {
+    return listBytes(this.#tally(this.states, this.#states)) + listBytes(this.#tally(this.helpers, this.#helpers));
+  }
+
+  // A map changed behind its sum's back is summed anew (once): the size is
+  // never off, whatever put an entry there.
+  #tally(map, sum) {
+    if (sum.count === map.size) return sum;
+    sum.count = map.size;
+    sum.bytes = 0;
+    for (const [key, value] of map) sum.bytes += entryBytes(key, value);
+    return sum;
+  }
+
+  #set(map, sum, key, value) {
+    const old = map.get(key);
+    if (old === undefined) sum.count++;
+    else sum.bytes -= entryBytes(key, old);
+    map.delete(key); // a re-set state is the newest again
+    map.set(key, value);
+    sum.bytes += entryBytes(key, value);
+  }
+
+  #drop(map, sum, key) {
+    const old = map.get(key);
+    if (old === undefined) return;
+    map.delete(key);
+    sum.count--;
+    sum.bytes -= entryBytes(key, old);
+  }
+
+  // A state the restored browser can no longer take (the window it set the
+  // bounds of closed before hibernation) is dropped for good.
+  forget(key) {
+    this.#drop(this.states, this.#states, key);
   }
 
   record(msg, result) {
@@ -59,22 +108,22 @@ export class ContextJournal {
     else if (SETTERS.has(method)) key = method.replace('.clear', '.set').replace('Fetch.disable', 'Fetch.enable');
     else if (method === 'Page.createIsolatedWorld') key = `world:${p.frameId}:${p.worldName}`;
     else if (method === 'Page.addScriptToEvaluateOnNewDocument') key = `script:${result.identifier}`;
-    else if (method === 'Page.removeScriptToEvaluateOnNewDocument') this.states.delete(`script:${p.identifier}`);
+    else if (method === 'Page.removeScriptToEvaluateOnNewDocument') this.forget(`script:${p.identifier}`);
     else if (method === 'Runtime.addBinding') key = `binding:${p.name}:${p.executionContextName ?? ''}`;
     else if (method === 'Runtime.removeBinding') {
-      for (const k of this.states.keys()) if (k.startsWith(`binding:${p.name}:`)) this.states.delete(k);
+      for (const k of this.states.keys()) if (k.startsWith(`binding:${p.name}:`)) this.forget(k);
     } else if (method === 'Browser.resetPermissions') {
-      for (const k of this.states.keys()) if (k.startsWith('permission:')) this.states.delete(k);
+      for (const k of this.states.keys()) if (k.startsWith('permission:')) this.forget(k);
     } else if (method === 'Browser.grantPermissions' || method === 'Browser.setPermission') {
       key = `permission:${method}:${p.origin ?? ''}:${JSON.stringify(p.permission ?? '')}`;
     } else if (method === 'Runtime.evaluate' && result.result?.objectId
       && ['UtilityScript', 'InjectedScript'].includes(result.result.className)) {
       if (helperScript(p.expression, result.result.className)) {
-        this.helpers.set(result.result.objectId, { msg, contextId: p.contextId });
+        this.#set(this.helpers, this.#helpers, result.result.objectId, { msg, contextId: p.contextId });
       } else this.blockers.set('helper', 'unrecognized Playwright helper; update gateway compatibility before hibernating');
-    } else if (method === 'Runtime.releaseObject') this.helpers.delete(p.objectId);
+    } else if (method === 'Runtime.releaseObject') this.#drop(this.helpers, this.#helpers, p.objectId);
     else if (method === 'Runtime.releaseObjectGroup' && typeof p.objectGroup === 'string') {
-      for (const [id, helper] of this.helpers) if (helper.msg.params.objectGroup === p.objectGroup) this.helpers.delete(id);
+      for (const [id, helper] of this.helpers) if (helper.msg.params.objectGroup === p.objectGroup) this.#drop(this.helpers, this.#helpers, id);
     }
     // These are ongoing sessions, not declarative configuration to replay.
     if (/^(Tracing\.start|Profiler\.start|Debugger\.enable|Page\.startScreencast|Target\.sendMessageToTarget)/.test(method)) {
@@ -95,12 +144,8 @@ export class ContextJournal {
       && !['Page.removeScriptToEvaluateOnNewDocument', 'Runtime.removeBinding', 'Browser.resetPermissions'].includes(method)) {
       this.blockers.set(method, `${method} state cannot be replayed`);
     }
-    if (key) { this.states.delete(key); this.states.set(key, { method, params: structuredClone(p), result }); }
+    if (key) this.#set(this.states, this.#states, key, { method, params: structuredClone(p), result });
     if ((key || method === 'Runtime.evaluate') && this.bytes > 8 * 1024 * 1024) this.blockers.set('size', 'context replay state exceeds 8 MiB');
-  }
-
-  get bytes() {
-    return JSON.stringify([...this.states]).length + JSON.stringify([...this.helpers]).length;
   }
 
   get controlled() {
@@ -110,6 +155,6 @@ export class ContextJournal {
   }
 
   clearWorld(id) {
-    for (const [objectId, h] of this.helpers) if (id === undefined || h.contextId === id) this.helpers.delete(objectId);
+    for (const [objectId, h] of this.helpers) if (id === undefined || h.contextId === id) this.#drop(this.helpers, this.#helpers, objectId);
   }
 }

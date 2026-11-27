@@ -13,8 +13,8 @@ process.env.CDP_GATEWAY_STREAM_ENABLED = 'true';
 process.env.DISPLAY_BACKEND = 'wayland';
 
 const {
-  addOp, keyAction, keyCombo, keyText, overlayState, pointerActions, subscribeOverlay, tabLabel, textOp, toDesktop, unwatchInput,
-  viewportGeometry, watchInput, workingTabs,
+  addOp, chromeAbove, chromeBeside, keyAction, keyCombo, keyText, overlayState, pointerActions, subscribeOverlay, tabLabel, textOp,
+  toDesktop, unwatchInput, viewportEmulated, viewportGeometry, watchInput, workingTabs,
 } = await import('../src/input-overlay.mjs');
 const { CdpPipe } = await import('../src/pipe.mjs');
 const { mainBrowser } = await import('../src/main-browser.mjs');
@@ -37,7 +37,14 @@ test('keys: text typed, combos pressed, lone modifiers and key-ups say nothing',
   assert.equal(keyAction({ type: 'keyDown', key: 'Control', modifiers: 2 }), null);
   assert.equal(keyAction({ type: 'keyUp', key: 'a', text: 'a' }), null);
   assert.equal(keyText({ type: 'keyDown', key: 'a', text: 'a', modifiers: 1 }), null, 'Alt+a types nothing here');
+  assert.equal(keyText({ type: 'keyDown', key: 'q', text: '@', modifiers: 3 }), '@', 'AltGr: some platforms report it as Alt+Ctrl, and its text is typed');
+  assert.equal(keyText({ type: 'keyDown', key: 'q', modifiers: 3 }), null, 'Alt+Ctrl without text types nothing');
   assert.equal(keyCombo({ type: 'keyUp', key: 'Enter' }), null);
+  // keys chromium cannot name: the physical code is the label, else no keycap
+  assert.equal(keyCombo({ type: 'keyDown', key: 'Dead', code: 'Semicolon', modifiers: 8 }), 'Shift+Semicolon');
+  assert.equal(keyCombo({ type: 'rawKeyDown', key: 'Unidentified', code: 'F13' }), 'F13');
+  assert.equal(keyCombo({ type: 'rawKeyDown', key: 'Unidentified' }), null);
+  assert.equal(keyCombo({ type: 'rawKeyDown', key: 'a', code: 'KeyA' }), 'a'.toUpperCase());
 });
 
 test('geometry: the viewport fills the window\'s bottom left; page zoom scales CSS pixels', () => {
@@ -52,6 +59,24 @@ test('geometry: the viewport fills the window\'s bottom left; page zoom scales C
   // an emulated viewport is drawn from the top, below the chrome measured before
   const emulated = viewportGeometry(bounds, { w: 800, h: 600 }, 1, { emulated: true, top: 88 });
   assert.deepEqual(toDesktop(emulated, 10, 10), { x: 10, y: 98 });
+  // what the window has above the page: the chrome of a page that fills it
+  assert.equal(chromeAbove(bounds, { w: 2552, h: 1186 }), 88);
+  assert.equal(chromeAbove(bounds, { w: 2552 / 1.5, h: 1186 / 1.5 }, 1.5), 88);
+  assert.equal(chromeBeside(bounds, { w: 2552, h: 1186 }), 0);
+  // emulation is read off that too: a viewport narrower than the window (a
+  // client's 1280 in a 2552 one), much shorter than it (720 in a 1274 one),
+  // or taller than it
+  assert.equal(viewportEmulated(false, 88, 0), false);
+  assert.equal(viewportEmulated(false, 199, 0), false, 'tab strip + toolbar + bookmarks + an infobar still fit');
+  assert.equal(viewportEmulated(false, 200, 0), true);
+  assert.equal(viewportEmulated(false, 88, 2552 - 1280), true);
+  assert.equal(viewportEmulated(false, 100, 31), false, 'nothing a page fills the window without');
+  assert.equal(viewportEmulated(false, 88, 32), true);
+  assert.equal(viewportEmulated(false, 1274 - 720, 0), true);
+  assert.equal(viewportEmulated(false, -40, 0), true);
+  assert.equal(viewportEmulated(true, 88, 0), true, 'the command the gateway saw decides');
+  const smaller = viewportGeometry(bounds, { w: 1280, h: 720 }, 1, { emulated: true, top: 88 });
+  assert.deepEqual(toDesktop(smaller, 10, 10), { x: 10, y: 98 });
 });
 
 test('pointer actions of every Input command that points', () => {
@@ -65,6 +90,11 @@ test('pointer actions of every Input command that points', () => {
   assert.deepEqual(pointerActions('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }), []);
   assert.deepEqual(pointerActions('Input.dispatchDragEvent', { type: 'drop', x: 7, y: 8 }), [{ kind: 'up', x: 7, y: 8, button: 'drag', n: 1 }]);
   assert.deepEqual(pointerActions('Input.dispatchKeyEvent', {}), []);
+  // only what an op may carry: a button chromium names, a small whole count
+  assert.deepEqual(pointerActions('Input.dispatchMouseEvent', { type: 'mousePressed', x: 1, y: 2, clickCount: 1e9 }),
+    [{ kind: 'down', x: 1, y: 2, button: 'left', n: 100 }]);
+  assert.deepEqual(pointerActions('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 1, y: 2, button: '<img>', clickCount: '2' }),
+    [{ kind: 'up', x: 1, y: 2, button: 'left', n: 2 }]);
 });
 
 test('text ops: the text, a count, or a masked count', () => {
@@ -117,7 +147,9 @@ test('a tab label: its title, its host when it has none, both when another tab s
 
 // A fake chromium on a pipe: attaches announce the target, the window and
 // page questions get the measured answers; page.sensitive is what the
-// focused field says of itself.
+// focused field says of itself when asked, page.w/h its viewport (emulated
+// when they differ from the window's), page.delay how long the page takes
+// to answer (of what it saw when asked).
 function fakeChromium(page) {
   const toChrome = new PassThrough();
   const fromChrome = new PassThrough();
@@ -141,15 +173,23 @@ function fakeChromium(page) {
         reply({ sessionId: child });
       } else if (method === 'Browser.getWindowForTarget') {
         reply({ windowId: 1, bounds: { left: 0, top: 0, width: 2552, height: 1274, windowState: 'maximized' } });
+      } else if (method === 'Page.getFrameTree') {
+        reply({ frameTree: { frame: { id: page.frameId ?? 'F1' } } });
+      } else if (method === 'Page.createIsolatedWorld') {
+        // as chromium: a frame a navigation replaced is not found
+        if (params.frameId !== (page.frameId ?? 'F1')) emit({ id, error: { code: -32000, message: 'Frame with the given id was not found.' }, ...on });
+        else reply({ executionContextId: 7 });
       } else if (method === 'Page.getLayoutMetrics') {
-        reply({ cssVisualViewport: { zoom: 1 }, cssLayoutViewport: { clientWidth: 2552, clientHeight: 1186 } });
+        reply({ cssVisualViewport: { zoom: 1 }, cssLayoutViewport: { clientWidth: page.w ?? 2552, clientHeight: page.h ?? 1186 } });
       } else if (method === 'Target.getTargets') {
         reply({ targetInfos: [
           { targetId: 'T1', type: 'page', title: page.title ?? 'Inbox', url: 'https://mail.example/' },
           { targetId: 'T2', type: 'page', title: 'Inbox', url: 'https://other.example/' },
         ] });
       } else if (method === 'Runtime.evaluate') {
-        reply({ result: { type: 'object', value: { w: 2552, h: 1186, vis: page.vis, sensitive: page.sensitive } } });
+        const seen = { w: page.w ?? 2552, h: page.h ?? 1186, vis: page.vis, sensitive: page.sensitive };
+        const answer = () => reply({ result: { type: 'object', value: seen } });
+        if (page.delay) setTimeout(answer, page.delay); else answer();
       } else {
         reply({});
       }
@@ -231,6 +271,16 @@ test('a client\'s input reaches the overlay as desktop ops; sensitive text is ma
   input(12, 'Input.insertText', { text: 'secret' });
   await sleep(150);
   assert.deepEqual(viewer.ops().filter((op) => op.t === 'text'), [{ t: 'text', c: 1, b: 'main', n: 6, masked: true }]);
+  assert.ok(got.some((m) => m.method === 'Page.createIsolatedWorld' && m.params.frameId === 'F1'), 'the page is asked in a world of its own');
+  // a navigation that replaced the frame: the frame is asked again, the question repeated
+  viewer.sent.length = 0;
+  page.frameId = 'F2';
+  page.sensitive = false;
+  input(14, 'Input.insertText', { text: 'again' });
+  await sleep(150);
+  assert.deepEqual(viewer.ops().filter((op) => op.t === 'text'), [{ t: 'text', c: 1, b: 'main', s: 'again' }]);
+  const worlds = got.filter((m) => m.method === 'Page.createIsolatedWorld').slice(-2).map((m) => m.params.frameId);
+  assert.deepEqual(worlds, ['F1', 'F2']);
 
   // a background tab: no pointer, one badge
   viewer.sent.length = 0;
@@ -277,6 +327,79 @@ test('a client\'s input reaches the overlay as desktop ops; sensitive text is ma
   pipe.close();
   mainBrowser.state = 'stopped';
   mainBrowser.pipe = null;
+});
+
+test('text asks the focused field every time: fill() into a password field with no click in between is masked', async () => {
+  const page = { vis: 'visible', sensitive: false, delay: 40 };
+  const { pipe, got } = fakeChromium(page);
+  mainBrowser.state = 'running';
+  mainBrowser.pipe = pipe;
+  const conn = await pipe.connect();
+  const session = await pageSession(conn, 'T1');
+  const viewer = fakeViewer();
+  subscribeOverlay(viewer);
+  const input = (id, method, params) => conn.send({ id, sessionId: session, method, params });
+  const texts = () => viewer.ops().filter((op) => op.t === 'text');
+  try {
+    // typed into an ordinary field: shown
+    input(2, 'Input.insertText', { text: 'hello' });
+    await sleep(150);
+    assert.deepEqual(texts(), [{ t: 'text', c: 1, b: 'main', s: 'hello' }]);
+
+    // a client moves the focus by script and fills a password field — no
+    // Input event, well within the second what the page said holds
+    page.sensitive = true;
+    input(3, 'Input.insertText', { text: 'hunter2' });
+    await sleep(150);
+    assert.deepEqual(texts().slice(1), [{ t: 'text', c: 1, b: 'main', n: 7, masked: true }]);
+
+    // a burst into the password field, then the client fills an ordinary
+    // field: every text is asked on its own (the browser answers each
+    // question before the client's next command runs), so none of the burst
+    // is shown with the text that followed it
+    const asked = () => got.filter((m) => m.method === 'Runtime.evaluate').length;
+    const before = asked();
+    input(4, 'Input.dispatchKeyEvent', { type: 'keyDown', key: 'p', text: 'p' });
+    input(5, 'Input.dispatchKeyEvent', { type: 'keyDown', key: 's', text: 's' });
+    input(6, 'Input.dispatchKeyEvent', { type: 'keyDown', key: 'w', text: 'w' });
+    for (let i = 0; asked() < before + 3 && i < 100; i++) await sleep(10);
+    assert.equal(asked(), before + 3, 'three texts, three questions');
+    page.sensitive = false; // the focus moved on
+    input(7, 'Input.insertText', { text: 'ok' });
+    await sleep(150);
+    const burst = texts().slice(2); // one op each here: the slow page spaces them out
+    assert.equal(burst.filter((op) => op.masked).reduce((n, op) => n + op.n, 0), 3, 'the burst into the password field: only how many');
+    assert.deepEqual(burst.filter((op) => !op.masked), [{ t: 'text', c: 1, b: 'main', s: 'ok' }]);
+  } finally {
+    viewer.close();
+    conn.close();
+    pipe.close();
+    mainBrowser.state = 'stopped';
+    mainBrowser.pipe = null;
+  }
+});
+
+test('a viewport a client emulated before anything watched is still placed from the top of the content area', async () => {
+  const page = { vis: 'visible', sensitive: false, w: 1280, h: 720 };
+  const { pipe } = fakeChromium(page);
+  mainBrowser.state = 'running';
+  mainBrowser.pipe = pipe;
+  const conn = await pipe.connect();
+  const session = await pageSession(conn, 'T1');
+  const viewer = fakeViewer();
+  subscribeOverlay(viewer);
+  try {
+    conn.send({ id: 2, sessionId: session, method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: 100, y: 200, button: 'left', clickCount: 1 } });
+    await sleep(150);
+    // the 720p viewport sits below the 88 DIP of chrome, not at the window's bottom
+    assert.deepEqual(viewer.ops().find((op) => op.t === 'down'), { t: 'down', c: 1, b: 'main', x: 100, y: 288, button: 'left', n: 1, approx: true });
+  } finally {
+    viewer.close();
+    conn.close();
+    pipe.close();
+    mainBrowser.state = 'stopped';
+    mainBrowser.pipe = null;
+  }
 });
 
 test('a console sees which tab each client works in, without the overlay\'s questions', async () => {

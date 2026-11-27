@@ -71,7 +71,9 @@ nginx_plan_ports() {
 #     front door failing `nginx -t`;
 #   * HTTP reverse proxy, not a raw TCP pipe; an https:// upstream would need
 #     proxy_ssl on (not exposed as a knob — none of our peers speak TLS).
-# Sets FORWARD_LISTEN_PORTS / FORWARD_TARGETS and the FORWARD_SERVERS blocks.
+# Each target is validated as a whole (nginx_forward_target_ok) before it
+# goes into the config. Sets FORWARD_LISTEN_PORTS / FORWARD_TARGETS and the
+# FORWARD_SERVERS blocks.
 nginx_parse_port_forwards() {
     FORWARD_SERVERS=""
     FORWARD_LISTEN_PORTS=()
@@ -82,7 +84,7 @@ nginx_parse_port_forwards() {
     # (/etc/resolv.conf) — docker's embedded 127.0.0.11 on user-defined
     # networks, the host's resolver with network_mode: host or the default
     # bridge.
-    local resolver spec fwd_listen fwd_target
+    local resolver specs=() spec fwd_listen fwd_target
     resolver="$(awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf 2>/dev/null)"
     case "${resolver}" in
         '') resolver="127.0.0.11" ;;
@@ -90,7 +92,11 @@ nginx_parse_port_forwards() {
         *:*) resolver="[${resolver}]" ;;
     esac
 
-    for spec in $(printf '%s\n' "${PORT_FORWARDS}" | tr ',' ' '); do
+    # Comma- or whitespace-separated (runs and empty entries collapse, as
+    # before), but read into an array: a `for x in $(...)` split would also
+    # pathname-expand its words — a lone * listed the entries of /.
+    IFS=' ' read -r -a specs <<<"${PORT_FORWARDS//[$' \t\n,']/ }"
+    for spec in "${specs[@]}"; do
         [ -n "${spec}" ] || continue
         case "${spec}" in
             *=*) : ;;
@@ -98,18 +104,46 @@ nginx_parse_port_forwards() {
         esac
         fwd_listen="${spec%%=*}"
         fwd_target="${spec#*=}"
+        # A plain port number: leading zeros would read as another port to
+        # nginx than to the collision check below.
         case "${fwd_listen}" in
-            ''|*[!0-9]*) die "PORT_FORWARDS listen port '${fwd_listen}' is not a number (entry '${spec}')" ;;
+            ''|0[0-9]*|*[!0-9]*) die "PORT_FORWARDS listen port '${fwd_listen}' is not a port number (entry '${spec}')" ;;
         esac
-        case "${fwd_target}" in
-            *:*) : ;;
-            *) die "PORT_FORWARDS target '${fwd_target}' must be HOST:PORT (entry '${spec}')" ;;
-        esac
+        { [ "${fwd_listen}" -ge 1 ] && [ "${fwd_listen}" -le 65535 ]; } \
+            || die "PORT_FORWARDS listen port '${fwd_listen}' is outside 1-65535 (entry '${spec}')"
+        nginx_forward_target_ok "${fwd_target}" \
+            || die "PORT_FORWARDS target '${fwd_target}' must be HOST:PORT: a host name, IPv4 or [IPv6] address, then a port 1-65535 (entry '${spec}')"
         FORWARD_LISTEN_PORTS+=("${fwd_listen}")
         FORWARD_TARGETS+=("${fwd_target}")
         FORWARD_SERVERS="${FORWARD_SERVERS}
 $(nginx_forward_server "${fwd_listen}" "${fwd_target}" "${resolver}")"
     done
+}
+
+# nginx_forward_target_ok <target>: whether a PORT_FORWARDS target is
+# HOST:PORT and nothing else. It goes verbatim into the generated config
+# (`set $fwd_upstream <target>;`), so it is matched as a whole: testing only
+# for a colon let `peer:80;}` inject nginx syntax, which failed no earlier
+# than `nginx -t` — after every service was already up.
+#   HOST  a DNS host name (letters, digits, hyphens and the underscores of
+#         docker service and container names; a label 1-63 characters),
+#         an IPv4 address or an IPv6 address in brackets (common.sh)
+#   PORT  1-65535
+nginx_forward_target_ok() {
+    local label='[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?' name_re
+    local target="$1" host port
+    host="${target%:*}"
+    port="${target##*:}"
+    [[ "${port}" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
+    [ "${port}" -le 65535 ] || return 1
+    case "${host}" in
+        \[*\])
+            ipv6_literal_ok "${host:1:${#host}-2}" ;;
+        *)
+            name_re="^${label}(\.${label})*\$"
+            [[ "${host}" =~ ${name_re} ]] || return 1
+            [ "${#host}" -le 253 ] ;;
+    esac
 }
 
 # Two listeners on one port would make nginx fail at bind time with a
@@ -132,8 +166,12 @@ nginx_check_port_collisions() {
 # leading dot or *. = its subdomains too), an IP address or localhost.
 # Nothing when the list is empty (or *): every Host is answered.
 nginx_host_map() {
-    local entry entries=""
-    for entry in $(printf '%s\n' "${ALLOWED_HOSTS}" | tr ',' ' '); do
+    # Comma- or whitespace-separated, as before, but read into an array: a
+    # `for x in $(...)` split would also pathname-expand its words — a lone
+    # * listed the entries of / instead of meaning "any host".
+    local entry entries="" hosts=()
+    IFS=' ' read -r -a hosts <<<"${ALLOWED_HOSTS//[$' \t\n,']/ }"
+    for entry in "${hosts[@]}"; do
         [ "${entry}" = "*" ] && return 0
         entries="${entries}
         $(printf '%s' "${entry}" | tr '[:upper:]' '[:lower:]') 1;"
@@ -147,7 +185,10 @@ nginx_host_map() {
         default 0;
         localhost 1;
         ~^[0-9.]+\$ 1;
-        ~^\[?[0-9a-f:.]+\]?\$ 1;${entries}
+        # IPv6, colon required (nginx hands the host over in lower case):
+        # without the colon every all-hex name — cafe.de — passed as an
+        # address, though it is a name a DNS rebinder can be pointed at.
+        ~*^\[?[0-9a-f]*:[0-9a-f:.]+\]?\$ 1;${entries}
     }
 EOF
 }

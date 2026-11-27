@@ -1,33 +1,53 @@
 # CI for the agentene/browser image.
 #
 #   lint        : hadolint + docker build --check (Dockerfile), shellcheck
-#                 (entrypoint), node --check, py_compile (python helpers)
+#                 (entrypoint), node --check, py_compile (python helpers) and
+#                 the unit tests — on the Node major the image pins
 #   verify      : docker build + runtime smoke tests (CDP endpoint, Selkies web,
-#                 CDP gateway, built-in login + CDP API key, Wayland desktop)
+#                 CDP gateway, built-in login + CDP API key, Wayland desktop).
+#                 On the runs that may publish (a push to main, a pushed `v*`
+#                 tag, a manual dispatch on main) the build pushes the image to
+#                 GHCR under a temporary verify-<run>-<attempt>-<sha> tag, the
+#                 smoke tests run on a pull of exactly that digest, and the
+#                 digest is recorded; PR and dev runs only load the image.
 #   release-tag : on merges to main (the only place a release is cut — dev
 #                 and feature branches never release) — a VERSION change (code
 #                 release, the dev -> main merge) pushes git tag v<VERSION>
 #                 (e.g. v0.1.0); a CHROME_VERSION pin change alone (the daily
 #                 Chrome bump) releases WITHOUT a git tag — output kind=chrome
 #                 tells publish to tag the image <VERSION>-<chrome-version>
-#                 (e.g. 0.1.0-150.0.7871.100) directly
+#                 (e.g. 0.1.0-150.0.7871.100) directly. The change is detected
+#                 against the push's previous tip, so one push carrying several
+#                 commits cannot miss a VERSION bump; a re-run whose tag
+#                 already points at this commit emits the release again.
 #   cleanup-update-branch : on the merge of chrome-update.yaml's bump PR —
 #                 deletes its head branch chore/chrome-update
-#   publish     : builds + pushes the image to GHCR (always) and Docker Hub
-#                 (when DOCKERHUB_USERNAME/DOCKERHUB_TOKEN are set; same
-#                 <owner>/<repo> path as GHCR). Runs in the same main-push run
-#                 right after release-tag cut a release (git-tagged code
-#                 release or tagless Chrome bump); also on a hand-pushed `v*`
-#                 tag and on a manual dispatch of main. A git tag must be
+#   publish     : re-tags the image verify pushed — no second build, what is
+#                 published is what was tested — to GHCR (always) and Docker
+#                 Hub (when the DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets
+#                 are both set; same <owner>/<repo> path as GHCR). Runs in the
+#                 same run right after release-tag cut a release (git-tagged
+#                 code release or tagless Chrome bump); also on a hand-pushed
+#                 `v*` tag and on a manual dispatch of main. A git tag must be
 #                 v<VERSION> or v<VERSION>-<chrome-version> of its commit, and
-#                 that commit must be on main.
+#                 that commit must be on main. Immutable tags (<VERSION>-<chrome>,
+#                 sha-<short>) are always pushed; the floating ones (<VERSION>,
+#                 latest) only while the commit is the tip of main, and the
+#                 publish jobs of a repository run one at a time — a re-run of
+#                 an older run can never pull latest back.
 #
 # Together with chrome-update.yaml (daily Chrome for Testing watch) this
 # closes the loop: upstream release -> re-pin PR -> CI here -> auto-merge ->
-# publish (+ delete the bump branch). See README "Automatic upstream updates".
+# publish (+ delete the bump branch). chrome-update.yaml also watches that
+# PR's checks: a failing one opens one tracking issue and turns its own run
+# red. See README "Automatic upstream updates".
 #
 # Required secrets for Docker Hub publishing (GHCR needs none, it uses the
 # built-in GITHUB_TOKEN): DOCKERHUB_USERNAME, DOCKERHUB_TOKEN.
+#
+# Smoke steps share .github/tests/lib/ (smoke-lib.sh, cdp.mjs, lib.mjs,
+# lib.py). Containers that run a CDP script mount .github/tests read-only at
+# /tests; the inline scripts import /tests/lib/cdp.mjs inside the container.
 
 name: ci
 
@@ -49,14 +69,38 @@ permissions:
   contents: read
 
 env:
-  IMAGE_NAME: browser
+  # Whether this run may have to hand an image to publish — exactly the events
+  # publish's `if` accepts. The verify job then pushes the tested image to GHCR
+  # (publish re-tags that digest); otherwise it only loads it for the tests.
+  MAY_PUBLISH: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
 
 jobs:
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false # nothing here pushes; no token kept in the git config
+
+      - name: Node major pinned in the Dockerfile
+        id: node
+        run: |
+          set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          major="$(dockerfile_pin NODE_VERSION)"
+          if [[ ! "$major" =~ ^[0-9]+$ ]]; then
+            echo "::error file=Dockerfile::ARG NODE_VERSION must pin a Node major, got '${major}'"
+            exit 1
+          fi
+          echo "major=${major}" >> "$GITHUB_OUTPUT"
+
+      # The unit tests and syntax checks run on the Node major the image pins,
+      # not on whatever the runner ships.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ steps.node.outputs.major }}
 
       - name: hadolint (Dockerfile)
         run: |
@@ -65,23 +109,31 @@ jobs:
             -v "$PWD/.hadolint.yaml:/.hadolint.yaml" \
             hadolint/hadolint:v2.12.0 < Dockerfile
 
-      - name: shellcheck (docker-entrypoint.sh + entrypoint/)
+      - name: shellcheck (docker-entrypoint.sh, entrypoint/, the CI shell libraries)
         run: |
           docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.10.0 \
-            docker-entrypoint.sh entrypoint/lib/*.sh entrypoint/helpers/*.sh
+            docker-entrypoint.sh entrypoint/lib/*.sh entrypoint/helpers/*.sh .github/tests/lib/*.sh
 
-      - name: VERSION file (X.Y.Z — code release tags are v<VERSION>)
+      - name: VERSION file (exactly one X.Y.Z line — code release tags are v<VERSION>)
         run: |
-          grep -qxE '[0-9]+\.[0-9]+\.[0-9]+' VERSION \
-            || { echo "::error file=VERSION::VERSION must hold one X.Y.Z line, got: $(cat VERSION)"; exit 1; }
+          set -euo pipefail
+          mapfile -t lines < VERSION
+          if [ "${#lines[@]}" -ne 1 ] || [[ ! "${lines[0]}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=VERSION::VERSION must hold exactly one X.Y.Z line, got: $(tr '\n' '|' < VERSION)"
+            exit 1
+          fi
 
-      - name: syntax check (node scripts, entrypoint python helpers)
+      - name: syntax check (node scripts, entrypoint python helpers, CI test scripts)
         run: |
           node --check update-chrome-node.mjs
-          for f in cdp-gateway/gateway.mjs cdp-gateway/src/*.mjs cdp-gateway/panel.js cdp-gateway/overlay.js cdp-gateway/settings-ui.js cdp-gateway/i18n.js; do node --check "$f"; done
+          for f in cdp-gateway/gateway.mjs cdp-gateway/src/*.mjs cdp-gateway/panel.js cdp-gateway/overlay.js cdp-gateway/settings-ui.js cdp-gateway/console-ui.js cdp-gateway/i18n.js; do node --check "$f"; done
           for f in auth-server/server.mjs auth-server/src/*.mjs auth-server/ui.js auth-server/client.js; do node --check "$f"; done
+          for f in .github/tests/*.mjs .github/tests/lib/*.mjs; do node --check "$f"; done
           python3 -m py_compile entrypoint/helpers/*.py patches/*.py
-          python3 -m py_compile .github/tests/*.py
+          python3 -m py_compile .github/tests/*.py .github/tests/lib/*.py
+
+      - name: version-sync script unit tests
+        run: node --test update-chrome-node.test.mjs
 
       - name: CDP gateway unit tests
         run: |
@@ -107,66 +159,136 @@ jobs:
     runs-on: ubuntu-latest
     needs: lint
     timeout-minutes: 60
+    permissions:
+      # Job-level permissions replace the workflow's. packages: write is for
+      # the build pushing the tested image to GHCR on the runs that may
+      # publish; PR and dev runs only load it, and their checkout, build and
+      # smoke steps are never handed the token (the login below is skipped).
+      contents: read
+      packages: write
+    outputs:
+      pushed: ${{ steps.verify_image.outputs.pushed }}
+      image: ${{ steps.verify_image.outputs.image }}
+      tag: ${{ steps.verify_image.outputs.tag }}
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      # The image under test: the build step loads it under this local tag
+      # into the runner's docker, the smoke tests run it.
+      CI_IMAGE: localhost/ci:browser
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false # nothing here pushes to git; no token kept in the git config
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build image (no push)
-        uses: docker/build-push-action@v7
+      - name: Verification image tag (the tested image, referenced by digest)
+        id: verify_image
+        run: |
+          set -euo pipefail
+          {
+            echo "pushed=${MAY_PUBLISH}"
+            echo "image=ghcr.io/${GITHUB_REPOSITORY,,}"
+            echo "tag=verify-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA:0:12}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR (only where the build pushes the tested image)
+        if: env.MAY_PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: The release coordinates of this commit (<VERSION>-<chrome-version>)
+        id: pins
+        run: |
+          set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          echo "build=$(project_version)-$(dockerfile_pin CHROME_VERSION)" >> "$GITHUB_OUTPUT"
+
+      - name: Docker meta (the image's labels; the tags are decided at publish time)
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.verify_image.outputs.image }}
+          # The image is re-tagged, never rebuilt, at publish time — so its
+          # labels are baked here. The one tag drives the OCI version label:
+          # <VERSION>-<chrome-version>, the Chrome pinned at this commit.
+          tags: |
+            type=raw,value=${{ steps.pins.outputs.build }}
+
+      # Two shapes, one Dockerfile. Where the run may publish, the build only
+      # pushes — under the verification tag, nothing else — and its digest
+      # output is the digest of what the registry holds; the smoke tests then
+      # run on a pull of that digest, so what is published is, byte for byte,
+      # what was tested (no second build, whatever the cache held). PR and dev
+      # runs only load the image for the tests and push nothing.
+      - name: Build the image (loaded for PR and dev runs; pushed by digest where this run may publish)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
-          push: false
-          load: true
-          tags: localhost/ci:${{ env.IMAGE_NAME }}
+          load: ${{ env.MAY_PUBLISH != 'true' }}
+          push: ${{ env.MAY_PUBLISH }}
+          # A pushing build pushes every tag it is given: then only the
+          # registry name, never the local one (it is applied to the pull below).
+          tags: ${{ env.MAY_PUBLISH == 'true' && format('{0}:{1}', steps.verify_image.outputs.image, steps.verify_image.outputs.tag) || env.CI_IMAGE }}
+          labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Smoke test — context hibernation with real Playwright CLI
+      - name: Load the pushed image for the smoke tests (they run on exactly what was pushed)
+        if: env.MAY_PUBLISH == 'true'
+        env:
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+          VERIFY_REPO: ${{ steps.verify_image.outputs.image }}
+          VERIFY_TAG: ${{ steps.verify_image.outputs.tag }}
         run: |
           set -euo pipefail
-          deps="$RUNNER_TEMP/context-hibernation"
-          npm install --prefix "$deps" --ignore-scripts --no-audit --no-fund \
-            cli-current@npm:@playwright/cli@0.1.24 cli-previous@npm:@playwright/cli@0.1.23
-          trap 'if docker inspect hibernation-smoke >/dev/null 2>&1; then docker logs hibernation-smoke; docker exec hibernation-smoke tail -200 /tmp/cdp-gateway.log || true; docker rm -f hibernation-smoke >/dev/null; fi' EXIT
-          for backend in cdp-wayland cdp-x11 wayland x11; do
-            selkies=true
-            display_backend="${backend#cdp-}"
-            if [[ "$backend" = cdp-* ]]; then selkies=false; fi
-            # Built-in extension workers generate Playwright setup traffic at
-            # arbitrary times, changing LRU order even when test tabs are idle.
-            settings_dir="$(mktemp -d)"
-            printf '%s\n' '{"contexts":{"maxRunning":2,"maxHibernated":2}}' > "$settings_dir/settings.json"
-            docker run -d -e LISTEN_ADDR=0.0.0.0 --name hibernation-smoke --shm-size=1g \
-              -e ENABLE_AUTH=false -e ENABLE_SELKIES="$selkies" \
-              -e DISPLAY_BACKEND="$display_backend" \
-              -e CHROMIUM_EXTRA_ARGS=--disable-component-extensions-with-background-pages \
-              -v "$settings_dir:/browser/settings" \
-              -v "$PWD/.github/tests:/tests:ro" -v "$deps/node_modules:/test-deps/node_modules:ro" \
-              localhost/ci:${{ env.IMAGE_NAME }}
-            for _ in $(seq 1 60); do
-              docker exec hibernation-smoke curl -sf http://127.0.0.1:9222/json/list >/dev/null && break
-              sleep 1
-            done
-            docker logs hibernation-smoke 2>&1 | grep "starting CDP gateway .*desktop=$display_backend," >/dev/null
-            docker exec -e CDP_ENDPOINT=http://127.0.0.1:9222 -e CONSOLE_ENDPOINT=http://127.0.0.1:80 \
-              -e PLAYWRIGHT_CLI_JS=/test-deps/node_modules/cli-current/playwright-cli.js \
-              hibernation-smoke node /tests/context-window-close.mjs
-            for cli in cli-current cli-previous; do
-              echo "Context hibernation: backend=$backend cli=$cli"
-              docker exec -e CDP_ENDPOINT=http://127.0.0.1:9222 -e CONSOLE_ENDPOINT=http://127.0.0.1:80 \
-                -e PLAYWRIGHT_CLI_JS="/test-deps/node_modules/$cli/playwright-cli.js" \
-                hibernation-smoke node /tests/context-hibernation.mjs
-            done
-            docker exec hibernation-smoke sh -c 'test -z "$(ls -A /browser/contexts)"'
-            docker rm -f hibernation-smoke >/dev/null
-          done
+          if [ -z "$BUILD_DIGEST" ]; then
+            echo "::error::the build pushed nothing (no digest was recorded for ${VERIFY_REPO}:${VERIFY_TAG})"
+            exit 1
+          fi
+          # By digest, never by the tag: the tag could be moved, the digest
+          # is the image the publish job will re-tag.
+          docker pull --quiet "${VERIFY_REPO}@${BUILD_DIGEST}"
+          docker tag "${VERIFY_REPO}@${BUILD_DIGEST}" "$CI_IMAGE"
+          docker image inspect "$CI_IMAGE" --format 'the smoke tests run on {{index .RepoDigests 0}} ({{.Os}}/{{.Architecture}})'
+
+      - name: Install the test-only Playwright CLIs (current and previous, pinned by lockfile)
+        id: playwright
+        run: |
+          set -euo pipefail
+          deps="$RUNNER_TEMP/ci-playwright"
+          mkdir -p "$deps"
+          cp .github/tests/lib/package.json .github/tests/lib/package-lock.json "$deps/"
+          npm ci --prefix "$deps" --ignore-scripts --no-audit --no-fund
+          test -f "$deps/node_modules/cli-current/playwright-cli.js"
+          test -f "$deps/node_modules/cli-previous/playwright-cli.js"
+          echo "dir=$deps/node_modules" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test — context hibernation with real Playwright CLI
+        id: smoke_hibernation
+        env:
+          PLAYWRIGHT_DEPS: ${{ steps.playwright.outputs.dir }}
+        run: |
+          set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          # shellcheck source=../tests/lib/hibernation-smoke.sh
+          . .github/tests/lib/hibernation-smoke.sh
+          hibernation_smoke
 
       - name: Smoke test — native restore with multiple windows and default extensions
+        id: smoke_native_restore
         run: |
           set -euo pipefail
-          trap 'if docker inspect native-restore-smoke >/dev/null 2>&1; then docker logs native-restore-smoke; docker exec native-restore-smoke tail -200 /tmp/cdp-gateway.log || true; docker rm -f native-restore-smoke >/dev/null; fi' EXIT
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          smoke_cleanup native-restore-smoke tail -200 /tmp/cdp-gateway.log
           for backend in cdp-wayland cdp-x11 wayland x11; do
             selkies=true
             display_backend="${backend#cdp-}"
@@ -176,11 +298,9 @@ jobs:
             docker run -d -e LISTEN_ADDR=0.0.0.0 --name native-restore-smoke --shm-size=1g \
               -e ENABLE_AUTH=false -e ENABLE_SELKIES="$selkies" \
               -e DISPLAY_BACKEND="$display_backend" \
-              -v "$PWD/.github/tests:/tests:ro" localhost/ci:${{ env.IMAGE_NAME }}
-            for _ in $(seq 1 60); do
-              docker exec native-restore-smoke curl -sf http://127.0.0.1:9222/json/list >/dev/null && break
-              sleep 1
-            done
+              -v "$PWD/.github/tests:/tests:ro" "$CI_IMAGE"
+            wait_until 60 1 "the CDP listing (native restore smoke, backend=$backend)" \
+              docker exec native-restore-smoke curl -sfo /dev/null http://127.0.0.1:9222/json/list
             docker logs native-restore-smoke 2>&1 | grep "starting CDP gateway .*desktop=$display_backend," >/dev/null
             echo "Native multi-window restore: backend=$backend (default extensions)"
             docker exec -e CDP_ENDPOINT=http://127.0.0.1:9222 -e CONSOLE_ENDPOINT=http://127.0.0.1:80 native-restore-smoke node /tests/context-native-restore.mjs
@@ -189,93 +309,69 @@ jobs:
           done
 
       - name: Smoke test — chromium CDP endpoint
+        id: smoke_cdp_endpoint
         run: |
           set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          smoke_cleanup cdp-smoke
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name cdp-smoke -p 9222:9222 \
-            -e ENABLE_SELKIES=false localhost/ci:${{ env.IMAGE_NAME }}
-          trap 'docker logs cdp-smoke || true; docker rm -f cdp-smoke >/dev/null' EXIT
-          for i in $(seq 1 60); do
-            curl -sf http://127.0.0.1:9222/json/version && break
-            sleep 1
-          done
+            -v "$PWD/.github/tests:/tests:ro" -e ENABLE_SELKIES=false "$CI_IMAGE"
+          wait_until 60 1 "the CDP endpoint" curl -sf http://127.0.0.1:9222/json/version
           echo
           curl -sf http://127.0.0.1:9222/json/version \
             | jq -e '.Browser and .webSocketDebuggerUrl' >/dev/null
           # the stop hook closes chromium the orderly way: a cookie set right
           # before `docker restart` is still there afterwards
-          docker exec -i -e MODE=set cdp-smoke node --input-type=module - <<'EOF'
-          // set (or check) a persistent cookie over raw CDP
-          const v = await (await fetch('http://127.0.0.1:9222/json/version')).json();
-          const ws = new WebSocket(v.webSocketDebuggerUrl);
-          await new Promise((r) => { ws.onopen = r; });
-          const send = (method, params = {}) => new Promise((r) => { ws.onmessage = (e) => r(JSON.parse(e.data).result); ws.send(JSON.stringify({ id: 1, method, params })); });
-          if (process.env.MODE === 'set') {
-            await send('Storage.setCookies', { cookies: [{ name: 'ci_marker', value: '1', domain: 'example.com', path: '/', expires: Date.now() / 1000 + 3600 }] });
-          } else if (!(await send('Storage.getCookies')).cookies.some((c) => c.name === 'ci_marker')) {
-            throw new Error('cookie set right before the restart is gone');
-          }
-          ws.close();
-          EOF
+          docker exec -i -e MODE=set cdp-smoke node /tests/cdp-cookie.mjs
           docker restart cdp-smoke >/dev/null
-          for i in $(seq 1 60); do
-            curl -sf http://127.0.0.1:9222/json/version >/dev/null && break
-            sleep 1
-          done
-          docker exec -i -e MODE=check cdp-smoke node --input-type=module - <<'EOF'
-          // set (or check) a persistent cookie over raw CDP
-          const v = await (await fetch('http://127.0.0.1:9222/json/version')).json();
-          const ws = new WebSocket(v.webSocketDebuggerUrl);
-          await new Promise((r) => { ws.onopen = r; });
-          const send = (method, params = {}) => new Promise((r) => { ws.onmessage = (e) => r(JSON.parse(e.data).result); ws.send(JSON.stringify({ id: 1, method, params })); });
-          if (process.env.MODE === 'set') {
-            await send('Storage.setCookies', { cookies: [{ name: 'ci_marker', value: '1', domain: 'example.com', path: '/', expires: Date.now() / 1000 + 3600 }] });
-          } else if (!(await send('Storage.getCookies')).cookies.some((c) => c.name === 'ci_marker')) {
-            throw new Error('cookie set right before the restart is gone');
-          }
-          ws.close();
-          EOF
+          wait_until 60 1 "the CDP endpoint after the restart" curl -sfo /dev/null http://127.0.0.1:9222/json/version
+          docker exec -i -e MODE=check cdp-smoke node /tests/cdp-cookie.mjs
           echo "CDP smoke test OK"
 
       - name: Smoke test — Selkies web UI
+        id: smoke_selkies_web_ui
         run: |
           set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          smoke_cleanup web-smoke
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name web-smoke -p 8080:80 \
-            -e ENABLE_CDP=false -e AUTH_SETUP_CODE=ci-setup-code localhost/ci:${{ env.IMAGE_NAME }}
-          trap 'docker logs web-smoke || true; docker rm -f web-smoke >/dev/null' EXIT
+            -e ENABLE_CDP=false -e AUTH_SETUP_CODE=ci-setup-code "$CI_IMAGE"
           # fresh container: the built-in login's setup form, in place (401)
-          for i in $(seq 1 60); do
-            [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/browser/)" = 401 ] && break
-            sleep 1
-          done
+          setup_form() { [ "$(http_code http://127.0.0.1:8080/browser/)" = 401 ]; }
+          wait_until 60 1 "the setup form (401)" setup_form
           curl -s http://127.0.0.1:8080/browser/ | grep -c 'data-mode="setup"' >/dev/null
           # Creating the administrator account opens the desktop in that session.
           J=$(mktemp)
           curl -sf -c "$J" -H 'Content-Type: application/json' -d '{"code":"ci-setup-code","username":"admin","password":"password1"}' http://127.0.0.1:8080/console/__auth/api/setup >/dev/null
-          curl -sf -b "$J" http://127.0.0.1:8080/browser/ | grep -c 'console/panel.js' >/dev/null \
-            && echo "web UI smoke test OK"
+          # ... the entry page then carries the sidebar script (a statement on
+          # its own: `cmd && echo OK` would not fail the step when cmd fails)
+          curl -sf -b "$J" http://127.0.0.1:8080/browser/ | grep -c 'console/panel.js' >/dev/null
+          echo "web UI smoke test OK"
 
       - name: Smoke test — console routing and independent web listeners
-        run: python3 .github/tests/console-routing.py localhost/ci:${{ env.IMAGE_NAME }}
+        id: smoke_console_routing
+        run: python3 .github/tests/console-routing.py "$CI_IMAGE"
 
       - name: Smoke test — CDP gateway
+        id: smoke_cdp_gateway
         run: |
           set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          smoke_cleanup gateway-smoke cat /tmp/cdp-gateway.log
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name gateway-smoke -p 9223:9222 -p 8081:80 \
-            -e ENABLE_SELKIES=false -e ENABLE_AUTH=false \
-            localhost/ci:${{ env.IMAGE_NAME }}
-          trap 'docker exec gateway-smoke cat /tmp/cdp-gateway.log || true; docker logs gateway-smoke || true; docker rm -f gateway-smoke >/dev/null' EXIT
-          for i in $(seq 1 60); do
-            curl -sf http://127.0.0.1:9223/json/version >/dev/null && break
-            sleep 1
-          done
+            -v "$PWD/.github/tests:/tests:ro" -e ENABLE_SELKIES=false -e ENABLE_AUTH=false \
+            "$CI_IMAGE"
+          wait_until 60 1 "the CDP endpoint through the gateway" curl -sfo /dev/null http://127.0.0.1:9223/json/version
           curl -sf http://127.0.0.1:9223/json/version \
             | jq -e '.webSocketDebuggerUrl | startswith("ws://127.0.0.1:9223/")' >/dev/null
           # web pages cannot use the CDP API (CDP_ALLOW_ORIGINS empty): a
           # page's WebSocket / fetch carries an Origin, a cross-site <img>
           # a Sec-Fetch-Site; CDP clients and the address bar send neither
-          code() { curl -s -o /dev/null -m 5 -w '%{http_code}' "$@" || true; }
-          ws_code() { code -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
-            -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$@"; }
+          code() { http_code -m 5 "$@"; }
+          ws_code() { code "${WS_HEADERS[@]}" "$@"; }
           [ "$(ws_code -H 'Origin: https://evil.example' http://127.0.0.1:9223/devtools/browser/x)" = 403 ]
           [ "$(ws_code -H 'Origin: http://127.0.0.1:9223' http://127.0.0.1:9223/devtools/page/x)" = 403 ]
           [ "$(code -H 'Origin: https://evil.example' http://127.0.0.1:9223/json/list)" = 403 ]
@@ -289,12 +385,8 @@ jobs:
           [ "$(code -X DELETE -H 'X-CDP-Console: 1' http://127.0.0.1:8081/console/api/nope)" = 404 ]
           # file:// is blocked in the browsers (CHROMIUM_ALLOW_FILE_URLS=false)
           docker exec -i gateway-smoke node --input-type=module - <<'EOF'
-          const v = await (await fetch('http://127.0.0.1:9222/json/version')).json();
-          const ws = new WebSocket(v.webSocketDebuggerUrl);
-          await new Promise((r) => { ws.onopen = r; });
-          let id = 0; const pending = new Map();
-          ws.onmessage = (e) => { const m = JSON.parse(e.data); pending.get(m.id)?.(m); };
-          const send = (method, params = {}, sessionId) => new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method, params, sessionId })); });
+          import { connect } from '/tests/lib/cdp.mjs';
+          const { ws, send } = await connect();
           const { targetId } = (await send('Target.createTarget', { url: 'about:blank' })).result;
           const { sessionId } = (await send('Target.attachToTarget', { targetId, flatten: true })).result;
           const nav = await send('Page.navigate', { url: 'file:///etc/passwd' }, sessionId);
@@ -307,12 +399,9 @@ jobs:
           # download directory elsewhere is redirected there, and a file in
           # there can be uploaded
           docker exec -i gateway-smoke node --input-type=module - <<'EOF'
-          const v = await (await fetch('http://127.0.0.1:9222/json/version')).json();
-          const ws = new WebSocket(v.webSocketDebuggerUrl);
-          await new Promise((r) => { ws.onopen = r; });
-          let id = 0; const pending = new Map(); const events = [];
-          ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id) pending.get(m.id)?.(m); else events.push(m); };
-          const send = (method, params = {}, sessionId) => new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method, params, sessionId })); });
+          import { connect } from '/tests/lib/cdp.mjs';
+          const events = [];
+          const { ws, send } = await connect({ onEvent: (message) => events.push(message) });
           const { targetId } = (await send('Target.createTarget', { url: 'about:blank' })).result;
           const { sessionId } = (await send('Target.attachToTarget', { targetId, flatten: true })).result;
           const evaluate = async (expression) => (await send('Runtime.evaluate', { expression, awaitPromise: true }, sessionId)).result?.result?.value;
@@ -337,7 +426,11 @@ jobs:
           ws.close();
           console.log('CDP_FILE_DIRS smoke test OK');
           EOF
-          ! docker exec gateway-smoke test -e /browser/settings/smoke.txt
+          # ... so the redirected download left nothing in the requested directory
+          if docker exec gateway-smoke test -e /browser/settings/smoke.txt; then
+            echo "::error::the download requested into /browser/settings landed there — it must be redirected into CDP_FILE_DIRS (/browser/downloads)"
+            exit 1
+          fi
           # nothing behind nginx on a TCP port a page could open: the only
           # listeners are nginx's HTTP and CDP ports; the browser has no
           # DevTools port, the gateway and the auth service unix sockets
@@ -350,18 +443,10 @@ jobs:
           # an isolated context must get its own chromium and be
           # destroyed again on dispose; driven with raw CDP from the image's node
           docker exec -i gateway-smoke node --input-type=module - <<'EOF'
-          const v = await (await fetch('http://127.0.0.1:9222/json/version')).json();
-          const ws = new WebSocket(v.webSocketDebuggerUrl);
-          await new Promise((r) => { ws.onopen = r; });
-          let id = 0; const pending = new Map();
-          ws.onmessage = (e) => { const m = JSON.parse(e.data); pending.get(m.id)?.(m); };
-          const send = (method, params = {}, sessionId) => new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method, params, sessionId })); });
+          import { connect, consoleSnapshot } from '/tests/lib/cdp.mjs';
+          const { ws, send } = await connect();
           // the console's live state: its first message is a full snapshot
-          const snapshot = () => new Promise((r, j) => {
-            const live = new WebSocket('ws://127.0.0.1:80/console/ws');
-            live.onmessage = (e) => { live.close(); r(JSON.parse(e.data).ops[0]); };
-            live.onerror = j;
-          });
+          const snapshot = () => consoleSnapshot('http://127.0.0.1:80');
           const contexts = async () => (await snapshot()).browsers.filter((b) => !b.main);
           await send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
           const ctx = await send('Target.createBrowserContext', { disposeOnDetach: true });
@@ -408,23 +493,45 @@ jobs:
           if (after.webSocketDebuggerUrl !== v.webSocketDebuggerUrl) throw new Error('the main browser restarted');
           console.log('Browser.close smoke test OK');
           EOF
-          [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' gateway-smoke)" = "true 0" ]
+          assert_running gateway-smoke
 
-      - name: Smoke test — CDP console sidebar on the web UI
+      # .github/tests/input-overlay.mjs drives a page through raw CDP and reads
+      # what Selkies' overlay page is told: typed passwords stay masked, the
+      # pointer lands where the viewer sees the page (emulated viewports too).
+      - name: Smoke test — input overlay (masked passwords, pointer geometry)
+        id: smoke_input_overlay
         run: |
           set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          # The default configuration — Selkies and CDP on — with login off;
+          # the script runs on the image's node inside the container.
+          smoke_cleanup overlay-smoke cat /tmp/cdp-gateway.log
+          docker run -d -e LISTEN_ADDR=0.0.0.0 --name overlay-smoke \
+            -v "$PWD/.github/tests:/tests:ro" -e ENABLE_AUTH=false "$CI_IMAGE"
+          wait_until 60 1 "the CDP endpoint (input overlay smoke)" \
+            docker exec overlay-smoke curl -sfo /dev/null http://127.0.0.1:9222/json/version
+          docker exec -e CDP_ENDPOINT=http://127.0.0.1:9222 -e CONSOLE_ENDPOINT=http://127.0.0.1:80 \
+            overlay-smoke node /tests/input-overlay.mjs
+
+      - name: Smoke test — CDP console sidebar on the web UI
+        id: smoke_console_sidebar
+        run: |
+          set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          smoke_cleanup panel-smoke cat /tmp/cdp-gateway.log /tmp/nginx/error.log
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name panel-smoke -p 9225:9222 -p 8082:80 \
             -e AUTH_SETUP_CODE=panel-setup-code \
             -e SELKIES_ENABLE_BASIC_AUTH=true -e SELKIES_BASIC_AUTH_PASSWORD=unused \
             -e SELKIES_MASTER_TOKEN=unused-token \
             -e "SELKIES_EXTRA_ARGS=--enable-basic-auth=true --master-token=unused-cli-token" \
-            localhost/ci:${{ env.IMAGE_NAME }}
-          trap 'docker exec panel-smoke cat /tmp/cdp-gateway.log /tmp/nginx/error.log || true; docker logs panel-smoke || true; docker rm -f panel-smoke >/dev/null' EXIT
-          for i in $(seq 1 60); do
+            "$CI_IMAGE"
+          ready() {
             curl -sf http://127.0.0.1:9225/json/version >/dev/null \
-              && [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8082/browser/)" = 401 ] && break
-            sleep 1
-          done
+              && [ "$(http_code http://127.0.0.1:8082/browser/)" = 401 ]
+          }
+          wait_until 60 1 "the CDP endpoint and the login form (401)" ready
           J=$(mktemp)
           curl -sf -c "$J" -H 'Content-Type: application/json' -d '{"code":"panel-setup-code","username":"admin","password":"password1"}' http://127.0.0.1:8082/console/__auth/api/setup | jq -e '.ok' >/dev/null
           # Selkies' own auth (native env vars or CLI flags) must not add a
@@ -434,16 +541,15 @@ jobs:
           curl -sf -b "$J" http://127.0.0.1:8082/console/panel.js | grep -c '__cdpConsolePanel' >/dev/null
           # Selkies' own API must use the same session, without a native token.
           curl -sf -b "$J" http://127.0.0.1:8082/browser/api/sessions >/dev/null
-          [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8082/browser/api/sessions)" = 401 ]
+          [ "$(http_code http://127.0.0.1:8082/browser/api/sessions)" = 401 ]
           # a session is required for the sidebar
-          [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8082/console/panel.js)" = 401 ]
+          [ "$(http_code http://127.0.0.1:8082/console/panel.js)" = 401 ]
           if curl -sI http://127.0.0.1:8082/console/panel.js | grep -ci '^www-authenticate' >/dev/null; then
             echo "unexpected Basic Auth challenge" >&2
             exit 1
           fi
           # so does its live state WebSocket, from same-origin pages only
-          ws_status() { curl -s -o /dev/null -m 2 -w '%{http_code}' -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
-            -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$@" "http://127.0.0.1:8082${WS_PATH:-/console/ws}" || true; }
+          ws_status() { http_code -m 2 "${WS_HEADERS[@]}" "$@" "http://127.0.0.1:8082${WS_PATH:-/console/ws}"; }
           [ "$(ws_status -b "$J")" = 101 ]
           [ "$(ws_status)" = 401 ]
           [ "$(ws_status -b "$J" -H 'Origin: http://evil.example')" = 403 ]
@@ -456,38 +562,45 @@ jobs:
           done
           unset WS_PATH
           # writes need the X-CDP-Console header
-          [ "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -b "$J" http://127.0.0.1:8082/console/api/nope)" = 403 ]
-          [ "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H 'X-CDP-Console: 1' -b "$J" http://127.0.0.1:8082/console/api/nope)" = 404 ]
+          [ "$(http_code -X DELETE -b "$J" http://127.0.0.1:8082/console/api/nope)" = 403 ]
+          [ "$(http_code -X DELETE -H 'X-CDP-Console: 1' -b "$J" http://127.0.0.1:8082/console/api/nope)" = 404 ]
           curl -sf -b "$J" http://127.0.0.1:8082/console/ | grep -ci '<html' >/dev/null
           # CDP exposes no web management routes, even with a login session.
           for route in console console/ console/api/settings __auth/ __auth/api/setup; do
-            [ "$(curl -s -o /dev/null -w '%{http_code}' -b "$J" "http://127.0.0.1:9225/$route")" = 404 ]
+            [ "$(http_code -b "$J" "http://127.0.0.1:9225/$route")" = 404 ]
           done
           # the web port reaches the console only: no CDP API through it, with
           # or without the session, however the path is spelled
-          code() { curl -s -o /dev/null -w '%{http_code}' --path-as-is "$@"; }
+          code() { http_code --path-as-is "$@"; }
           [ "$(code 'http://127.0.0.1:8082/console/..\json/version')" = 401 ]
           [ "$(code -b "$J" 'http://127.0.0.1:8082/console/..\json/version')" = 400 ]
           [ "$(code -b "$J" 'http://127.0.0.1:8082/console/json/version')" = 404 ]
           echo "CDP console sidebar smoke test OK"
 
       - name: Smoke test — built-in login and CDP API key
+        id: smoke_builtin_login
+        env:
+          # The test-only Playwright CLI of the install step above (webrtc-revocation.mjs)
+          PLAYWRIGHT_DEPS: ${{ steps.playwright.outputs.dir }}
         run: |
           set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
           auth_settings=$(docker volume create)
+          smoke_cleanup_volume "$auth_settings"
+          # Every auth-smoke container mounts the tests: each one runs a
+          # revocation script from /tests.
+          smoke_cleanup auth-smoke cat /tmp/auth-server.log /tmp/nginx/error.log
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name auth-smoke -p 9228:9222 -p 8084:80 \
+            -v "$PWD/.github/tests:/tests:ro" \
             -v "$auth_settings:/browser/settings" \
-            -e AUTH_SETUP_CODE=ci-setup-code localhost/ci:${{ env.IMAGE_NAME }}
-          trap 'docker exec auth-smoke cat /tmp/auth-server.log /tmp/nginx/error.log || true; docker logs auth-smoke || true; docker rm -fv auth-smoke >/dev/null; docker volume rm "$auth_settings" >/dev/null' EXIT
+            -e AUTH_SETUP_CODE=ci-setup-code "$CI_IMAGE"
           W=http://127.0.0.1:8084 C=http://127.0.0.1:9228 J=$(mktemp)
-          code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
-          ws() { curl -s -o /dev/null -m 2 -w '%{http_code}' -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
-            -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$@" || true; }
-          json() { curl -s -H 'Content-Type: application/json' "$@"; }
-          for i in $(seq 1 60); do
-            curl -sf $C/json/version >/dev/null && [ "$(code $W/browser/)" = 401 ] && break
-            sleep 1
-          done
+          code() { http_code "$@"; }
+          ws() { http_code -m 2 "${WS_HEADERS[@]}" "$@"; }
+          json() { http_json "$@"; }
+          ready() { curl -sf "$C/json/version" >/dev/null && [ "$(code "$W/browser/")" = 401 ]; }
+          wait_until 60 1 "the CDP endpoint and the setup form (401)" ready
           # not set up: the setup form on web pages, the CDP API open
           curl -s $W/browser/ | grep -c 'data-mode="setup"' >/dev/null
           curl -s $W/console/ | grep -c 'data-mode="setup"' >/dev/null
@@ -507,8 +620,12 @@ jobs:
           # renewal: a fresh session is not due yet; none without a session
           json -b "$J" -X POST -d '{}' $W/console/__auth/api/renew | jq -e '.renewIn > 0' >/dev/null
           [ "$(code -X POST -H 'Content-Type: application/json' -d '{}' $W/console/__auth/api/renew)" = 401 ]
-          [ "$(code -b "$J" $W/console/)" = 200 ] && [ "$(code $W/console/)" = 401 ]
-          [ "$(ws -b "$J" $W/console/ws)" = 101 ] && [ "$(ws $W/console/ws)" = 401 ]
+          # Each assertion is a statement of its own: in `[ A ] && [ B ]` only
+          # B can fail the step (a failing left side of && never trips set -e).
+          [ "$(code -b "$J" $W/console/)" = 200 ]
+          [ "$(code $W/console/)" = 401 ]
+          [ "$(ws -b "$J" $W/console/ws)" = 101 ]
+          [ "$(ws $W/console/ws)" = 401 ]
           [ "$(ws -b "$J" -H 'Origin: http://evil.example' $W/console/ws)" = 403 ]
           # login API
           [ "$(code -X POST -H 'Content-Type: application/json' -d '{"username":"admin","password":"wrong-pass"}' $W/console/__auth/api/login)" = 401 ]
@@ -520,7 +637,8 @@ jobs:
           [ "$(code -b "$J" -X PUT -H 'Content-Type: application/json' -d '{"apiKey":"ci-key-0123"}' $W/console/__auth/api/apikey)" = 403 ]
           [ "$(code -b "$J" -X PUT -H 'Content-Type: application/json' -d '{"apiKey":"ci-key-0123","currentPassword":"wrong-pass"}' $W/console/__auth/api/apikey)" = 403 ]
           json -b "$J" -X PUT -d '{"apiKey":"ci-key-0123","currentPassword":"password1"}' $W/console/__auth/api/apikey | jq -e '.ok' >/dev/null
-          [ "$(code $C/json/version)" = 401 ] && [ "$(code -b "$J" $C/json/version)" = 401 ]
+          [ "$(code $C/json/version)" = 401 ]
+          [ "$(code -b "$J" $C/json/version)" = 401 ]
           [ "$(code -H 'Authorization: Bearer ci-key-0123' $C/json/version)" = 200 ]
           [ "$(code -H 'X-API-Key: ci-key-0123' $C/json/list)" = 200 ]
           [ "$(ws $C/devtools/browser/x)" = 401 ]
@@ -535,32 +653,36 @@ jobs:
           [ "$(code -H 'X-API-Key: ci-key-0123' $W/console/)" = 401 ]
           # ws() does the upgrade over http:// (the runner's curl 8.5 has no ws:// scheme)
           [ "$(ws -H 'X-API-Key: ci-key-0123' "$(curl -s -H 'X-API-Key: ci-key-0123' $C/json/version | jq -r .webSocketDebuggerUrl | sed 's#^ws://#http://#')")" = 101 ]
-          # persisted (hashed) across a restart
-          ! docker exec auth-smoke grep -q 'ci-key-0123\|password1' /browser/settings/auth.json
+          # persisted, and hashed, across a restart: the file must hold neither
+          # the API key nor the password in clear
+          if docker exec auth-smoke grep -q 'ci-key-0123\|password1' /browser/settings/auth.json; then
+            echo "::error::/browser/settings/auth.json holds the API key or the password in clear text — credentials must be hashed at rest"
+            docker exec auth-smoke sh -c 'ls -la /browser/settings/auth.json'
+            exit 1
+          fi
           docker restart auth-smoke >/dev/null
-          for i in $(seq 1 60); do
-            curl -sf -H 'X-API-Key: ci-key-0123' $C/json/version >/dev/null && break
-            sleep 1
-          done
-          [ "$(code -b "$J" $W/browser/)" = 200 ] && [ "$(code $C/json/version)" = 401 ]
+          ready_keyed() { curl -sf -H 'X-API-Key: ci-key-0123' "$C/json/version" >/dev/null; }
+          wait_until 60 1 "the CDP endpoint after the restart (API key required)" ready_keyed
+          [ "$(code -b "$J" $W/browser/)" = 200 ]
+          [ "$(code $C/json/version)" = 401 ]
           # Changing credentials signs out other sessions. Empty credentials are refused.
           J2=$(mktemp); cp "$J" "$J2"
           json -b "$J" -c "$J" -X PUT -d '{"currentPassword":"password1","username":"boss","password":"password2"}' $W/console/__auth/api/credentials | jq -e '.ok' >/dev/null
-          [ "$(code -b "$J" $W/browser/)" = 200 ] && [ "$(code -b "$J2" $W/browser/)" = 401 ]
+          [ "$(code -b "$J" $W/browser/)" = 200 ]
+          [ "$(code -b "$J2" $W/browser/)" = 401 ]
           [ "$(code -b "$J" -X PUT -H 'Content-Type: application/json' -d '{"currentPassword":"password2","username":"","password":""}' $W/console/__auth/api/credentials)" = 400 ]
           [ "$(code $W/browser/)" = 401 ]
           [ "$(code $W/console/)" = 401 ]
 
-          docker exec -i auth-smoke node --input-type=module - boss password2 websockets < .github/tests/web-session-revocation.mjs
+          docker exec auth-smoke node /tests/web-session-revocation.mjs boss password2 websockets
 
           # Recreate with the saved account and key. Both web pages open directly.
           docker rm -fv auth-smoke >/dev/null
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name auth-smoke -p 9228:9222 -p 8084:80 -e ENABLE_AUTH=false \
-            -v "$auth_settings:/browser/settings" -e ALLOWED_HOSTS=browser.example,.lan.example localhost/ci:${{ env.IMAGE_NAME }}
-          for i in $(seq 1 60); do
-            curl -sf $W/browser/ >/dev/null && break
-            sleep 1
-          done
+            -v "$PWD/.github/tests:/tests:ro" \
+            -v "$auth_settings:/browser/settings" -e ALLOWED_HOSTS=browser.example,.lan.example "$CI_IMAGE"
+          ready_open() { curl -sf "$W/browser/" >/dev/null; }
+          wait_until 60 1 "the desktop after the recreate (login disabled)" ready_open
           [ "$(code $W/console/)" = 200 ]
           [ "$(code $W/browser/)" = 200 ]
           [ "$(ws $W/console/ws)" = 101 ]
@@ -583,19 +705,19 @@ jobs:
           [ "$(code -H 'Host: Box.LAN.example:9228' -H 'X-API-Key: ci-key-4567' $C/json/version)" = 200 ]
           [ "$(code -H 'Host: localhost:9228' -H 'X-API-Key: ci-key-4567' $C/json/version)" = 200 ]
           [ "$(code -H 'Host: [::1]:8084' $W/browser/)" = 200 ]
-          # Re-enabling the web login uses the saved credentials and the rotated key.
+          # Re-enabling the web login uses the saved credentials and the rotated
+          # key. The Playwright mount is the install step's (webrtc-revocation.mjs).
           docker rm -fv auth-smoke >/dev/null
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name auth-smoke -p 9228:9222 -p 8084:80 \
-            -v "$RUNNER_TEMP/context-hibernation/node_modules:/test-deps/node_modules:ro" \
-            -v "$auth_settings:/browser/settings" -e AUTH_SETUP_CODE=ci-setup-code -e SELKIES_EXTRA_ARGS=--mode=webrtc localhost/ci:${{ env.IMAGE_NAME }}
-          for i in $(seq 1 60); do
-            [ "$(code $W/console/)" = 401 ] && break
-            sleep 1
-          done
+            -v "$PWD/.github/tests:/tests:ro" -v "$PLAYWRIGHT_DEPS:/test-deps/node_modules:ro" \
+            -v "$auth_settings:/browser/settings" -e AUTH_SETUP_CODE=ci-setup-code -e SELKIES_EXTRA_ARGS=--mode=webrtc "$CI_IMAGE"
+          ready_login() { [ "$(code "$W/console/")" = 401 ]; }
+          wait_until 60 1 "the login form after the recreate (401)" ready_login
           curl -s $W/console/ | grep -c 'data-mode="login"' >/dev/null
           json -d '{"username":"boss","password":"password2"}' $W/console/__auth/api/login | jq -e '.ok' >/dev/null
-          docker exec -i auth-smoke node --input-type=module - boss password2 webrtc < .github/tests/web-session-revocation.mjs
-          docker exec -i auth-smoke node --input-type=module - boss password2 < .github/tests/webrtc-revocation.mjs
+          docker exec auth-smoke node /tests/web-session-revocation.mjs boss password2 webrtc
+          docker exec -e PLAYWRIGHT_CLI_JS=/test-deps/node_modules/cli-current/playwright-cli.js \
+            auth-smoke node /tests/webrtc-revocation.mjs boss password2
           [ "$(code $C/json/version)" = 401 ]
           [ "$(code -H 'X-API-Key: ci-key-4567' $C/json/version)" = 200 ]
           docker exec auth-smoke rm /browser/settings/auth.json
@@ -605,52 +727,53 @@ jobs:
           echo "built-in login smoke test OK"
 
       - name: Smoke test — RUN_USER container survives docker restart
+        id: smoke_run_user_restart
         run: |
           set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
           # /tmp survives a restart; files the last start handed to the run
           # user must not block this one (fs.protected_regular); Selkies on,
           # so the desktop settings (/tmp/desktop-raise-new-windows) apply
+          smoke_cleanup restart-smoke
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name restart-smoke -p 9230:9222 \
             -e ENABLE_AUTH=false -e RUN_USER=browser \
-            localhost/ci:${{ env.IMAGE_NAME }}
-          trap 'docker logs restart-smoke || true; docker rm -f restart-smoke >/dev/null' EXIT
-          for i in $(seq 1 60); do
-            curl -sf http://127.0.0.1:9230/json/version >/dev/null && break
-            sleep 1
-          done
+            "$CI_IMAGE"
+          wait_until 60 1 "the CDP endpoint" curl -sfo /dev/null http://127.0.0.1:9230/json/version
           curl -sf http://127.0.0.1:9230/json/version | jq -e '.Browser' >/dev/null
           docker restart restart-smoke >/dev/null
-          for i in $(seq 1 60); do
-            curl -sf http://127.0.0.1:9230/json/version >/dev/null && break
-            sleep 1
-          done
+          wait_until 60 1 "the CDP endpoint after the restart" curl -sfo /dev/null http://127.0.0.1:9230/json/version
           curl -sf http://127.0.0.1:9230/json/version | jq -e '.Browser' >/dev/null
-          [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' restart-smoke)" = "true 0" ]
+          assert_running restart-smoke
           if docker logs restart-smoke 2>&1 | grep -F '[entrypoint] ERROR'; then exit 1; fi
           echo "RUN_USER restart smoke test OK"
 
       - name: Smoke test — persisted web settings and service modes
-        run: python3 .github/tests/settings.py localhost/ci:${{ env.IMAGE_NAME }}
+        id: smoke_settings
+        run: python3 .github/tests/settings.py "$CI_IMAGE"
 
       - name: Smoke test — console restarts the whole container
-        run: python3 .github/tests/console-restart.py localhost/ci:${{ env.IMAGE_NAME }}
+        id: smoke_console_restart
+        run: python3 .github/tests/console-restart.py "$CI_IMAGE"
 
       - name: Smoke test — RUN_USER default (browser) and RUN_USER=0 (root)
+        id: smoke_run_users
         run: |
           set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          smoke_cleanup user-default
+          smoke_cleanup user-root
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name user-default -p 9231:9222 \
             -e ENABLE_SELKIES=false -e ENABLE_AUTH=false \
-            localhost/ci:${{ env.IMAGE_NAME }}
+            "$CI_IMAGE"
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name user-root -p 9232:9222 \
             -e ENABLE_SELKIES=false -e ENABLE_AUTH=false -e RUN_USER=0 \
-            localhost/ci:${{ env.IMAGE_NAME }}
-          trap 'for c in user-default user-root; do docker logs $c || true; docker rm -f $c >/dev/null; done' EXIT
+            "$CI_IMAGE"
           for port in 9231 9232; do
-            for i in $(seq 1 60); do
-              curl -sf http://127.0.0.1:$port/json/version >/dev/null && break
-              sleep 1
-            done
-            curl -sf http://127.0.0.1:$port/json/version | jq -e '.Browser' >/dev/null
+            ready() { curl -sfo /dev/null "http://127.0.0.1:$port/json/version"; }
+            wait_until 60 1 "the CDP endpoint on host port $port" ready
+            curl -sf "http://127.0.0.1:$port/json/version" | jq -e '.Browser' >/dev/null
             curl -sf -X PUT "http://127.0.0.1:$port/json/new?about:blank" | jq -e '.id' >/dev/null
           done
           # the main browser's owner: unset RUN_USER = browser, 0 = root
@@ -662,35 +785,41 @@ jobs:
           echo "RUN_USER default/root smoke test OK"
 
       - name: Smoke test — chromium sandbox (RUN_USER + user namespaces)
+        id: smoke_sandbox
         run: |
           set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          smoke_cleanup sandbox-smoke
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name sandbox-smoke -p 9227:9222 \
+            -v "$PWD/.github/tests:/tests:ro" \
             -e ENABLE_SELKIES=false -e ENABLE_AUTH=false -e RUN_USER=browser \
             --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
-            localhost/ci:${{ env.IMAGE_NAME }}
-          trap 'docker logs sandbox-smoke || true; docker rm -f sandbox-smoke >/dev/null' EXIT
-          for i in $(seq 1 60); do
-            curl -sf http://127.0.0.1:9227/json/version >/dev/null && break
-            sleep 1
-          done
+            "$CI_IMAGE"
+          wait_until 60 1 "the CDP endpoint" curl -sfo /dev/null http://127.0.0.1:9227/json/version
           # the browser works either way; sandboxed when the runner's kernel
           # lets the container create user namespaces
           curl -sf http://127.0.0.1:9227/json/version | jq -e '.Browser' >/dev/null
           sandbox_logs=$(docker logs sandbox-smoke 2>&1)
           if ! grep -qF 'chromium: sandboxed' <<< "$sandbox_logs"; then
-            reason=$(grep -F 'chromium: no sandbox' <<< "$sandbox_logs")
+            reason="$(grep -F 'chromium: no sandbox' <<< "$sandbox_logs" || true)"
+            if [ -z "$reason" ]; then
+              echo "::error::chromium reported neither 'chromium: sandboxed' nor 'chromium: no sandbox' — its sandbox state is unknown, the test cannot pass on that"
+              exit 1
+            fi
             echo "::warning::chromium ran without its sandbox on this runner: $reason"
             exit 0
           fi
-          ! docker exec sandbox-smoke pgrep -af -- '--no-sandbox' >/dev/null
+          # ... and when it is sandboxed, no chromium process may carry --no-sandbox
+          if docker exec sandbox-smoke pgrep -af -- '--no-sandbox' >/dev/null; then
+            echo "::error::chromium reported itself sandboxed, yet a process runs with --no-sandbox:"
+            docker exec sandbox-smoke pgrep -af -- '--no-sandbox'
+            exit 1
+          fi
           docker exec -i sandbox-smoke node --input-type=module - <<'EOF'
+          import { connect } from '/tests/lib/cdp.mjs';
           // chrome://sandbox reports the namespace + seccomp layers
-          const v = await (await fetch('http://127.0.0.1:9222/json/version')).json();
-          const ws = new WebSocket(v.webSocketDebuggerUrl);
-          await new Promise((r) => { ws.onopen = r; });
-          let id = 0; const pending = new Map();
-          ws.onmessage = (e) => { const m = JSON.parse(e.data); pending.get(m.id)?.(m); };
-          const send = (method, params = {}, sessionId) => new Promise((r) => { pending.set(++id, r); ws.send(JSON.stringify({ id, method, params, sessionId })); });
+          const { ws, send } = await connect();
           const { targetId } = (await send('Target.createTarget', { url: 'chrome://sandbox' })).result;
           const { sessionId } = (await send('Target.attachToTarget', { targetId, flatten: true })).result;
           await new Promise((r) => setTimeout(r, 1500));
@@ -701,25 +830,25 @@ jobs:
           EOF
 
       - name: Smoke test — main browser on demand
+        id: smoke_on_demand
         run: |
           set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
           # CDP_ALLOW_BROWSER_CLOSE=true: a client's Browser.close stands in for
           # the browser closing itself (its last window)
+          smoke_cleanup ondemand-smoke cat /tmp/cdp-gateway.log
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name ondemand-smoke -p 9226:9222 -p 8083:80 \
+            -v "$PWD/.github/tests:/tests:ro" \
             -e ENABLE_AUTH=false \
             -e CDP_ALLOW_BROWSER_CLOSE=true \
-            localhost/ci:${{ env.IMAGE_NAME }}
-          trap 'docker exec ondemand-smoke cat /tmp/cdp-gateway.log || true; docker logs ondemand-smoke || true; docker rm -f ondemand-smoke >/dev/null' EXIT
+            "$CI_IMAGE"
           # the main browser's state, from the console's live state snapshot
-          state() { docker exec ondemand-smoke node -e "const ws = new WebSocket('ws://127.0.0.1:80/console/ws');
-            ws.onmessage = (e) => { console.log(JSON.parse(e.data).ops[0].browsers.find((b) => b.main).state); process.exit(0); };
-            ws.onerror = () => process.exit(1);"; }
+          state() { docker exec ondemand-smoke node /tests/console-main-state.mjs; }
           nchrome() { docker exec ondemand-smoke sh -c 'pgrep -c -x chrome || true'; }
-          up() { [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' ondemand-smoke)" = "true 0" ]; }
-          for i in $(seq 1 60); do
-            curl -sf http://127.0.0.1:9226/json/list >/dev/null && break
-            sleep 1
-          done
+          up() { assert_running ondemand-smoke; }
+          browser_stopped() { [ "$(state)" = stopped ]; }
+          wait_until 60 1 "the CDP listing" curl -sfo /dev/null http://127.0.0.1:9226/json/list
           # no chromium until something asks for it; listings do not
           [ "$(state)" = stopped ]
           [ "$(curl -sf http://127.0.0.1:9226/json/list)" = "[]" ]
@@ -728,66 +857,27 @@ jobs:
           # leaves the container running
           curl -sf -X POST -H 'X-CDP-Console: 1' http://127.0.0.1:8083/console/api/main/start | jq -e '.state == "running"' >/dev/null
           docker exec -i ondemand-smoke node --input-type=module - <<'EOF'
-          const v = await (await fetch('http://127.0.0.1:9222/json/version')).json();
-          const ws = new WebSocket(v.webSocketDebuggerUrl);
-          await new Promise((r) => { ws.onopen = r; });
+          import { connect } from '/tests/lib/cdp.mjs';
+          // sent, not awaited: the browser goes away with this connection
+          const { ws } = await connect();
           ws.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
           EOF
-          for i in $(seq 1 20); do [ "$(state)" = stopped ] && break; sleep 0.5; done
+          wait_until 20 0.5 "the main browser to stop (console state)" browser_stopped
           [ "$(state)" = stopped ]
           up
           # a CDP client starts it by itself (the cookie is set through it);
           # Stop leaves the container running too
-          docker exec -i -e MODE=set ondemand-smoke node --input-type=module - <<'EOF'
-          // set (or check) a persistent cookie over raw CDP
-          const v = await (await fetch('http://127.0.0.1:9222/json/version')).json();
-          const ws = new WebSocket(v.webSocketDebuggerUrl);
-          await new Promise((r) => { ws.onopen = r; });
-          const send = (method, params = {}) => new Promise((r) => { ws.onmessage = (e) => r(JSON.parse(e.data).result); ws.send(JSON.stringify({ id: 1, method, params })); });
-          if (process.env.MODE === 'set') {
-            await send('Storage.setCookies', { cookies: [{ name: 'ci_marker', value: '1', domain: 'example.com', path: '/', expires: Date.now() / 1000 + 3600 }] });
-          } else if (!(await send('Storage.getCookies')).cookies.some((c) => c.name === 'ci_marker')) {
-            throw new Error('cookie set right before the restart is gone');
-          }
-          ws.close();
-          EOF
+          docker exec -i -e MODE=set ondemand-smoke node /tests/cdp-cookie.mjs
           curl -sf -X POST -H 'X-CDP-Console: 1' http://127.0.0.1:8083/console/api/main/stop | jq -e '.state == "stopped"' >/dev/null
           [ "$(nchrome)" = 0 ]
           up
           # the cookie survives Stop, and a restart (the stop hook closes an
           # on-demand browser the orderly way as well)
-          docker exec -i -e MODE=check ondemand-smoke node --input-type=module - <<'EOF'
-          // set (or check) a persistent cookie over raw CDP
-          const v = await (await fetch('http://127.0.0.1:9222/json/version')).json();
-          const ws = new WebSocket(v.webSocketDebuggerUrl);
-          await new Promise((r) => { ws.onopen = r; });
-          const send = (method, params = {}) => new Promise((r) => { ws.onmessage = (e) => r(JSON.parse(e.data).result); ws.send(JSON.stringify({ id: 1, method, params })); });
-          if (process.env.MODE === 'set') {
-            await send('Storage.setCookies', { cookies: [{ name: 'ci_marker', value: '1', domain: 'example.com', path: '/', expires: Date.now() / 1000 + 3600 }] });
-          } else if (!(await send('Storage.getCookies')).cookies.some((c) => c.name === 'ci_marker')) {
-            throw new Error('cookie set right before the restart is gone');
-          }
-          ws.close();
-          EOF
+          docker exec -i -e MODE=check ondemand-smoke node /tests/cdp-cookie.mjs
           docker restart ondemand-smoke >/dev/null
-          for i in $(seq 1 60); do
-            curl -sf http://127.0.0.1:9226/json/list >/dev/null && break
-            sleep 1
-          done
+          wait_until 60 1 "the CDP listing after the restart" curl -sfo /dev/null http://127.0.0.1:9226/json/list
           [ "$(state)" = stopped ]
-          docker exec -i -e MODE=check ondemand-smoke node --input-type=module - <<'EOF'
-          // set (or check) a persistent cookie over raw CDP
-          const v = await (await fetch('http://127.0.0.1:9222/json/version')).json();
-          const ws = new WebSocket(v.webSocketDebuggerUrl);
-          await new Promise((r) => { ws.onopen = r; });
-          const send = (method, params = {}) => new Promise((r) => { ws.onmessage = (e) => r(JSON.parse(e.data).result); ws.send(JSON.stringify({ id: 1, method, params })); });
-          if (process.env.MODE === 'set') {
-            await send('Storage.setCookies', { cookies: [{ name: 'ci_marker', value: '1', domain: 'example.com', path: '/', expires: Date.now() / 1000 + 3600 }] });
-          } else if (!(await send('Storage.getCookies')).cookies.some((c) => c.name === 'ci_marker')) {
-            throw new Error('cookie set right before the restart is gone');
-          }
-          ws.close();
-          EOF
+          docker exec -i -e MODE=check ondemand-smoke node /tests/cdp-cookie.mjs
           # The main browser remains running until explicitly stopped.
           [ "$(state)" = running ]
           curl -sf -X POST -H 'X-CDP-Console: 1' http://127.0.0.1:8083/console/api/main/stop | jq -e '.state == "stopped"' >/dev/null
@@ -796,19 +886,21 @@ jobs:
           echo "on-demand main browser smoke test OK"
 
       - name: Smoke test — main browser close and subsequent CDP startup
+        id: smoke_main_close
         run: |
           set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          smoke_cleanup close-smoke cat /tmp/cdp-gateway.log
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name close-smoke -p 9227:9222 -e ENABLE_SELKIES=false \
+            -v "$PWD/.github/tests:/tests:ro" \
             -e CDP_ALLOW_BROWSER_CLOSE=true \
-            localhost/ci:${{ env.IMAGE_NAME }}
-          trap 'docker exec close-smoke cat /tmp/cdp-gateway.log || true; docker logs close-smoke || true; docker rm -f close-smoke >/dev/null' EXIT
+            "$CI_IMAGE"
           nchrome() { docker exec close-smoke sh -c 'pgrep -c -x chrome || true'; }
-          up() { [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' close-smoke)" = "true 0" ]; }
+          up() { assert_running close-smoke; }
+          gone() { [ "$(nchrome)" = 0 ]; }
           # Listings and version discovery leave it stopped; using CDP starts it.
-          for i in $(seq 1 60); do
-            curl -sf http://127.0.0.1:9227/json/version >/dev/null && break
-            sleep 1
-          done
+          wait_until 60 1 "the CDP endpoint" curl -sfo /dev/null http://127.0.0.1:9227/json/version
           [ "$(nchrome)" = 0 ]
           curl -sf -X PUT 'http://127.0.0.1:9227/json/new?about:blank' | jq -e '.id' >/dev/null
           [ "$(nchrome)" != 0 ]
@@ -816,12 +908,12 @@ jobs:
           # with CDP_ALLOW_BROWSER_CLOSE=true) leaves the container (and the
           # gateway) running
           docker exec -i close-smoke node --input-type=module - <<'EOF'
-          const v = await (await fetch('http://127.0.0.1:9222/json/version')).json();
-          const ws = new WebSocket(v.webSocketDebuggerUrl);
-          await new Promise((r) => { ws.onopen = r; });
+          import { connect } from '/tests/lib/cdp.mjs';
+          // sent, not awaited: the browser goes away with this connection
+          const { ws } = await connect();
           ws.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
           EOF
-          for i in $(seq 1 20); do [ "$(nchrome)" = 0 ] && break; sleep 0.5; done
+          wait_until 20 0.5 "the main browser's processes to exit" gone
           [ "$(nchrome)" = 0 ]
           sleep 2
           up
@@ -837,16 +929,19 @@ jobs:
           echo "main browser close smoke test OK"
 
       - name: Smoke test — Wayland desktop (the default DISPLAY_BACKEND)
+        id: smoke_wayland
         run: |
           set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          smoke_cleanup wayland-smoke cat /tmp/labwc.log
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name wayland-smoke -p 9224:9222 -p 8081:80 \
-            localhost/ci:${{ env.IMAGE_NAME }}
-          trap 'docker exec wayland-smoke cat /tmp/labwc.log || true; docker logs wayland-smoke || true; docker rm -f wayland-smoke >/dev/null' EXIT
-          for i in $(seq 1 60); do
+            "$CI_IMAGE"
+          ready() {
             curl -sf http://127.0.0.1:9224/json/version >/dev/null \
-              && curl -s -o /dev/null http://127.0.0.1:8081/browser/ && break
-            sleep 1
-          done
+              && curl -s -o /dev/null http://127.0.0.1:8081/browser/
+          }
+          wait_until 60 1 "the Wayland desktop's CDP and web ports" ready
           curl -sf http://127.0.0.1:9224/json/version | jq -e '.Browser' >/dev/null
           curl -s http://127.0.0.1:8081/browser/ | grep -ci '<html' >/dev/null
           curl -sf -X PUT 'http://127.0.0.1:9224/json/new?about:blank' | jq -e '.id' >/dev/null
@@ -856,22 +951,25 @@ jobs:
               'XDG_RUNTIME_DIR=/tmp WAYLAND_DISPLAY="$(cat /tmp/labwc-display)" wlrctl toplevel list' \
               | grep -c '^cdp-main:' >/dev/null
           }
-          for _ in $(seq 1 50); do main_window && break; sleep 0.1; done
+          wait_until 50 0.1 "the main browser's labwc window" main_window
           main_window
           docker exec wayland-smoke sh -c '! pgrep -x Xvfb'
           echo "Wayland smoke test OK"
 
       - name: Smoke test — X11 desktop (DISPLAY_BACKEND=x11)
+        id: smoke_x11
         run: |
           set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          smoke_cleanup x11-smoke cat /tmp/xvfb.log
           docker run -d -e LISTEN_ADDR=0.0.0.0 --name x11-smoke -p 9227:9222 -p 8083:80 \
-            -e DISPLAY_BACKEND=x11 localhost/ci:${{ env.IMAGE_NAME }}
-          trap 'docker exec x11-smoke cat /tmp/xvfb.log || true; docker logs x11-smoke || true; docker rm -f x11-smoke >/dev/null' EXIT
-          for i in $(seq 1 60); do
+            -e DISPLAY_BACKEND=x11 "$CI_IMAGE"
+          ready() {
             curl -sf http://127.0.0.1:9227/json/version >/dev/null \
-              && curl -s -o /dev/null http://127.0.0.1:8083/browser/ && break
-            sleep 1
-          done
+              && curl -s -o /dev/null http://127.0.0.1:8083/browser/
+          }
+          wait_until 60 1 "the X11 desktop's CDP and web ports" ready
           curl -sf http://127.0.0.1:9227/json/version | jq -e '.Browser' >/dev/null
           curl -s http://127.0.0.1:8083/browser/ | grep -ci '<html' >/dev/null
           curl -sf -X PUT 'http://127.0.0.1:9227/json/new?about:blank' | jq -e '.id' >/dev/null
@@ -881,13 +979,17 @@ jobs:
           echo "X11 smoke test OK"
 
       - name: Smoke test — bounded desktop background buffers, resizing and input
+        id: smoke_background
         run: |
           set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
           for backend in wayland x11; do
             name="background-${backend}-smoke"
             docker run -d -e LISTEN_ADDR=0.0.0.0 --name "$name" --shm-size=64m \
+              -v "$PWD/.github/tests:/tests:ro" \
               -e DISPLAY_BACKEND="$backend" -e ENABLE_CDP=false -e ENABLE_AUTH=false -e WAYLAND_DEBUG=client \
-              localhost/ci:${{ env.IMAGE_NAME }}
+              "$CI_IMAGE"
             trap 'docker logs "$name" || true; docker cp "$name":/tmp/desktop-background.log /tmp/background-smoke.log && cat /tmp/background-smoke.log; docker rm -f "$name" >/dev/null' EXIT
             # Selkies serves its desktop subfolder on the Unix socket too.
             desktop_probe=(docker exec "$name" curl -fsS --max-time 5 -o /dev/null
@@ -897,9 +999,9 @@ jobs:
               # Read back real pixels as well as protocol buffer sizes. This capture tool is installed only in the disposable test container.
               docker exec -e DEBIAN_FRONTEND=noninteractive "$name" sh -c 'apt-get update >/dev/null && apt-get install -y --no-install-recommends grim >/dev/null'
             fi
-            docker exec -i "$name" python3 - < .github/tests/desktop-background.py
+            docker exec -i -e PYTHONPATH=/tests/lib "$name" python3 - < .github/tests/desktop-background.py
             "${desktop_probe[@]}"
-            [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' "$name")" = 'true 0' ]
+            assert_running "$name"
             docker rm -f "$name" >/dev/null
             trap - EXIT
           done
@@ -921,6 +1023,12 @@ jobs:
     # events trigger no workflow run — publish picks the release up from
     # this job's outputs in the same run instead (no PAT needed, no double
     # build). Runs after verify so a broken image is never released.
+    #
+    # The change is detected against the push's previous tip
+    # (github.event.before), not HEAD~1: a push can carry several commits and
+    # the VERSION bump need not be the last. And a tag that already points at
+    # this commit means this run was re-run after the first attempt pushed
+    # it: the release is emitted again, so publish is never skipped silently.
     needs: verify
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -933,31 +1041,49 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
       kind: ${{ steps.tag.outputs.kind }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          fetch-depth: 2 # HEAD~1 needed to diff the incoming change
+          # The whole history: the push's previous tip must be present to
+          # diff against, and the fallback needs the previous release tag.
+          fetch-depth: 0
+          # The job pushes the release tag with the built-in token: checkout
+          # keeps it in the git config for that push.
 
       - name: Cut the release (code releases tag v<VERSION>, Chrome bumps are image-only)
         id: tag
+        env:
+          EVENT_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          BEFORE="$(git rev-parse --verify -q HEAD~1 || true)"
-          if [ -z "$BEFORE" ]; then
-            echo "no parent commit to diff against — skipping"
-            exit 0
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          # What did this push change? Diff it against the branch's previous
+          # tip. GitHub reports none for a newly created branch (all zeros),
+          # and a rewritten history can make it unreachable — then fall back
+          # to the previous release tag or, for the very first commit, to the
+          # empty tree.
+          BASE="$EVENT_BEFORE"
+          if [ -z "$BASE" ] || ! git rev-parse --verify --quiet "${BASE}^{commit}" >/dev/null; then
+            BASE="$(git describe --tags --match 'v[0-9]*' --abbrev=0 --first-parent HEAD~1 2>/dev/null || true)"
+            if [ -z "$BASE" ]; then
+              BASE="$(git hash-object -t tree /dev/null)"
+              echo "no reachable previous tip and no previous release tag — diffing the whole history"
+            else
+              echo "no reachable previous tip — diffing against the previous release tag ${BASE}"
+            fi
           fi
-          VERSION="$(tr -d '[:space:]' < VERSION)"
-          CHROME="$(grep -m1 '^ARG CHROME_VERSION=' Dockerfile | cut -d= -f2)"
+          VERSION="$(project_version)"
+          CHROME="$(dockerfile_pin CHROME_VERSION)"
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-            || { echo "ERROR: VERSION is not X.Y.Z: '${VERSION}'"; exit 1; }
+            || { echo "::error::VERSION is not X.Y.Z: '${VERSION}'"; exit 1; }
           [[ "$CHROME" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-            || { echo "ERROR: cannot read CHROME_VERSION: '${CHROME}'"; exit 1; }
-          if ! git diff --quiet "$BEFORE" HEAD -- VERSION; then
+            || { echo "::error::cannot read CHROME_VERSION: '${CHROME}'"; exit 1; }
+          if ! git diff --quiet "$BASE" HEAD -- VERSION; then
             # code release — the only kind that gets a git tag
             TAG="v${VERSION}"
             MSG="Release ${VERSION} (Chrome for Testing ${CHROME})"
             HINT="bump VERSION to release this change"
-          elif git diff "$BEFORE" HEAD -- Dockerfile \
+          elif git diff "$BASE" HEAD -- Dockerfile \
                  | grep -Ec '^[-+]ARG CHROME_VERSION=' >/dev/null; then
             # Chrome bump — no git tag: publish tags the image
             # <VERSION>-<chrome> straight from this job's kind output. No
@@ -965,15 +1091,27 @@ jobs:
             # when the pin moves, and re-publishing an identical
             # <VERSION>-<chrome> image is harmless.
             echo "kind=chrome" >> "$GITHUB_OUTPUT"
-            echo "::notice::Chrome bump — publishing image ${VERSION}-${CHROME} without a git tag (the publish job builds it next)"
+            echo "::notice::Chrome bump — publishing image ${VERSION}-${CHROME} without a git tag (the publish job re-tags the tested image)"
             exit 0
           else
             echo "::notice::VERSION and CHROME_VERSION pin unchanged — nothing released (bump VERSION to release a code change)"
             exit 0
           fi
-          # A git tag is immutable: each v<VERSION> is released once.
-          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null; then
-            echo "::warning::${TAG} already exists — ${HINT}"
+          # A git tag is immutable: each v<VERSION> is released once. The
+          # release tags are annotated, so read the commit they peel to.
+          existing="$(git ls-remote origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}" \
+            | awk -v tag="refs/tags/${TAG}" '$2 == tag "^{}" { peeled = $1 } $2 == tag { direct = $1 } END { print (peeled ? peeled : direct) }')"
+          if [ -n "$existing" ]; then
+            if [ "$existing" = "$(git rev-parse HEAD)" ]; then
+              # A full re-run of a release run: the first attempt pushed the
+              # tag already. It is this commit's release — emit it again
+              # instead of leaving the run green with no image published.
+              echo "::notice::${TAG} already points at this commit (a re-run) — publishing its image again"
+              echo "kind=code" >> "$GITHUB_OUTPUT"
+              echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::${TAG} already exists on another commit (${existing}) — ${HINT}"
             exit 0
           fi
           git config user.name "github-actions[bot]"
@@ -982,7 +1120,7 @@ jobs:
           git push origin "$TAG"
           echo "kind=code" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "pushed ${TAG} — the publish job builds it next"
+          echo "pushed ${TAG} — the publish job re-tags the tested image for it"
 
   cleanup-update-branch:
     # Once chrome-update.yaml's bump PR is merged, delete its head branch
@@ -1048,13 +1186,23 @@ jobs:
     #   * a hand-pushed `v*` tag (checked below to sit on main),
     #   * a manual dispatch of main (no tag -> sha-<short> only).
     # !cancelled() lets it run while release-tag is skipped (tag runs).
+    # verify.outputs.pushed (the same events as MAY_PUBLISH) guarantees the
+    # tested image is in GHCR: this job re-tags it and never builds.
     if: >
-      !cancelled() && needs.verify.result == 'success' && (
+      !cancelled() && needs.verify.result == 'success' && needs.verify.outputs.pushed == 'true' && (
         (github.event_name == 'push' && github.ref == 'refs/heads/main'
           && (needs.release-tag.outputs.tag != '' || needs.release-tag.outputs.kind == 'chrome')) ||
         startsWith(github.ref, 'refs/tags/v') ||
         (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     timeout-minutes: 60
+    # The floating tags (latest, <VERSION>) have no ordering of their own: the
+    # publish jobs of this repository run one at a time, and each pushes them
+    # only while its commit is the tip of main (checked below). A re-run of an
+    # older run, or a dispatch on an older commit, pushes the immutable tags
+    # only and cannot pull latest back.
+    concurrency:
+      group: publish-${{ github.repository }}
+      cancel-in-progress: false
     # Bind secrets to env so step-level `if` can reference them (the secrets
     # context is not available in steps[*].if).
     env:
@@ -1063,12 +1211,18 @@ jobs:
       # The git release tag: from release-tag (code release on main) or the
       # pushed tag itself. A Chrome bump releases without one.
       RELEASE_TAG: ${{ needs.release-tag.outputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+      # The image the smoke tests ran on: the verify job pushed it under this
+      # verification tag and recorded its digest.
+      VERIFY_IMAGE: ${{ needs.verify.outputs.image }}
+      VERIFY_TAG: ${{ needs.verify.outputs.tag }}
+      VERIFY_DIGEST: ${{ needs.verify.outputs.digest }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0 # full history: the on-main check below
+          persist-credentials: false # publishes to registries, not to git
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Check the release against VERSION + the Chrome pin
         id: release
@@ -1078,14 +1232,16 @@ jobs:
           KIND: ${{ needs.release-tag.outputs.kind }}
         run: |
           set -euo pipefail
-          VERSION="$(tr -d '[:space:]' < VERSION)"
-          CHROME="$(grep -m1 '^ARG CHROME_VERSION=' Dockerfile | cut -d= -f2)"
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          VERSION="$(project_version)"
+          CHROME="$(dockerfile_pin CHROME_VERSION)"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "build=${VERSION}-${CHROME}" >> "$GITHUB_OUTPUT"
           # Releases come from main only — refuse a tag pushed on dev or a
           # feature branch.
           if ! git merge-base --is-ancestor HEAD origin/main; then
-            echo "::error::${GITHUB_SHA} is not on main — only commits merged to main are released"
+            echo "::error::$(git rev-parse HEAD) is not on main — only commits merged to main are released"
             exit 1
           fi
           if [ -n "${RELEASE_TAG}" ]; then
@@ -1109,63 +1265,131 @@ jobs:
             echo "no release tag — publishing sha-<short> only"
           fi
 
-      - name: Compute image list (GHCR always, Docker Hub when configured)
-        id: images
+      - name: Is this commit the tip of main? (only then do the floating tags move)
+        id: tip
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          {
-            echo "images<<EOI"
-            echo "ghcr.io/${GITHUB_REPOSITORY,,}"
-            if [ -n "${DOCKERHUB_USERNAME}" ]; then
-              echo "docker.io/${GITHUB_REPOSITORY,,}"
-            fi
-            echo "EOI"
-          } >> "$GITHUB_OUTPUT"
+          tip="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          if [ "$tip" = "$(git rev-parse HEAD)" ]; then
+            echo "floating=true" >> "$GITHUB_OUTPUT"
+            echo "this commit is the tip of main: the floating tags <VERSION> and latest move with it"
+          else
+            echo "floating=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::main has moved on (tip ${tip:0:12}, this commit $(git rev-parse --short=12 HEAD)) — pushing the immutable tags only; <VERSION> and latest stay with main's tip"
+          fi
 
       - name: Log in to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Docker Hub is optional: its two secrets together enable it, and a
+      # failed login is a warning, not a job failure — GHCR still publishes.
       - name: Log in to Docker Hub (optional)
+        id: dockerhub
         if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
-        uses: docker/login-action@v4
+        continue-on-error: true
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: docker.io
           username: ${{ env.DOCKERHUB_USERNAME }}
           password: ${{ env.DOCKERHUB_TOKEN }}
 
-      - name: Docker meta (tags + labels)
+      - name: Docker Hub login failed — publishing to GHCR only
+        if: steps.dockerhub.outcome == 'failure'
+        run: |
+          echo "::warning::the Docker Hub login failed — the image is published to GHCR only. Check the DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets, then re-run this job."
+
+      - name: Compute image list (GHCR always, Docker Hub when configured and logged in)
+        id: images
+        env:
+          DOCKERHUB_LOGIN: ${{ steps.dockerhub.outcome }}
+        run: |
+          set -euo pipefail
+          {
+            echo "images<<EOI"
+            echo "ghcr.io/${GITHUB_REPOSITORY,,}"
+            if [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ] && [ "${DOCKERHUB_LOGIN}" = success ]; then
+              echo "docker.io/${GITHUB_REPOSITORY,,}"
+            fi
+            echo "EOI"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check the tested image (the verification tag still holds the digest the smoke tests ran on)
+        id: tested
+        run: |
+          set -euo pipefail
+          if [ -z "${VERIFY_IMAGE}" ] || [ -z "${VERIFY_TAG}" ] || [ -z "${VERIFY_DIGEST}" ]; then
+            echo "::error::the verify job recorded no pushed image (tag '${VERIFY_TAG}', digest '${VERIFY_DIGEST}') — publish re-tags the tested image and never builds"
+            exit 1
+          fi
+          remote="$(docker buildx imagetools inspect "${VERIFY_IMAGE}:${VERIFY_TAG}" --format '{{json .Manifest}}' | jq -r '.digest')"
+          if [ "$remote" != "${VERIFY_DIGEST}" ]; then
+            echo "::error::${VERIFY_IMAGE}:${VERIFY_TAG} now holds ${remote}, but the smoke tests ran on ${VERIFY_DIGEST} — refusing to publish an image that was not tested"
+            exit 1
+          fi
+          echo "tested=${VERIFY_IMAGE}@${VERIFY_DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "the tested image: ${VERIFY_IMAGE}:${VERIFY_TAG} = ${VERIFY_DIGEST}"
+
+      - name: Docker meta (the image tags)
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ steps.images.outputs.images }}
           # A release (either kind, checked above) publishes
           #   <VERSION>-<chrome-version>  e.g. 0.2.0-150.0.7871.100 (the Chrome
-          #                               pinned at that commit)
+          #                               pinned at this commit)
           #   <VERSION>                   e.g. 0.2.0
           #   latest
           # A code release also carries the git tag v<VERSION>; a Chrome
           # release (the daily bump) has no git tag — these image tags are
-          # its only artifact. No sha-<short> (priority=1000:
-          # <VERSION>-<chrome-version> becomes the OCI version label). Only a
-          # tagless manual run on main publishes sha-<short>, and nothing
-          # else.
+          # its only artifact. Only a tagless manual run on main publishes
+          # sha-<short>, and nothing else. (The image's labels were baked at
+          # build time in the verify job; this step only names the tags.)
           tags: |
-            type=raw,value=${{ steps.release.outputs.build }},enable=${{ steps.release.outputs.release == 'true' }},priority=1000
+            type=raw,value=${{ steps.release.outputs.build }},enable=${{ steps.release.outputs.release == 'true' }}
             type=raw,value=${{ steps.release.outputs.version }},enable=${{ steps.release.outputs.release == 'true' }}
             type=raw,value=latest,enable=${{ steps.release.outputs.release == 'true' }}
             type=sha,enable=${{ steps.release.outputs.release != 'true' }}
 
-      - name: Build and push
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Re-tag the tested image (no second build)
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          VERSION: ${{ steps.release.outputs.version }}
+          TIP_OF_MAIN: ${{ steps.tip.outputs.floating }}
+          TESTED: ${{ steps.tested.outputs.tested }}
+        run: |
+          set -euo pipefail
+          # Immutable tags name a build (<VERSION>-<chrome-version>, sha-<short>);
+          # the floating ones (<VERSION>, latest) follow main.
+          immutable=()
+          floating=()
+          while IFS= read -r tag; do
+            case "$tag" in
+              *:latest|*:"${VERSION}") floating+=("$tag") ;;
+              *) immutable+=("$tag") ;;
+            esac
+          done <<< "$TAGS"
+          if [ "${#immutable[@]}" -eq 0 ]; then
+            echo "::error::no immutable image tag to publish (got: ${TAGS//$'\n'/ })"
+            exit 1
+          fi
+          args=()
+          echo "re-tagging ${TESTED}:"
+          for tag in "${immutable[@]}"; do
+            echo "  $tag"
+            args+=(-t "$tag")
+          done
+          if [ "$TIP_OF_MAIN" = true ]; then
+            for tag in "${floating[@]}"; do
+              echo "  $tag"
+              args+=(-t "$tag")
+            done
+          elif [ "${#floating[@]}" -ne 0 ]; then
+            echo "not the tip of main — the floating tags stay with main's tip: ${floating[*]}"
+          fi
+          docker buildx imagetools create "${args[@]}" "${TESTED}"

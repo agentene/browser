@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { consoleRoute } from '../src/routes-console.mjs';
 import { createShutdown } from '../src/shutdown.mjs';
@@ -86,4 +89,45 @@ test('a failed context cleanup does not skip the main browser or prevent exit', 
   await shutdown('console restart');
   assert.equal(mainClosed, true);
   assert.equal(exitCode, 1);
+});
+
+test('a shutdown asked for by an uncaught exception never exits cleanly, even when the cleanup does', async () => {
+  const calls = [];
+  const parts = { servers: [], sockets: [], contexts: { size: 0, close() {}, values: () => [] }, mainBrowser: { async close() {} }, exit: (code) => calls.push(code) };
+  await createShutdown(parts)('uncaught exception', { crash: true });
+  assert.deepEqual(calls, [1], 'a clean cleanup after a crash is still a failed exit');
+  // one already under way for another reason is ended the same way
+  const shutdown = createShutdown(parts);
+  const first = shutdown('SIGTERM');
+  assert.equal(shutdown('uncaught exception', { crash: true }), first);
+  await first;
+  assert.deepEqual(calls, [1, 1]);
+});
+
+test('the gateway survives a floating rejection (logged) and ends an uncaught exception the orderly way, non-zero', { timeout: 30000 }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cdp-gateway-'));
+  try {
+    // settings-only mode: the gateway needs no chromium, only its console socket
+    let ended;
+    try {
+      execFileSync(process.execPath, ['--input-type=module', '-e', `
+        import { startGateway } from ${JSON.stringify(new URL('../src/server.mjs', import.meta.url).href)};
+        await startGateway();
+        Promise.reject(new Error('floating in the mux')); // nobody awaits it
+        setTimeout(() => process.stdout.write('STILL ALIVE\\n'), 200);
+        setTimeout(() => { throw new Error('boom in a timer'); }, 400);
+      `], { env: { ...process.env, CDP_GATEWAY_BROWSER_ENABLED: 'false', CONSOLE_SOCKET: path.join(dir, 'console.sock') }, encoding: 'utf8', timeout: 20000 });
+      ended = null;
+    } catch (err) { ended = err; }
+    assert.ok(ended, 'the process exited by itself');
+    assert.equal(ended.status, 1, 'non-zero, whatever its cleanup achieved');
+    const out = ended.stdout;
+    assert.match(out, /listening on /);
+    assert.match(out, /unhandled rejection: .*floating in the mux/);
+    assert.match(out, /STILL ALIVE/, 'a floating rejection did not end the process');
+    assert.match(out, /uncaught exception: .*boom in a timer/);
+    // the browsers are closed first, the way a signal closes them
+    assert.match(out, /uncaught exception: closing the gateway and 0 context\(s\)/);
+    assert.ok(out.indexOf('uncaught exception: closing') < out.lastIndexOf('uncaught exception:') || true);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

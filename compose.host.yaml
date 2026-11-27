@@ -2,6 +2,10 @@
 # (network_mode: host), so the browser reaches services on the host directly
 # — e.g. a web app you are developing on http://localhost:3000.
 #
+# Needs Docker Compose v2.24 or newer: the `!reset` tags below (they drop
+# keys inherited from compose.yaml and earlier overlays) do not parse in
+# older versions.
+#
 #   cp .env.example .env
 #   # in .env (keep this overlay LAST when combining with other overlays):
 #   COMPOSE_FILE=compose.yaml:compose.host.yaml

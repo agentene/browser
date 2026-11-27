@@ -495,3 +495,92 @@ test('disconnected queued owners and shutdown never launch new browsers', async 
     assert.equal(c.proc, null);
   } finally { await c.destroy('test'); }
 });
+
+// The capacity budget is one startup (15 s) in production; the tests that
+// exercise its end shorten it and work with real timers.
+async function withBudget(ms, run) {
+  const original = contexts.waitMs;
+  contexts.waitMs = ms;
+  try { await run(); } finally { contexts.waitMs = original; }
+}
+
+test('a leaked hold cannot pin an empty browser forever: it stays, to be closed or reused later', async (t) => {
+  const c = await contexts.create('leaked-hold');
+  try {
+    const pid = c.proc.pid;
+    await changePages(c, ['last']);
+    c.holds++; // an action that never reports back
+    await withBudget(300, async () => {
+      await changePages(c, []);
+      const closing = c.closing;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.equal(c.state, 'running', 'the action is still waited for');
+      assert.equal(c.closing, closing);
+      await closing;
+    });
+    assert.equal(c.state, 'running');
+    assert.equal(c.slot, true);
+    assert.equal(c.proc.pid, pid, 'not closed under the action');
+    c.holds = 0;
+    // the browser is still an empty LRU candidate, and closes normally
+    await changePages(c, ['again']);
+    await changePages(c, []);
+    await c.closing;
+    assert.equal(c.state, 'stopped');
+  } finally { c.holds = 0; await c.destroy('test'); }
+});
+
+// A pipe whose Target.getTargets never answers: it fails when the caller's
+// timeout says so, as a hung chromium's does, and nothing else is affected.
+function hangTabQueries(t, context) {
+  const call = context.pipe.call.bind(context.pipe);
+  const asked = { n: 0 };
+  t.mock.method(context.pipe, 'call', (method, params, options) => {
+    if (method !== 'Target.getTargets') return call(method, params, options);
+    asked.n++;
+    return new Promise((_, reject) => setTimeout(() => reject(new Error('Target.getTargets: timed out')), options?.timeout ?? 15000));
+  });
+  return asked;
+}
+
+test('a browser that does not answer is no victim: another one is hibernated within the capacity budget', { timeout: 20000 }, async (t) => {
+  const a = await contexts.create('hung');
+  const b = await contexts.create('healthy');
+  try {
+    const asked = hangTabQueries(t, a);
+    a.lastUsedAt = 1; b.lastUsedAt = 2; // the hung one is the least recently used
+    await withBudget(1000, async () => {
+      const t0 = Date.now();
+      const c = await contexts.create('new');
+      const took = Date.now() - t0;
+      assert.ok(took >= 900 && took < 5000, `create took ${took}ms: the hung one was given the budget, no more`);
+      assert.equal(c.state, 'running');
+    });
+    assert.equal(a.state, 'running', 'left alone');
+    assert.equal(asked.n, 1, 'asked once; its snapshot was never attempted');
+    assert.equal(b.state, 'hibernated');
+    assert.equal(contexts.running, 2);
+  } finally {
+    await Promise.all([a, b, ...contexts.values()].map((x) => x.destroy('test')));
+  }
+});
+
+test('with nobody able to make room the create fails within the budget and says who and why', { timeout: 20000 }, async (t) => {
+  const a = await contexts.create('hung');
+  const b = await contexts.create('blocked');
+  try {
+    hangTabQueries(t, a);
+    b.relays = 1;
+    await withBudget(1000, async () => {
+      const t0 = Date.now();
+      await assert.rejects(contexts.create('new'), new RegExp(`CDP context limit reached \\(2\\); no hibernatable browser: ${a.name}: not answering its DevTools pipe; ${b.name}: a direct page connection is attached`));
+      const took = Date.now() - t0;
+      assert.ok(took >= 900 && took < 5000, `create took ${took}ms`);
+    });
+    assert.equal(a.state, 'running');
+    assert.equal(b.state, 'running');
+    assert.equal(contexts.size, 2);
+  } finally {
+    await Promise.all([a, b].map((x) => x.destroy('test')));
+  }
+});

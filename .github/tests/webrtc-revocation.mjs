@@ -1,13 +1,14 @@
-// Inside auth-smoke, using its pinned Chrome and the verify job's Playwright.
+// Inside auth-smoke, using its pinned Chrome and the verify job's Playwright
+// (PLAYWRIGHT_CLI_JS names the test-only CLI the verify job mounts at
+// /test-deps — ci.yaml passes it). Run as a file, the tests mounted at /tests:
+//   node /tests/webrtc-revocation.mjs <username> <password>
 // Hold the page's two disconnect notifications while checking the native peer.
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
+import { endpoints, playwright } from './lib/lib.mjs';
 
-const { chromium } = createRequire('/test-deps/node_modules/cli-current/playwright-cli.js')('playwright');
-const origin = new URL('http://127.0.0.1:' + (process.env.HTTP_PORT || 80)).origin;
-const desktop = origin + (process.env.BROWSER_SUBPATH ?? '/browser') + '/';
-const auth = origin + (process.env.CONSOLE_SUBPATH ?? '/console') + '/__auth/api/';
+const { chromium } = playwright();
+const { desktop, auth } = endpoints();
 const [username, password] = process.argv.slice(2);
 const browser = await chromium.launch({
   executablePath: '/opt/chrome-for-testing/chrome', headless: true,

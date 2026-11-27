@@ -1,0 +1,21 @@
+# Dependabot keeps the GitHub Actions used by the workflows current.
+#
+# Every `uses:` in .github/workflows/*.yaml is pinned to a full commit SHA with
+# its version in a trailing comment (`# v5.1.0`); Dependabot recognizes that
+# form and moves the SHA and the comment together. Pull requests go to dev —
+# this repository develops on dev and releases through the dev -> main merge —
+# so each bump runs CI's lint, build and smoke tests before it merges.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: ci
+    labels:
+      - automated
+      - dependencies
+    open-pull-requests-limit: 5

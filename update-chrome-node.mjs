@@ -20,34 +20,110 @@
  *   node update-chrome-node.mjs 150.0.7871.100      # pin a specific version
  *   node update-chrome-node.mjs --node 22           # force the Node major
  *   node update-chrome-node.mjs --check             # exit 1 on drift, change nothing
+ *
+ * A malformed command line is an error, never a guess (a version that does
+ * not parse does not fall back to the latest Stable); the four files are
+ * rewritten only once every pattern of every one of them matched, so a
+ * failure leaves none of them half-updated.
  */
 
 import { readFileSync, writeFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
 const repoRoot = path.dirname(fileURLToPath(import.meta.url));
-const args = process.argv.slice(2);
-const CHECK_ONLY = args.includes("--check");
-const nodeFlagIdx = args.indexOf("--node");
-const FORCED_NODE_MAJOR =
-  nodeFlagIdx !== -1 ? parseInt(args[nodeFlagIdx + 1], 10) : null;
-const positional = args.filter(
-  (a, i) => a && !a.startsWith("--") && i !== nodeFlagIdx + 1,
-);
-const WANTED_CHROME = positional[0] ?? null;
 
 // The CDP gateway and the CI smoke tests use the global WebSocket client.
 const NODE_MIN_MAJOR = 22;
 const CFT = "https://googlechromelabs.github.io/chrome-for-testing";
 // CfT platform the image builds for (linux/amd64 only).
 const PLATFORM = "linux64";
+const VERSION_RE = /^\d+\.\d+\.\d+\.\d+$/;
 
 const log = (msg) => console.log(`[update-chrome-node] ${msg}`);
 const die = (msg) => {
   console.error(`[update-chrome-node] ERROR: ${msg}`);
   process.exit(1);
 };
+
+// What the command line asks for: { check, chrome, nodeMajor } — chrome the
+// one version given (null: the latest Stable), nodeMajor the --node major
+// (null: resolved from the Node release index). Throws on anything else.
+export function parseArgs(args) {
+  const options = { check: false, chrome: null, nodeMajor: null };
+  const node = (value) => {
+    if (options.nodeMajor !== null) throw new Error("--node given more than once");
+    if (!/^\d+$/.test(value ?? ""))
+      // The CDP gateway and the CI smoke tests use the global WebSocket client.
+      throw new Error(`--node needs a major version number >= ${NODE_MIN_MAJOR}: --node ${NODE_MIN_MAJOR}`);
+    if (Number(value) < NODE_MIN_MAJOR)
+      throw new Error(`--node ${value}: the CDP gateway and the CI smoke tests need Node >= ${NODE_MIN_MAJOR}`);
+    options.nodeMajor = Number(value);
+  };
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--check") options.check = true;
+    else if (arg === "--node") node(args[++i]);
+    else if (arg.startsWith("--node=")) node(arg.slice("--node=".length));
+    else if (arg.startsWith("--")) throw new Error(`unknown option ${arg}`);
+    else if (options.chrome === null) options.chrome = arg;
+    else throw new Error(`unexpected argument ${arg}: at most one Chrome for Testing version can be given`);
+  }
+  if (options.chrome !== null && !VERSION_RE.test(options.chrome))
+    throw new Error(`${options.chrome} is not a Chrome for Testing version (X.Y.Z.W)`);
+  return options;
+}
+
+// The pinned defaults of each file with the given versions; throws when a
+// pin the script knows of is not where it expects it (never rewrites a
+// file it does not recognize).
+export function rewrites(chromeVersion, nodeMajor) {
+  return [
+    {
+      file: "Dockerfile",
+      subs: [
+        [/^(ARG CHROME_VERSION=)\S*/m, `$1${chromeVersion}`],
+        [/^(ARG NODE_VERSION=)\S*/m, `$1${nodeMajor}`],
+      ],
+    },
+    {
+      file: "compose.yaml",
+      subs: [
+        [
+          /^((\s*)CHROME_VERSION: "\$\{CHROME_VERSION:-)[^}]*(\}")$/m,
+          `$1${chromeVersion}$3`,
+        ],
+        [/^((\s*)NODE_VERSION: "\$\{NODE_VERSION:-)[^}]*(\}")$/m, `$1${nodeMajor}$3`],
+      ],
+    },
+    // The README build-arg tables mirror the same defaults (docs are a
+    // deliverable); keep them riding along so they cannot drift.
+    {
+      file: "README.md",
+      subs: [
+        [/^(\| `CHROME_VERSION` \| `)[^`]+(`)/m, `$1${chromeVersion}$2`],
+        [/^(\| `NODE_VERSION` \| `)[^`]+(`)/m, `$1${nodeMajor}$2`],
+      ],
+    },
+    {
+      file: "README.zh-CN.md",
+      subs: [
+        [/^(\| `CHROME_VERSION` \| `)[^`]+(`)/m, `$1${chromeVersion}$2`],
+        [/^(\| `NODE_VERSION` \| `)[^`]+(`)/m, `$1${nodeMajor}$2`],
+      ],
+    },
+  ];
+}
+
+// One file's text with its pins replaced; throws when a pin is not found.
+export function repin(text, subs) {
+  let next = text;
+  for (const [re, replacement] of subs) {
+    if (!re.test(next)) throw new Error(`pattern ${re} not found — update the script`);
+    next = next.replace(re, replacement);
+  }
+  return next;
+}
 
 async function fetchJson(url) {
   const res = await fetch(url, {
@@ -59,6 +135,8 @@ async function fetchJson(url) {
 }
 
 async function main() {
+  const { check: CHECK_ONLY, chrome: WANTED_CHROME, nodeMajor: FORCED_NODE_MAJOR } = parseArgs(process.argv.slice(2));
+
   // --- 1. which Chrome for Testing version? ---------------------------------
   let entry;
   if (WANTED_CHROME) {
@@ -107,45 +185,11 @@ async function main() {
   log(`chrome for testing ${chromeVersion}`);
   log(`node ${nodeMajor} (${nodeSource})`);
 
-  // --- 3. rewrite the pinned defaults in place -------------------------------
-  const rewrites = [
-    {
-      file: "Dockerfile",
-      subs: [
-        [/^(ARG CHROME_VERSION=)\S*/m, `$1${chromeVersion}`],
-        [/^(ARG NODE_VERSION=)\S*/m, `$1${nodeMajor}`],
-      ],
-    },
-    {
-      file: "compose.yaml",
-      subs: [
-        [
-          /^((\s*)CHROME_VERSION: "\$\{CHROME_VERSION:-)[^}]*(\}")$/m,
-          `$1${chromeVersion}$3`,
-        ],
-        [/^((\s*)NODE_VERSION: "\$\{NODE_VERSION:-)[^}]*(\}")$/m, `$1${nodeMajor}$3`],
-      ],
-    },
-    // The README build-arg tables mirror the same defaults (docs are a
-    // deliverable); keep them riding along so they cannot drift.
-    {
-      file: "README.md",
-      subs: [
-        [/^(\| `CHROME_VERSION` \| `)[^`]+(`)/m, `$1${chromeVersion}$2`],
-        [/^(\| `NODE_VERSION` \| `)[^`]+(`)/m, `$1${nodeMajor}$2`],
-      ],
-    },
-    {
-      file: "README.zh-CN.md",
-      subs: [
-        [/^(\| `CHROME_VERSION` \| `)[^`]+(`)/m, `$1${chromeVersion}$2`],
-        [/^(\| `NODE_VERSION` \| `)[^`]+(`)/m, `$1${nodeMajor}$2`],
-      ],
-    },
-  ];
-
-  let changed = false;
-  for (const { file, subs } of rewrites) {
+  // --- 3. rewrite the pinned defaults — all of the files, or none -------------
+  // Every file is read and rewritten in memory first: a pin that is not
+  // where the script expects it stops the run before the first write.
+  const planned = [];
+  for (const { file, subs } of rewrites(chromeVersion, nodeMajor)) {
     const abs = path.join(repoRoot, file);
     let text;
     try {
@@ -154,25 +198,28 @@ async function main() {
       log(`SKIP ${file} (not found)`);
       continue;
     }
-    let next = text;
-    for (const [re, replacement] of subs) {
-      if (!re.test(next))
-        die(`${file}: pattern ${re} not found — update the script`);
-      next = next.replace(re, replacement);
+    let next;
+    try {
+      next = repin(text, subs);
+    } catch (e) {
+      die(`${file}: ${e.message}`);
     }
-    if (next !== text) {
-      changed = true;
-      if (CHECK_ONLY) {
-        log(`DRIFT: ${file} would be updated`);
-      } else {
-        writeFileSync(abs, next);
-        log(`updated ${file}`);
-      }
+    if (next !== text) planned.push({ file, abs, next });
+  }
+  if (!planned.length) log("everything already in sync, nothing to do");
+  for (const { file, abs, next } of planned) {
+    if (CHECK_ONLY) log(`DRIFT: ${file} would be updated`);
+    else {
+      writeFileSync(abs, next);
+      log(`updated ${file}`);
     }
   }
-  if (!changed) log("everything already in sync, nothing to do");
-  if (CHECK_ONLY && changed)
+  if (CHECK_ONLY && planned.length)
     die("version drift detected — run: node update-chrome-node.mjs");
 }
 
-main().catch((e) => die(e.stack ?? e.message));
+// Run as the script it is (the tests import the functions above).
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((e) => die(e instanceof Error && e.message ? e.message : String(e)));
+}
+

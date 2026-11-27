@@ -40,6 +40,9 @@ before(async () => {
       arrivals.push(['main', msg.method, msg.sessionId]);
       if (msg.method === 'Test.hang') {
         // never answered: a command in flight when the browser goes
+      } else if (msg.method === 'Test.delayed') {
+        // answered late: after anything asked of it meanwhile
+        setTimeout(() => ws.send(JSON.stringify({ id: msg.id, result: { delayed: true } })), 30);
       } else if (msg.method === 'Target.disposeBrowserContext') {
         ws.send(JSON.stringify({ id: msg.id, error: { code: -32602, message: 'Failed to find context with id' } }));
       } else if (msg.method === 'Target.attachToTarget') {
@@ -863,4 +866,118 @@ test('version: the build-time /json/version as Browser.getVersion, always headed
     jsVersion: '15.7.1',
   });
   assert.equal(fromJsonVersion({}), null);
+});
+
+test('a context whose teardown fails costs a log line, not the gateway', async (t) => {
+  const lines = [];
+  t.mock.method(console, 'log', (...args) => lines.push(args.join(' ')));
+  const unhandled = [];
+  const onUnhandled = (err) => unhandled.push(err);
+  process.on('unhandledRejection', onUnhandled);
+  const stub = stubContexts();
+  const client = new FakeClient();
+  const mux = new Mux(client, 'test', await wsConnection(mainUrl));
+  // A teardown that fails the way the real one does: the client is told
+  // at once (its pages are gone), then the cleanup rejects.
+  const failing = (context) => async () => {
+    context.mux?.contextGone(context);
+    throw new Error('rm: Device or resource busy');
+  };
+  try {
+    for (const [id, how] of [[60, 'context disposed by client'], [62, 'context connection closed']]) {
+      const { result: { browserContextId } } = await client.command({ id, method: 'Target.createBrowserContext', params: {} });
+      const context = stub.made.at(-1);
+      context.destroy = failing(context);
+      if (how === 'context disposed by client') {
+        assert.deepEqual(await client.command({ id: id + 1, method: 'Target.disposeBrowserContext', params: { browserContextId } }), { id: id + 1, result: {} });
+      } else {
+        mux.contextWs.emit('close');
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(unhandled, []);
+    for (const reason of ['context disposed by client', 'context connection closed']) {
+      assert.equal(lines.filter((l) => l.includes(`destroying (${reason}): rm: Device or resource busy`)).length, 1, reason);
+    }
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    client.close();
+    stub.restore();
+  }
+});
+
+test('a client id that is one of the gateway\'s own in flight on main gets its own reply, and the gateway its own', async () => {
+  const client = new FakeClient();
+  const mux = new Mux(client, 'test', await wsConnection(mainUrl));
+  try {
+    const id = mux.nextInternalId;
+    let own = null;
+    // the gateway's own command is answered late: the client's reply comes first
+    const internal = mux.internalSend('main', 'Test.delayed', {}).then((r) => { own = r; });
+    const reply = await client.command({ id, method: 'Browser.getVersion', params: {} });
+    assert.deepEqual(reply, { id, result: { echo: 'Browser.getVersion' } }, "the client's reply is the client's own");
+    await internal;
+    assert.deepEqual(own, { delayed: true }, "and the gateway's own is nobody else's");
+    assert.equal(mux.pending.size, 0);
+    assert.equal(mux.internal.size, 0);
+    assert.equal(mux.mainInFlight.size, 0);
+  } finally {
+    client.close();
+  }
+});
+
+test('the gateway\'s own command never takes a client id in flight, on either chromium', async () => {
+  const client = new FakeClient();
+  const mux = new Mux(client, 'test', await wsConnection(mainUrl));
+  try {
+    // a client command in flight under the very id the gateway counts up to next
+    const taken = mux.nextInternalId;
+    mux.toMain({ id: taken, method: 'Test.hang', params: {} });
+    mux.internalSend('main', 'Test.delayed', {});
+    assert.equal(mux.internal.has(taken), false, 'the client keeps its id');
+    assert.deepEqual([...mux.internal.keys()], [taken + 1]);
+    await Promise.all([...mux.internal.values()].map(({ resolve }) => resolve(null)));
+  } finally {
+    client.close();
+  }
+});
+
+test('a context reply with nothing to track passes unread; one with something is read as before', async () => {
+  const stub = stubContexts();
+  const client = new FakeClient();
+  const mux = new Mux(client, 'test', await wsConnection(mainUrl));
+  try {
+    await client.command({ id: 90, method: 'Target.createBrowserContext', params: {} });
+    // how many times a frame is searched for the context markers
+    const lookups = (method, frame) => {
+      const data = Buffer.from(frame);
+      let looks = 0;
+      data.includes = (...args) => { looks++; return Buffer.prototype.includes.apply(data, args); };
+      mux.pending.set(5000, { origin: 'context', msg: { id: 5000, method, params: {} } });
+      const needed = mux.needsParse('context', data);
+      mux.pending.delete(5000);
+      return { needed, looks };
+    };
+    const screenshot = `{"id":5000,"result":{"data":"${'A'.repeat(200000)}"}}`;
+    assert.deepEqual(lookups('Runtime.evaluate', screenshot), { needed: false, looks: 0 });
+    assert.deepEqual(lookups('Network.getResponseBody', screenshot), { needed: false, looks: 0 });
+    // a result that carries a target or a context is still tracked
+    assert.deepEqual(lookups('Target.createTarget', '{"id":5000,"result":{"targetId":"CT9"}}'), { needed: true, looks: 2 });
+    assert.deepEqual(lookups('Target.createBrowserContext', '{"id":5000,"result":{"browserContextId":"inner"}}'), { needed: true, looks: 3 });
+    // a domain not known to carry nothing keeps the full look, markers or not
+    assert.deepEqual(lookups('Browser.getVersion', '{"id":5000,"result":{}}'), { needed: false, looks: 5 });
+    // ... and everything is read again while a stand-in session exists,
+    // whose id a reply's sessionId may have to be given back
+    mux.browserSessionOf.set('stand-in', 'client-session');
+    try {
+      assert.deepEqual(lookups('Runtime.evaluate', screenshot), { needed: true, looks: 0 });
+    } finally { mux.browserSessionOf.clear(); }
+    // main's replies are untouched by this
+    mux.pending.set(5001, { origin: 'main', msg: { id: 5001, method: 'Target.disposeBrowserContext', params: {} } });
+    assert.equal(mux.needsParse('main', Buffer.from('{"id":5001,"result":{}}')), true);
+    assert.equal(mux.needsParse('main', Buffer.from('{"method":"Target.targetDestroyed","params":{"targetId":"MT1"}}')), true);
+  } finally {
+    client.close();
+    stub.restore();
+  }
 });

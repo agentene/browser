@@ -9,7 +9,7 @@ import { RAISE_SWITCH, ROOT, WAYLAND, appId } from './config.mjs';
 import { mainBrowser } from './main-browser.mjs';
 import { contexts } from './contexts.mjs';
 import { pageInfos } from './targets.mjs';
-import { output, run, sleep } from './util.mjs';
+import { log, output, run, sleep } from './util.mjs';
 
 // Hand desktop.raiseNewWindows (settings.mjs) to the desktop: whether a
 // window that opens comes to the front or stays behind the one in front.
@@ -18,6 +18,7 @@ import { output, run, sleep } from './util.mjs';
 export async function applyRaiseNewWindows(on) {
   if (await run(RAISE_SWITCH, [String(on)]) !== 0) throw new Error(`${path.basename(RAISE_SWITCH)} ${on} failed`);
 }
+
 
 // Only the browser in front matters to the desktop marker and input overlay.
 // The selected tab comes directly from Chrome over its pipe.
@@ -38,14 +39,31 @@ export async function frontBrowser(names) {
 
 // X11: front-window.py runs while anyone needs the window in front — the
 // console (console-live.mjs) and the input overlay (input-overlay.mjs) each
-// watch and unwatch once.
+// watch and unwatch once. One that dies while it is still wanted (a lost X
+// connection) is started again: after a pause that doubles with each early
+// exit, so a helper that dies at once is not respawned in a tight loop, and
+// from a good run onwards at once. What it says on stderr is logged.
 let frontUsers = 0;
+let frontRestart = null; // the timer of a restart still pending
+let frontFails = 0; // early exits in a row
+
+// A watcher that lived this long was not failing; the pause before its
+// restart starts over from the first step. The pause doubles up to the maximum.
+const FRONT_STABLE_MS = 60_000;
+const FRONT_RESTART_MS = 1000;
+const FRONT_RESTART_MAX_MS = 30_000;
 
 export function watchFront() {
   frontUsers++;
-  if (WAYLAND || frontWatch) return;
-  const child = spawn('python3', [path.join(ROOT, 'front-window.py')], { stdio: ['pipe', 'pipe', 'ignore'] });
+  if (WAYLAND || frontWatch || frontRestart) return;
+  startFrontWatch();
+}
+
+function startFrontWatch() {
+  const started = Date.now();
+  const child = spawn('python3', [path.join(ROOT, 'front-window.py')], { stdio: ['pipe', 'pipe', 'pipe'] });
   frontWatch = child;
+  const report = (text) => log(`front-window.py: ${text}`);
   let buffered = '';
   child.stdout.on('data', (chunk) => {
     if (frontWatch !== child) return;
@@ -59,19 +77,44 @@ export function watchFront() {
     }
     notifyChange();
   });
+  let errors = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    const lines = (errors + chunk).split('\n');
+    errors = lines.pop();
+    for (const line of lines) if (line.trim()) report(line);
+  });
   child.stdin.on('error', () => { /* exited */ });
-  child.on('error', () => { /* no python3: no front marker */ });
-  child.on('exit', () => {
-    // A lost X connection clears the front marker.
+  child.on('error', (err) => {
+    // no python3, or it could not be started: nothing to restart
     if (frontWatch !== child) return;
     frontWatch = null;
-    x11FrontPid = null;
+    report(`could not be started: ${err.message}`);
+  });
+  child.on('exit', (code, signal) => {
+    if (frontWatch !== child) return; // ended by unwatchFront()
+    frontWatch = null;
+    // A lost X connection clears the front marker.
+    if (x11FrontPid !== null) {
+      x11FrontPid = null;
+      notifyChange();
+    }
+    if (!frontUsers) return;
+    frontFails = Date.now() - started < FRONT_STABLE_MS ? frontFails + 1 : 1;
+    const wait = Math.min(FRONT_RESTART_MAX_MS, FRONT_RESTART_MS * 2 ** (frontFails - 1));
+    report(`${code === null ? `killed by ${signal}` : `exited (${code})`}; restarting in ${wait}ms`);
+    frontRestart = setTimeout(() => {
+      frontRestart = null;
+      if (frontUsers && !frontWatch) startFrontWatch();
+    }, wait);
   });
 }
 
 export function unwatchFront() {
   if (frontUsers > 0) frontUsers--;
   if (frontUsers) return;
+  clearTimeout(frontRestart);
+  frontRestart = null;
   frontWatch?.stdin.end();
   frontWatch = null;
   x11FrontPid = null;

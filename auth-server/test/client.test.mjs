@@ -102,3 +102,12 @@ test('an open console loads API key controls without starting session renewal', 
   scripts[0].onload();
   await pending;
 });
+
+test('the account page\'s own ui.js is used, not loaded a second time', async () => {
+  const { sandbox, scripts, client } = page('https://example.test/admin/__auth/');
+  const mounts = [];
+  sandbox.window.AgenteneAuth = { setLang() {}, mount(options) { mounts.push(options); } };
+  await client.mount({ menu: {}, root: {}, language: 'zh-CN' });
+  assert.equal(scripts.length, 0);
+  assert.equal(mounts.length, 1);
+});

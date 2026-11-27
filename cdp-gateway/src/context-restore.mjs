@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { TabListing, pageInfos } from './targets.mjs';
-import { sleep } from './util.mjs';
+import { log, sleep } from './util.mjs';
 
 // Match the browser startup budget: discovering a target does not mean its
 // restored document (and sessionStorage namespace) is ready to be read.
@@ -20,13 +20,18 @@ async function evaluate(pipe, targetId, expression) {
   } finally { await pipe.call('Target.detachFromTarget', { sessionId }).catch(() => {}); }
 }
 
-export async function captureTabs(context) {
+// deadline: the instant by which the tabs must all be read (makeRoom's
+// capacity wait); nothing checks it otherwise.
+export async function captureTabs(context, deadline = Infinity) {
   const { pipe, session } = context;
   const observer = new TabListing(pipe);
   const listing = await observer.read().finally(() => observer.close());
   const key = `__agentene_restore_${randomUUID()}`;
   const tabs = [];
   for (const tab of listing.tabs) {
+    // A snapshot is all tabs or none: one that runs out of time is abandoned
+    // here (the context stays running; the markers are never looked at again).
+    if (Date.now() > deadline) throw new Error(`snapshot timed out (${tabs.length}/${listing.tabs.length} tabs read)`);
     const id = context.logicalTarget(tab.id);
     const window = await pipe.call('Browser.getWindowForTarget', { targetId: tab.id }).catch(() => null);
     const marked = await evaluate(pipe, tab.id, `(() => { try { sessionStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(id)}); return true; } catch { return false; } })()`).catch(() => false);
@@ -131,9 +136,12 @@ export async function restoreTabs(context, native) {
     for (const t of old) await pipe.call('Target.closeTarget', { targetId: t.targetId });
     if (native) context.restoreWarning = 'native tab identity could not be verified; restored URLs instead';
   }
-  // Remove only our marker, never clear the application's sessionStorage.
+  // Remove only our marker, never clear the application's sessionStorage. A
+  // page that cannot be reached for that (closed, busy) is no reason to fail
+  // the restore: the marker is read only under this snapshot's key.
   for (const p of pages.filter((p) => !p.navigate)) {
-    await evaluate(pipe, p.physical, `sessionStorage.removeItem(${JSON.stringify(snapshot.key)})`);
+    await evaluate(pipe, p.physical, `sessionStorage.removeItem(${JSON.stringify(snapshot.key)})`)
+      .catch((err) => log(`${context.name ?? 'context'}: tab ${p.id}: restore marker not removed: ${err.message}`));
   }
   return pages;
 }

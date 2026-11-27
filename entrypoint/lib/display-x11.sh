@@ -78,12 +78,13 @@ x11_preset_size() {
 # decorations stay off (shadow=false) so nothing is painted on top of
 # chromium's; the backend is pinned to xrender because the GLX backend has
 # nothing to grab on the GL-less Xvfb display. Cosmetic, so a picom that
-# fails to start only warns; once running it is supervised like every
-# service (its exit later stops the container).
+# fails to start only warns and is dropped from the supervised services
+# (supervisor.sh); once running it is supervised like every service (its
+# exit later stops the container).
 x11_start_compositor() {
     printf 'shadow = false\nfading = false\nbackend = "xrender"\n' >/tmp/picom.conf
     log "starting picom compositor on display ${DISPLAY}"
     start_service /tmp/picom.log "${DROP[@]}" picom --config /tmp/picom.conf
     sleep 0.5
-    kill -0 "${SERVICE_PID}" 2>/dev/null || log "WARNING: picom exited early; popup menus will render without shadows (see /tmp/picom.log)"
+    drop_if_dead "${SERVICE_PID}" "picom exited early; popup menus will render without shadows (see /tmp/picom.log)"
 }

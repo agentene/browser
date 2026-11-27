@@ -132,6 +132,55 @@ test('a deleted file resets, a broken one locks', async () => {
   assert.equal(new AuthStore(file).cdpAllowed(''), false);
 });
 
+test('save() is written to last: the temporary file is flushed before it replaces the file, the directory after', async () => {
+  const file = tmpFile();
+  const store = new AuthStore(file);
+  await store.setup({ username: 'admin', password: 'password1' });
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.tmp`);
+  // a leftover temporary file with a looser mode is tightened before any content goes in
+  fs.writeFileSync(tmp, 'stale');
+  fs.chmodSync(tmp, 0o644);
+  // the service's fs calls go through the same module object: watch what is flushed
+  const real = { openSync: fs.openSync, fsyncSync: fs.fsyncSync };
+  const opened = new Map();
+  const flushed = [];
+  fs.openSync = (...args) => { const fd = real.openSync(...args); opened.set(fd, args[0]); return fd; };
+  fs.fsyncSync = (fd) => { flushed.push(opened.get(fd)); return real.fsyncSync(fd); };
+  try {
+    store.setApiKey('the-api-key-1');
+  } finally {
+    Object.assign(fs, real);
+  }
+  assert.deepEqual(flushed, [tmp, path.dirname(file)]);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.equal(fs.existsSync(tmp), false);
+  assert.equal(new AuthStore(file).cdpAllowed('the-api-key-1'), true);
+});
+
+test('a save whose flush fails leaves the previous file as it was, no temporary file, and the store on the old data', async () => {
+  const file = tmpFile();
+  const store = new AuthStore(file);
+  await store.setup({ username: 'admin', password: 'password1' });
+  const before = fs.readFileSync(file, 'utf8');
+  const real = fs.fsyncSync;
+  let flushes = 0;
+  fs.fsyncSync = (fd) => { if (++flushes === 1) throw new Error('EIO: the disk is on fire'); return real(fd); };
+  try {
+    await assert.rejects(store.setLogin('boss', 'password2'), /disk is on fire/);
+  } finally {
+    fs.fsyncSync = real;
+  }
+  assert.equal(flushes, 1);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['auth.json']);
+  assert.equal(store.username, 'admin');
+  assert.equal(store.sessionUser(store.newSession()), 'admin');
+  assert.equal(new AuthStore(file).username, 'admin');
+  // the next save goes through
+  await store.setLogin('boss', 'password2');
+  assert.equal(new AuthStore(file).username, 'boss');
+});
+
 test('limiter: blocks after too many failures, per address, for a window', () => {
   const limiter = new Limiter(3, 1000);
   for (let i = 0; i < 3; i++) limiter.fail('a', 0);

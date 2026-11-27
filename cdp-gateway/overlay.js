@@ -43,9 +43,10 @@
       quote: (tab, host) => `“${tab}”${host ? ` (${host})` : ''}`,
       off: {
         background: (c, { ctx, tab }) => `AI #${c} is working in a background tab${ctx ? ` of ${ctx === 'main' ? 'the main browser' : ctx}` : ''}${tab ? `, ${tab}` : ''}`,
+        behind: (c, { ctx, tab }) => `AI #${c} is working in a window hidden behind another${ctx ? ` of ${ctx === 'main' ? 'the main browser' : ctx}` : ''}${tab ? `, ${tab}` : ''}`,
       },
       // a key card's label when there is no tab title to show
-      where: { background: 'background tab' },
+      where: { background: 'background tab', behind: 'window behind another' },
     },
     zh: {
       right: '右键',
@@ -56,8 +57,9 @@
       quote: (tab, host) => `「${tab}」${host ? `(${host})` : ''}`,
       off: {
         background: (c, { ctx, tab }) => `AI #${c} 正在后台的 ${ctx ? `${ctx} ` : ''}标签页${tab} 中操作`,
+        behind: (c, { ctx, tab }) => `AI #${c} 正在被其他窗口遮住的${ctx ? ` ${ctx}` : ''} 窗口${tab ? ` ${tab}` : ''}中操作`,
       },
-      where: { background: '后台标签页' },
+      where: { background: '后台标签页', behind: '被遮住的窗口' },
     },
   };
   let lang = 'en'; // set by the sidebar from its saved language
@@ -65,6 +67,8 @@
   // --- the layer ------------------------------------------------------------
   const host = document.createElement('div');
   host.id = 'cdp-input-overlay';
+  // the AI's keystrokes are for the eyes: a screen reader has the page itself
+  host.setAttribute('aria-hidden', 'true');
   host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:9999;';
   const root = host.attachShadow({ mode: 'open' });
   root.innerHTML = `
@@ -187,8 +191,16 @@
   };
 
   // --- where the stream is drawn --------------------------------------------
-  // The Selkies element showing the desktop and the box its picture fills
-  // in it (object-fit: contain letterboxes it).
+  // Selkies swaps and resizes its video elements as streams start and the
+  // window changes: a resize lays the marks out at once (streamBox keeps
+  // every candidate element observed), a swap or a move is followed by the
+  // once-a-second look.
+  const resized = new ResizeObserver(layout);
+  // The Selkies element showing the desktop, as the two boxes the marks
+  // need in the page: the stage, where its picture is visible, and the
+  // frame, where one frame of it (iw × ih) is drawn. object-fit says how
+  // the frame meets the element: fill stretches it over it, contain
+  // letterboxes it, cover lets it stick out on every side.
   function streamBox() {
     let best = null;
     for (const id of VIDEO_IDS) {
@@ -198,17 +210,37 @@
       if (r.width < 2 || r.height < 2) continue;
       const cs = getComputedStyle(node);
       if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) continue;
-      if (!best || r.width * r.height > best.r.width * best.r.height) best = { node, r, fit: cs.objectFit };
+      resized.observe(node); // a change of its size lays the marks out anew
+      if (!best || r.width * r.height > best.r.width * best.r.height) best = { node, r, fit: cs.objectFit, align: cs.objectPosition.split(/\s+/) };
     }
     if (!best) return null;
-    const { node, r, fit } = best;
+    const { node, r, fit, align } = best;
     const iw = node.videoWidth || node.width || 0;
     const ih = node.videoHeight || node.height || 0;
-    if (fit === 'fill' || !iw || !ih) return { x: r.left, y: r.top, w: r.width, h: r.height, iw: iw || r.width, ih: ih || r.height };
-    const s = Math.min(r.width / iw, r.height / ih);
-    const w = iw * s;
-    const h = ih * s;
-    return { x: r.left + (r.width - w) / 2, y: r.top + (r.height - h) / 2, w, h, iw, ih };
+    // no frame to fit (yet): the element's own box is the picture's
+    if (fit === 'fill' || !iw || !ih) {
+      return { x: r.left, y: r.top, w: r.width, h: r.height, iw: iw || r.width, ih: ih || r.height, fx: r.left, fy: r.top, fw: r.width, fh: r.height };
+    }
+    // the frame's size: to fit the element, or to cover it
+    const s = (fit === 'cover' ? Math.max : Math.min)(r.width / iw, r.height / ih);
+    const fw = iw * s;
+    const fh = ih * s;
+    // where it lies: object-position (centered by default), as an offset
+    // from the room the element leaves it — negative under cover
+    const fx = r.left + offset(align[0], r.width - fw);
+    const fy = r.top + offset(align[1], r.height - fh);
+    // under cover the element shows the middle of the frame: it is the stage
+    return fit === 'cover'
+      ? { x: r.left, y: r.top, w: r.width, h: r.height, iw, ih, fx, fy, fw, fh }
+      : { x: fx, y: fy, w: fw, h: fh, iw, ih, fx, fy, fw, fh };
+  }
+  // one of object-position's two values (a share of the room, a length, or a
+  // keyword) as the pixels it moves the frame from the element's start edge
+  function offset(part, room) {
+    if (part === undefined || part === 'center') return room / 2;
+    if (part.endsWith('%')) return room * parseFloat(part) / 100;
+    if (part.endsWith('px')) return parseFloat(part);
+    return { left: 0, top: 0, right: room, bottom: room }[part] ?? room / 2;
   }
 
   let screen = null; // the desktop's size (DIP), from the gateway
@@ -222,11 +254,20 @@
     Object.assign(stage.style, { display: '', left: `${box.x}px`, top: `${box.y}px`, width: `${box.w}px`, height: `${box.h}px` });
     for (const p of pointers.values()) place(p);
   }
-  // desktop DIP -> stage pixels
+  // desktop DIP -> stage pixels, by the share of the frame a point takes
+  // (the stage may be smaller than the frame). The gateway's size of the
+  // desktop (screen) leads while it has the shape of the frames shown: one
+  // that lags behind a resize (the stream follows the viewer's window at
+  // once, the gateway looks again later) would skew every mark, the frame's
+  // own size does not.
   function toStage(x, y) {
     const w = screen?.w || box.iw;
     const h = screen?.h || box.ih;
-    return { x: (x / w) * box.w, y: (y / h) * box.h };
+    const stale = Math.abs(w * box.ih - h * box.iw) > 0.01 * w * box.ih;
+    return {
+      x: box.fx + (x / (stale ? box.iw : w)) * box.fw - box.x,
+      y: box.fy + (y / (stale ? box.ih : h)) * box.fh - box.y,
+    };
   }
 
   // --- pointers -------------------------------------------------------------
@@ -552,8 +593,7 @@
     else connect();
   });
   window.addEventListener('resize', layout);
-  // Selkies swaps and resizes its video elements as streams start and the
-  // window changes: follow them cheaply
+  // what a resize does not tell (an element swapped, one moved): the once-a-second look
   setInterval(() => { if (ws) layout(); }, 1000);
 
   // for the sidebar's settings (panel.js)

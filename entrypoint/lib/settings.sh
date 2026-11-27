@@ -22,15 +22,19 @@ settings_load() {
         fi
         unset "${knob}"
     done
-    for knob in CHROMIUM_LANG CDP_CONTEXTS_MAX CDP_CONTEXTS_OVERFLOW CDP_CONTEXTS_HIBERNATED_MAX CDP_INPUT_OVERLAY SCREEN_GEOMETRY; do
+    for knob in CHROMIUM_LANG CDP_CONTEXTS_MAX CDP_CONTEXTS_OVERFLOW CDP_CONTEXTS_HIBERNATED_MAX CDP_INPUT_OVERLAY SCREEN_GEOMETRY DESKTOP_RAISE_NEW_WINDOWS; do
         if [ "${!knob+x}" ]; then
             log "WARNING: ${knob} is ignored; configure it in the web settings page"
         fi
         unset "${knob}"
     done
     snapshot="$(mktemp /tmp/browser-settings.XXXXXX)" || die "cannot create settings snapshot"
-    node /usr/local/lib/cdp-gateway/src/settings-startup.mjs "${SETTINGS_FILE}" > "${snapshot}" \
-        || die "cannot load browser settings"
+    # /tmp survives `docker restart`: a snapshot left behind by a failure
+    # here would stay for the life of the container.
+    if ! node /usr/local/lib/cdp-gateway/src/settings-startup.mjs "${SETTINGS_FILE}" > "${snapshot}"; then
+        rm -f "${snapshot}"
+        die "cannot load browser settings"
+    fi
     while IFS= read -r -d '' assignment; do
         printf -v "${assignment%%=*}" '%s' "${assignment#*=}"
     done < "${snapshot}"

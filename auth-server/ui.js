@@ -10,6 +10,9 @@
 // root    where its dialogs go: document.body, or the panel's shadow root
 // onError shows an error (null clears it)
 // and AgenteneAuth.setLang('en-US' | 'zh-CN') whenever the page's language changes.
+// AgenteneAuth.errorText({error, code}) is an API error reply's text in the
+// set language (the English text when the code has no translation); the
+// account page (page.html) loads this file for it too.
 // The rows use the page's .setting / .setting-hint / button styles; the
 // dialogs bring their own, on the page's color variables.
 (() => {
@@ -96,22 +99,36 @@
     return typeof s === 'function' ? s(...args) : s;
   }
 
-  // the auth service's error messages, in Chinese (prefix match)
-  const ZH_ERRORS = [
-    ['wrong user name or password', '用户名或密码错误'],
-    ['the current password is wrong', '当前密码错误'],
-    ['too many failed attempts', '失败次数过多，请稍后再试'],
-    ['the password must be 4 to 32 characters long', '密码长度须为 4–32 个字符'],
-    ['the user name is empty', '用户名不能为空'],
-    ['the user name is longer than 32 characters', '用户名最多 32 个字符'],
-    ['the user name may not contain', '用户名不能包含空格、冒号或控制字符'],
-    ['the API key needs at least 8 characters', 'API Key 至少需要 8 个字符'],
-    ['the API key may only contain', 'API Key 只能包含可见 ASCII 字符（不含空格）'],
-    ['already set up', '已经设置过了，请刷新页面'],
-    ['the current API key is wrong', '当前 API Key 错误'],
-    ['sign in first', '请先登录'],
-  ];
-  const localize = (msg) => (lang === 'zh' ? ZH_ERRORS.find(([en]) => String(msg).startsWith(en))?.[1] : null) || msg;
+  // The auth service's error messages, in Chinese, by the stable code the
+  // API sends with each (server.mjs, store.mjs: PROBLEMS). A code that is
+  // not here shows the English text the reply came with. The account page
+  // (page.html) reads the same table: errorText.
+  const ZH_ERRORS = {
+    wrongCredentials: '用户名或密码错误',
+    currentPasswordWrong: '当前密码错误',
+    currentApiKeyWrong: '当前 API Key 错误',
+    setupCodeWrong: '设置码错误（见容器日志）',
+    tooManyAttempts: '失败次数过多，请稍后再试',
+    signInFirst: '请先登录',
+    usernameEmpty: '用户名不能为空',
+    usernameCharacters: '用户名不能包含空格、冒号或控制字符',
+    usernameTooLong: '用户名最多 32 个字符',
+    passwordLength: '密码长度须为 4–32 个字符',
+    apiKeyMissing: '缺少 API Key 字段：填写新的 Key，或填空字符串以移除当前的 Key',
+    apiKeyString: 'API Key 必须是字符串',
+    apiKeyTooShort: 'API Key 至少需要 8 个字符',
+    apiKeyTooLong: 'API Key 不能超过 512 个字符',
+    apiKeyCharacters: 'API Key 只能包含可见 ASCII 字符（不含空格）',
+    alreadySetUp: '已经设置过了，请刷新页面',
+    loginChanged: '登录配置已更改，请刷新页面',
+    internal: '服务内部错误，请查看容器日志',
+  };
+  // The text of an API error reply ({error, code}) in the page's language.
+  // (typeof: an inherited property name is no entry.)
+  const errorText = ({ code, error } = {}) => {
+    const zh = ZH_ERRORS[code];
+    return (lang === 'zh' && typeof zh === 'string' ? zh : undefined) || error;
+  };
 
   async function call(method, name, body) {
     const res = await fetch(`${BASE}api/${name}`, {
@@ -122,7 +139,7 @@
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(localize(data.error || `HTTP ${res.status}`));
+    if (!res.ok) throw new Error(errorText(data) || `HTTP ${res.status}`);
     return data;
   }
 
@@ -352,5 +369,5 @@
     render();
   }
 
-  window.AgenteneAuth = { mount, setLang, refresh };
+  window.AgenteneAuth = { mount, setLang, refresh, errorText };
 })();

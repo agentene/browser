@@ -17,6 +17,11 @@ import { createShutdown } from './shutdown.mjs';
 import { closeSettings } from './settings.mjs';
 import { log } from './util.mjs';
 
+// How long an orderly shutdown after an uncaught exception may take before
+// the process is made to exit regardless (the browsers' own stop budgets
+// add up to about 16 s).
+const CRASH_EXIT_MS = 30_000;
+
 export async function startGateway() {
   if (BROWSER_ENABLED && !CHROME_BIN) throw new Error('CHROME_BIN is not set');
   if (BROWSER_ENABLED) {
@@ -59,4 +64,35 @@ export async function startGateway() {
 
   process.on('SIGTERM', () => closeSettings().then(() => shutdown('SIGTERM')));
   process.on('SIGINT', () => closeSettings().then(() => shutdown('SIGINT')));
+
+  // After an uncaught exception the process is in an unknown state: the
+  // browsers are closed the orderly way, then it exits non-zero whatever the
+  // cleanup achieved. Swallowed, it would keep running broken; exited
+  // non-zero, PID 1 takes the container down and restart: always brings it
+  // back. The watchdog makes the exit certain even if the shutdown hangs.
+  const crash = (reason) => {
+    process.exitCode = 1;
+    const watchdog = setTimeout(() => {
+      log(`${reason}: the orderly shutdown did not finish within ${CRASH_EXIT_MS / 1000}s; exiting`);
+      process.exit(1);
+    }, CRASH_EXIT_MS);
+    shutdown(reason, { crash: true }).then(
+      () => clearTimeout(watchdog),
+      (err) => {
+        log(`${reason}: the orderly shutdown failed: ${err?.message ?? err}; exiting`);
+        process.exit(1);
+      },
+    );
+  };
+
+  // Registered once startup succeeded: until then a rejection is a startup
+  // failure, and the process exits on it at once.
+  // A rejected promise nobody awaited is a bug to find in the log. Node's
+  // default would exit on it — PID 1 with it, and every browser SIGKILLed
+  // by the container's restart — for what need not cost more than a line.
+  process.on('unhandledRejection', (err) => log(`unhandled rejection: ${err?.stack ?? err}`));
+  process.on('uncaughtException', (err) => {
+    log(`uncaught exception: ${err?.stack ?? err}`);
+    crash('uncaught exception');
+  });
 }

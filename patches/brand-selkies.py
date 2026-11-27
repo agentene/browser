@@ -7,6 +7,20 @@ from pathlib import Path
 
 from PIL import Image
 
+
+def fail(message):
+    sys.exit(f"brand-selkies: {message} — adapt patches/brand-selkies.py to this Selkies release")
+
+
+def replace_once(text, old, new, what):
+    """Replace the one place the upstream client has `old`; a release that
+    moved or reworded it fails the image build instead of shipping unbranded."""
+    count = text.count(old)
+    if count != 1:
+        fail(f"Selkies' index.html has {count} occurrences of {what} ({old!r}), expected 1")
+    return text.replace(old, new)
+
+
 web = files("selkies.selkies_web")
 logo = Path(sys.argv[1])
 png = logo.read_bytes()
@@ -18,14 +32,16 @@ with Image.open(logo) as image:
 # Give browsers that cached the upstream icons a fresh URL when the artwork changes.
 version = hashlib.sha256(png).hexdigest()[:12]
 index = web / "index.html"
-html = index.read_text().replace("<title>Selkies</title>", "<title>Browser</title>")
+html = replace_once(index.read_text(), "<title>Selkies</title>", "<title>Browser</title>", "the tab title")
 chinese_manifest = "assets/manifest.zh-CN.json"
-html = html.replace('rel="manifest"', f'rel="manifest" data-zh-href="{chinese_manifest}"')
+html = replace_once(html, 'rel="manifest"', f'rel="manifest" data-zh-href="{chinese_manifest}"', "the manifest link")
 for name in ("icon.png", "icon-512.png"):
-    html = html.replace(f'href="{name}"', f'href="{name}?v={version}"')
+    html = replace_once(html, f'href="{name}"', f'href="{name}?v={version}"', f"the {name} link")
 index.write_text(html)
 
 manifest = json.loads((web / "manifest.json").read_text())
+if not isinstance(manifest.get("icons"), list) or not manifest["icons"]:
+    fail("Selkies' manifest.json lists no icons")
 # Extra desktop resources belong under assets/ so nested console prefixes stay usable.
 for filename, base, lang, title in (("manifest.json", "", "en-US", "Browser"),
                                     (chinese_manifest, "../", "zh-CN", "浏览器")):

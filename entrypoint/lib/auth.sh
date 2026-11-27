@@ -41,6 +41,6 @@ auth_start() {
         AUTH_SETUP_CODE="${setup_code}" ENABLE_AUTH="${ENABLE_AUTH}" ENABLE_CDP="${ENABLE_CDP}" \
         "${DROP[@]}" node /usr/local/lib/auth-server/server.mjs
     # nginx answers 500 to every protected request until the service is up
-    wait_until 50 0.1 curl -sf -o /dev/null --unix-socket "${AUTH_SOCKET}" http://auth/api/state \
+    wait_within 5 0.1 curl -sf --max-time 2 -o /dev/null --unix-socket "${AUTH_SOCKET}" http://auth/api/state \
         || die "the auth service did not come up on ${AUTH_SOCKET} (see /tmp/auth-server.log)"
 }

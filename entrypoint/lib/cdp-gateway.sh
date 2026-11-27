@@ -31,7 +31,8 @@ cdp_gateway_start() {
         chromium_mode_flags
         flags_file=/tmp/cdp-gateway-chromium-flags
         printf '%s\0' "${CHROMIUM_COMMON_FLAGS[@]}" "${MODE_FLAGS[@]}" \
-            "${CHROMIUM_TAIL_FLAGS[@]}" >"${flags_file}"
+            "${CHROMIUM_TAIL_FLAGS[@]}" >"${flags_file}" \
+            || die "cannot write the context browsers' flags to ${flags_file}"
 
     fi
 
@@ -57,7 +58,6 @@ cdp_gateway_start() {
         CDP_CONTEXTS_DIR="${CDP_CONTEXTS_DIR}" \
         CDP_GATEWAY_BROWSER_ENABLED="${ENABLE_CDP}" CDP_GATEWAY_DESKTOP_ENABLED=true \
         CDP_GATEWAY_STREAM_ENABLED="${ENABLE_SELKIES}" \
-        CDP_GATEWAY_GPU_DEVICE="${GPU_RENDER_NODE}" \
         DISPLAY_BACKEND="${DISPLAY_BACKEND}" \
         CDP_GATEWAY_FLAGS_FILE="${flags_file}" \
         CDP_GATEWAY_VIEWER_SOCKET="${viewer_socket}" \
@@ -72,10 +72,13 @@ cdp_gateway_start() {
     CDP_GATEWAY_PID="${SERVICE_PID}"
 
     [ "${ENABLE_CDP}" = "true" ] && STOP_HOOKS+=(cdp_gateway_close_browser)
-    wait_until 100 0.2 curl -fsS --unix-socket "${CONSOLE_SOCKET}" http://gateway/console/api/settings >/dev/null 2>&1 \
+    # Each probe is bounded (--max-time 2) and so is the wait (wait_within:
+    # 20s of wall clock): a service that listens but hangs neither holds the
+    # startup for good nor stretches its tries into minutes.
+    wait_within 20 0.2 curl -fsS --max-time 2 --unix-socket "${CONSOLE_SOCKET}" http://gateway/console/api/settings >/dev/null 2>&1 \
         || die "the settings service did not become ready"
     if [ "${ENABLE_CDP}" = "true" ]; then
-        wait_until 100 0.2 curl -fsS --unix-socket "${CDP_GATEWAY_SOCKET}" http://gateway/json/list >/dev/null 2>&1 \
+        wait_within 20 0.2 curl -fsS --max-time 2 --unix-socket "${CDP_GATEWAY_SOCKET}" http://gateway/json/list >/dev/null 2>&1 \
             || die "the CDP service did not become ready"
     fi
 
@@ -86,12 +89,14 @@ cdp_gateway_start() {
 # holds in memory reach the profile (main-browser.mjs: a SIGTERM drops them).
 # The gateway would close it on its own SIGTERM as well, but the supervisor
 # may SIGKILL it before it finished; the console's Stop returns once the
-# browser has exited. Bounded well inside docker stop's 10s.
+# browser has exited. Fits inside docker stop's default 10s together with
+# the up to 2s supervisor_cleanup allows before its SIGKILL: 8s + 2s was
+# exactly that budget, with nothing left for the signals and the exit.
 cdp_gateway_close_browser() {
     # A console restart already closed the browsers before the gateway
     # exited. There is no socket to ask in that case (or after a crash).
     kill -0 "${CDP_GATEWAY_PID}" 2>/dev/null || return 0
-    timeout 8 curl -fsS -o /dev/null -X POST -H 'X-CDP-Console: 1' \
+    timeout 5 curl -fsS -o /dev/null -X POST -H 'X-CDP-Console: 1' \
         --unix-socket "${CONSOLE_SOCKET}" http://gateway/console/api/main/stop \
         || log "WARNING: the main browser did not close in time; stopping it with a signal (recent cookies may be lost)"
 }
