@@ -47,12 +47,12 @@ services:
         # Selkies upstream release; its wheels (and the pixelflux/pcmflux
         # dependency wheels) are fetched from the GitHub releases
         SELKIES_VERSION: "${SELKIES_VERSION:-2.2.1}"
-        # The Dockerfile verifies those release artifacts by sha256 (its
-        # *_SHA256 build args), so another SELKIES_VERSION builds only
-        # together with the matching hashes. They are not forwarded from
-        # .env, so pass all of them on the command line:
+        # The Dockerfile verifies the release wheels by sha256 (its *_SHA256
+        # build args), so another SELKIES_VERSION builds only together with the
+        # matching wheel hash. They are not forwarded from .env, so pass them on
+        # the command line:
         #   docker compose build --build-arg SELKIES_VERSION=<version> \
-        #     --build-arg SELKIES_SRC_SHA256=<sha256> --build-arg SELKIES_WHEEL_SHA256=<sha256>
+        #     --build-arg SELKIES_WHEEL_SHA256=<sha256>
         # (a SELKIES_VERSION in .env alone stops the build on that check)
       # TZ is not a build arg on purpose. It is a runtime setting: a TZ in
       # .env reaches the container through env_file below and overrides the

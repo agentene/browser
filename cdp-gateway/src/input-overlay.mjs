@@ -296,6 +296,7 @@ class Target {
     this.pageAsking = null; // the page's own answer being fetched, before a text
     this.toolbar = null; // its window's chrome above the viewport, last measured (DIP)
     this.frameId = null; // its main frame's devtools id (asked again once a navigation replaced it)
+    this.worldId = null; // cached executionContextId of our isolated world (cleared when the document navigates)
     this.emulated = false; // the gateway saw the command that emulates its viewport
     this.queue = [];
     this.draining = false;
@@ -421,15 +422,18 @@ function onInput(pipe, name, { conn, targetId, msg }) {
   for (const item of items) enqueue(t, { ...item, c, conn, name });
 }
 
-// A target's input is handled in order, one at a time (text waits for the
-// page's answer); a move queued behind another of the same connection
-// replaces it. Text never joins: every text asks the field it went into,
-// so text typed into a password field cannot be shown because a later text
-// went into another one.
+// A target's input is handled in order, one at a time (text in text mode
+// waits for the page's answer); a move queued behind another of the same
+// connection replaces it. In keys mode, consecutive text joins (only the
+// character count is shown, never the text itself). In text mode, text never
+// joins: every text asks the field it went into, so text typed into a
+// password field cannot be shown because a later text went into another one.
 function enqueue(t, item) {
   const last = t.queue.at(-1);
   if (last && last.conn === item.conn && last.kind === item.kind && item.kind === 'move') {
     t.queue[t.queue.length - 1] = item;
+  } else if (last && last.conn === item.conn && last.kind === 'text' && item.kind === 'text' && INPUT_OVERLAY !== 'text') {
+    last.text += item.text;
   } else {
     t.queue.push(item);
   }
@@ -456,8 +460,10 @@ async function handle(t, item) {
   const epoch = modeEpoch;
   const emit = (op) => { if (epoch === modeEpoch) push(op); };
   if (item.kind === 'key' || item.kind === 'text') {
-    // text asks the page what is focused now (factsOf)
-    const facts = await factsOf(t, item.kind === 'text');
+    // In text mode, ask the page what is focused now (factsOf) so scripted
+    // focus moves into a password field never reuse an earlier non-sensitive
+    // answer. In keys mode, sensitive is unused — the 1 s cache suffices.
+    const facts = await factsOf(t, item.kind === 'text' && INPUT_OVERLAY === 'text');
     const away = await hiddenBecause(t, item.name, facts);
     let op;
     if (item.kind === 'key') op = { t: 'key', c: item.c, b: item.name, combo: item.combo };
@@ -571,17 +577,32 @@ async function ownSession(t) {
     return await t.session;
   } catch {
     t.session = null;
+    t.frameId = null;
+    t.worldId = null;
     return null;
   }
 }
 
-// The page's own answer (PAGE_FACTS), in a world of its own, or null when it
-// gives none. The world is created for the asking: it ends with the page's
-// document, and a client may have navigated since the last one — which may
-// also have replaced the frame, so that is asked again then.
+// Whether a pipe.call error means the page timed out or the browser exited
+// (retrying immediately would only double the timeout or hit a closed pipe).
+const isTimeoutOrGone = (err) => /timed out after|the browser is gone/.test(err?.message || '');
+
+// The page's own answer (PAGE_FACTS), in a cached isolated world of its own,
+// or null when it gives none. The world ends with its document: on a
+// navigation the cached context id fails and a fresh world is created
+// (re-asking the main frame id if that changed too).
 async function askPage(t, again = true) {
   const sessionId = await ownSession(t);
   if (sessionId === null) return null;
+  if (t.worldId !== null) {
+    const r = await t.pipe.call('Runtime.evaluate', { expression: PAGE_FACTS, returnByValue: true, silent: true, contextId: t.worldId }, { sessionId, timeout: FACTS_MS })
+      .catch((err) => err);
+    if (!(r instanceof Error)) {
+      return r?.result?.value && typeof r.result.value === 'object' ? r.result.value : null;
+    }
+    if (isTimeoutOrGone(r)) return null;
+    t.worldId = null;
+  }
   if (!t.frameId) {
     t.frameId = await t.pipe.call('Page.getFrameTree', {}, { sessionId, timeout: FACTS_MS }).then((r) => r.frameTree?.frame?.id ?? null, () => null);
     if (!t.frameId) return null;
@@ -589,14 +610,19 @@ async function askPage(t, again = true) {
   const world = await t.pipe.call('Page.createIsolatedWorld', { frameId: t.frameId, worldName: 'cdp_input_overlay' }, { sessionId, timeout: FACTS_MS })
     .catch((err) => err);
   if (world instanceof Error) {
-    if (!again) return null;
+    if (!again || isTimeoutOrGone(world)) return null;
     t.frameId = null;
     return askPage(t, false);
   }
   const { executionContextId } = world;
   if (!Number.isInteger(executionContextId)) return null;
+  t.worldId = executionContextId;
   const r = await t.pipe.call('Runtime.evaluate', { expression: PAGE_FACTS, returnByValue: true, silent: true, contextId: executionContextId }, { sessionId, timeout: FACTS_MS })
-    .catch(() => null);
+    .catch((err) => err);
+  if (r instanceof Error) {
+    t.worldId = null;
+    return null;
+  }
   return r?.result?.value && typeof r.result.value === 'object' ? r.result.value : null;
 }
 

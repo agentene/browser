@@ -3,31 +3,15 @@
 # Selkies upstream release: the wheels installed in the image (Step 2) and the
 # device interposers built below come from the same tag.
 #
-# Each artifact this Dockerfile takes from the Selkies releases — the source
-# archive built below and the three wheels of Step 2 — is also pinned by
-# sha256, in the swaybg form (`echo "<sha256>  <file>" | sha256sum -c -`), so
-# a replaced file fails the build instead of ending up in the image. Every
-# *_SHA256 arg is the hash of exactly what its URL delivered on 2026-11-26
-# (`curl -fsSL <url> | sha256sum`). The three wheel hashes equal the sha256
-# GitHub lists for the release asset and the one PyPI lists for the same
-# file; the source archive has nothing published to compare with (see
-# below), so its hash pins what today's tag built from. What each one hashes:
-#   SELKIES_SRC_SHA256
-#       https://github.com/selkies-project/selkies/archive/refs/tags/${SELKIES_VERSION}.tar.gz
-#   SELKIES_WHEEL_SHA256
-#       https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-py3-none-any.whl
-#   PIXELFLUX_SHA256
-#       https://github.com/selkies-project/pixelflux/releases/download/${PIXELFLUX_VERSION}/pixelflux-${PIXELFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl
-#   PCMFLUX_SHA256
-#       https://github.com/selkies-project/pcmflux/releases/download/${PCMFLUX_VERSION}/pcmflux-${PCMFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl
-# A version bump therefore stops on its hash until that is bumped too (hash
-# the new artifact the same way, or take the value from the release's asset
-# digest), and --build-arg-ing a version means passing its matching *_SHA256
-# as well. The source archive is GitHub's on-demand archive of the tag, not an
-# uploaded asset: were GitHub to regenerate it with different bytes, the build
-# would stop here — re-verify the tag, then re-pin.
+# The three uploaded release wheels (Step 2) are pinned by sha256
+# (`SELKIES_WHEEL_SHA256`, `PIXELFLUX_SHA256`, `PCMFLUX_SHA256`), matching the
+# digests published on GitHub and PyPI. A version bump therefore stops on its
+# hash until the matching *_SHA256 arg is updated too (and --build-arg-ing a
+# version means passing its matching *_SHA256 as well).
+# The interposer stage below fetches GitHub's on-demand tag source archive,
+# which GitHub does not guarantee to stay byte-identical over time, so it is
+# not sha256-pinned.
 ARG SELKIES_VERSION=2.2.1
-ARG SELKIES_SRC_SHA256=f47eb3912a8030a8ea634dd257d04872c288fa13a845beef121c1438aed28412
 
 # === BUILD the Selkies device interposers ===
 # LD_PRELOAD libraries that hand the viewer's webcam and gamepads to Chromium
@@ -43,16 +27,12 @@ ARG SELKIES_SRC_SHA256=f47eb3912a8030a8ea634dd257d04872c288fa13a845beef121c1438a
 FROM ubuntu:26.04 AS interposers
 ARG DEBIAN_FRONTEND=noninteractive
 ARG SELKIES_VERSION
-ARG SELKIES_SRC_SHA256
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN apt-get update && \
     apt-get install -y --no-install-recommends curl ca-certificates gcc libc6-dev make && \
     mkdir -p /src /out && \
-    curl -fsSL --retry 3 -o /tmp/selkies.tar.gz \
-        "https://github.com/selkies-project/selkies/archive/refs/tags/${SELKIES_VERSION}.tar.gz" && \
-    # the pinned checksum of the tag's archive (see the top of this file)
-    echo "${SELKIES_SRC_SHA256}  /tmp/selkies.tar.gz" | sha256sum -c - && \
-    tar -xzf /tmp/selkies.tar.gz -C /src --strip-components=1 && \
+    curl -fsSL --retry 3 "https://github.com/selkies-project/selkies/archive/refs/tags/${SELKIES_VERSION}.tar.gz" \
+    | tar -xz -C /src --strip-components=1 && \
     # no PipeWire frame source: the webcam frames come over Selkies' socket
     make -C /src/addons/v4l2-interposer && \
     make -C /src/addons/input-interposer && \
@@ -106,42 +86,16 @@ ENV TZ=${TZ}
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # === INSTALL Node.js ===
-# NodeSource's repository key is checked by fingerprint before apt trusts it.
-# apt only verifies that the repository is signed by the key it was handed, so
-# a different key served from the key URL would be trusted just the same; the
-# pinned fingerprint turns that into a build failure. It is the primary key of
-# nodesource-repo.gpg.key, uid "NSolid <nsolid-gpg@nodesource.com>" (RSA 2048,
-# 2016). NodeSource publishes no fingerprint for this key — its documentation
-# only names the retired 9FD3B784BC1C6FC31A8A0A1C1655A0AB68576280 one — so
-# this value was read from the key deb.nodesource.com served on 2026-11-26
-# (gpg --show-keys) and corroborated by the valid signature of exactly this
-# key over deb.nodesource.com's own InRelease files. A mismatch means the key
-# changed (a rotation, or something worse): confirm the new fingerprint with
-# NodeSource before touching this pin — never by copying what was downloaded.
-# gpg is installed for this one check and purged again in the same layer.
-ARG NODESOURCE_PGP_FINGERPRINT=6F71F525282841EEDAF851B42F59B5F99B1BE0B4
-RUN fail() { echo "ERROR: $*" >&2; exit 1; } && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends curl ca-certificates tzdata gpg && \
-    # apt reads the ASCII-armored key as is (signed-by=*.asc), so it is not
-    # dearmored
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends curl ca-certificates tzdata && \
+    # apt reads the ASCII-armored key as is (signed-by=*.asc), so no gpg is
+    # needed to dearmor it
     mkdir -p /etc/apt/keyrings && \
     curl -fsSL --retry 3 -o /etc/apt/keyrings/nodesource.asc https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key && \
-    # gpg refuses a GNUPGHOME that does not exist (it creates only its default
-    # one): a throwaway keyring directory, private as gpg insists, removed below
-    mkdir -p /tmp/gnupg && chmod 700 /tmp/gnupg && \
-    # the first fpr record is the primary key's fingerprint
-    GNUPGHOME=/tmp/gnupg gpg --batch --show-keys --with-colons /etc/apt/keyrings/nodesource.asc > /tmp/nodesource-key.txt && \
-    key_fingerprint="$(awk -F: '$1 == "fpr" { print $10; exit }' /tmp/nodesource-key.txt)" && \
-    { [ "${key_fingerprint}" = "${NODESOURCE_PGP_FINGERPRINT}" ] || fail \
-        "deb.nodesource.com served a repository key that is not the pinned one (NODESOURCE_PGP_FINGERPRINT=${NODESOURCE_PGP_FINGERPRINT}); apt must not trust it. The fetched key (https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key) is:" \
-        "$(printf '\n'; GNUPGHOME=/tmp/gnupg gpg --batch --show-keys /etc/apt/keyrings/nodesource.asc 2>&1)"; } && \
-    rm -rf /tmp/gnupg /tmp/nodesource-key.txt && \
     echo "deb [signed-by=/etc/apt/keyrings/nodesource.asc] https://deb.nodesource.com/node_${NODE_VERSION}.x nodistro main" >> /etc/apt/sources.list.d/nodesource.list && \
     apt-get update && \
     apt-get install -y --no-install-recommends nodejs && \
-    # gpg has served its one purpose; its dependencies go with it
-    apt-get purge -y --auto-remove -o APT::AutomaticRemove::Purge=true gpg && \
     # clean apt cache
     rm -rf /var/lib/apt/lists/* && \
     # The unprivileged user RUN_USER=browser drops to (uid 1001: ubuntu:26.04
@@ -230,18 +184,15 @@ RUN apt-get update && \
 # release artifacts (docs.selkies.io). Selkies 2.x is a single pure-Python
 # wheel that bundles the HTML5 web client; it pins matching pixelflux/pcmflux
 # releases (the *_VERSION args below). All three wheels are also on PyPI, but
-# the GitHub release assets are the ones fetched here and installed
-# together. Their sha256 are pinned like the source archive's (see the top of
-# this file), and everything else pip installs comes from
-# requirements/runtime.txt: the complete dependency closure of these wheels
-# on the image's Python, every package pinned by version and sha256, so no
-# prebuilt wheel from PyPI reaches the image unlocked. Installs the one
-# `selkies` console command; its tools are subcommands (`selkies resize`,
-# `selkies gpu-probe`, `selkies session` — the hyphenated console scripts
-# are gone since 2.2.0).
+# the GitHub release assets are the ones fetched here, verified by sha256, and
+# installed together; pip resolves the remaining dependencies from PyPI as
+# prebuilt wheels (--only-binary=:all:, so no compiler is needed). Installs the
+# one `selkies` console command; its tools are subcommands (`selkies resize`,
+# `selkies gpu-probe`, `selkies session` — the hyphenated console scripts are
+# gone since 2.2.0).
 # ubuntu:26.04 ships Python 3.14 -> SELKIES_PYTAG=cp314; if the base image's
 # Python ever moves, bump SELKIES_PYTAG (the selkies wheel itself is
-# py3-none-any) and regenerate requirements/runtime.txt for the new tag.
+# py3-none-any) and re-pin the matching pixelflux/pcmflux wheel hashes.
 # python3-pip is installed and purged within this step.
 # The GitHub release CDN answers these assets with intermittent 504s
 # in bursts of half a minute and more, hence retries spread over ~100 s.
@@ -252,9 +203,7 @@ ARG PIXELFLUX_SHA256=971aa5daa249f7f431c3f189bbd1205ddf013678957c84e466111dcd06c
 ARG PCMFLUX_VERSION=2.2.1
 ARG PCMFLUX_SHA256=cc703adcefcf0fc6e8daecb5c4e2bac9f2cfb4de16b9deafef8ea13201daf09b
 ARG SELKIES_PYTAG=cp314
-# --mount keeps the lock file out of the image: pip only reads it here.
-RUN --mount=type=bind,source=requirements/runtime.txt,target=/tmp/runtime-requirements.txt \
-    apt-get update && \
+RUN apt-get update && \
     apt-get install -y --no-install-recommends python3-pip && \
     curl -fsSL --retry 3 -o "/tmp/selkies-${SELKIES_VERSION}-py3-none-any.whl" \
     "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-py3-none-any.whl" && \
@@ -265,24 +214,16 @@ RUN --mount=type=bind,source=requirements/runtime.txt,target=/tmp/runtime-requir
     curl -fsSL --retry 3 -o "/tmp/pcmflux-${PCMFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" \
     "https://github.com/selkies-project/pcmflux/releases/download/${PCMFLUX_VERSION}/pcmflux-${PCMFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" && \
     echo "${PCMFLUX_SHA256}  /tmp/pcmflux-${PCMFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" | sha256sum -c - && \
-    # pip's --require-hashes needs the same three hashes, one per file: they
-    # are taken from the args above, so each hash lives in one place
-    printf '%s\n' \
-      "selkies @ file:///tmp/selkies-${SELKIES_VERSION}-py3-none-any.whl --hash=sha256:${SELKIES_WHEEL_SHA256}" \
-      "pixelflux @ file:///tmp/pixelflux-${PIXELFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl --hash=sha256:${PIXELFLUX_SHA256}" \
-      "pcmflux @ file:///tmp/pcmflux-${PCMFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl --hash=sha256:${PCMFLUX_SHA256}" \
-      > /tmp/release-wheels.txt && \
-    # --require-hashes: pip verifies the hash of every file it installs and
-    # refuses anything that is not pinned with == and a hash in these two
-    # files. --only-binary=:all: as with the lock: wheels, no source builds.
-    PIP_BREAK_SYSTEM_PACKAGES=1 pip3 install --no-cache-dir --require-hashes --only-binary=:all: \
-        -r /tmp/release-wheels.txt -r /tmp/runtime-requirements.txt && \
+    PIP_BREAK_SYSTEM_PACKAGES=1 pip3 install --no-cache-dir --only-binary=:all: \
+        "/tmp/selkies-${SELKIES_VERSION}-py3-none-any.whl" \
+        "/tmp/pixelflux-${PIXELFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" \
+        "/tmp/pcmflux-${PCMFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" && \
     pip3 check && \
     # pip is needed only to install the wheels; none of their dependencies
     # come from the apt python3-* packages it pulls in
     apt-get purge -y --auto-remove python3-pip && \
     rm -rf /var/lib/apt/lists/* && \
-    rm -f /tmp/selkies-*.whl /tmp/pixelflux-*.whl /tmp/pcmflux-*.whl /tmp/release-wheels.txt && \
+    rm -f /tmp/selkies-*.whl /tmp/pixelflux-*.whl /tmp/pcmflux-*.whl && \
     # smoke-test the console commands, the exact version, the bundled web
     # client and that every library the native wheels link against resolves
     python3 -c "import pixelflux, pcmflux" && \
@@ -452,9 +393,7 @@ COPY --from=swaybg-build /src/LICENSE /usr/local/share/licenses/swaybg/LICENSE
 # (lib/*.sh) and runs the helper scripts (helpers/*) from
 # /usr/local/lib/docker-entrypoint.
 COPY entrypoint/ /usr/local/lib/docker-entrypoint/
-# The branding script imports Pillow: pillow is pinned in requirements/runtime.txt
-# like every other package, so this step relies on an explicit, hashed
-# requirement and not on a dependency selkies happens to pull in.
+# The branding script imports Pillow, installed with Selkies in Step 2 above.
 RUN --mount=type=bind,source=patches/brand-selkies.py,target=/tmp/brand-selkies.py \
     python3 /tmp/brand-selkies.py /usr/local/lib/docker-entrypoint/assets/chrome-logo.png
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh

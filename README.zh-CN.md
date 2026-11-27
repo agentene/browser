@@ -351,20 +351,16 @@ Web 登录作用于桌面和控制台的 Web 监听端口。`PORT_FORWARDS` 转�
 | --- | --- | --- |
 | `CHROME_VERSION` | `158.0.8127.107` | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) 版本(默认钉 Stable 通道;CfT known-good 列表中的任意版本均可) |
 | `NODE_VERSION` | `26` | Node.js 主版本(由 [`update-chrome-node.mjs`](#版本联动脚本) 保持同步) |
-| `SELKIES_VERSION` | `2.2.1` | Selkies 上游 release;其 wheel 及 pixelflux/pcmflux 依赖 wheel 从 GitHub release 下载,摄像头/手柄 interposer 由同一 tag 的源码编译(见 [`Dockerfile`](Dockerfile))。换版本时必须同时给出匹配的 `*_SHA256` 参数，否则构建会卡在哈希校验上。Compose 只转发这一个参数、不转发哈希 —— 请用 `docker compose build --build-arg …` 一并传入(见 [`compose.yaml`](compose.yaml) 中的注释) |
-| `SELKIES_SRC_SHA256` | *(见 [`Dockerfile`](Dockerfile))* | `SELKIES_VERSION` 的 Selkies 源码包(用于编译 interposer)的 sha256。首次使用时记录：钉住当天该 URL 实际返回内容的哈希 —— GitHub 按需生成的源码包没有可对照的公开摘要 |
+| `SELKIES_VERSION` | `2.2.1` | Selkies 上游 release;其 wheel 及 pixelflux/pcmflux 依赖 wheel 从 GitHub release 下载,摄像头/手柄 interposer 由同一 tag 的源码编译(见 [`Dockerfile`](Dockerfile))。换版本时必须同时给出匹配的 wheel `*_SHA256` 参数，否则构建会卡在哈希校验上。Compose 只转发这一个参数、不转发哈希 —— 请用 `docker compose build --build-arg …` 一并传入(见 [`compose.yaml`](compose.yaml) 中的注释) |
 | `SELKIES_WHEEL_SHA256` | *(见 [`Dockerfile`](Dockerfile))* | `selkies` release wheel 的 sha256 |
 | `PIXELFLUX_VERSION`、`PCMFLUX_VERSION` | *(见 [`Dockerfile`](Dockerfile))* | 与 `SELKIES_VERSION` 配套的 `pixelflux` / `pcmflux` 版本(即其 release 所钉的版本);二者的 wheel 从 GitHub release 下载 |
 | `PIXELFLUX_SHA256`、`PCMFLUX_SHA256` | *(见 [`Dockerfile`](Dockerfile))* | 上述两个 release wheel 的 sha256 |
 | `SELKIES_PYTAG` | *(见 [`Dockerfile`](Dockerfile))* | 下载 `pixelflux`/`pcmflux` wheel 所用的 Python 标签：跟随基础镜像的 Python，只有更换基础镜像时才会变 |
-| `NODESOURCE_PGP_FINGERPRINT` | *(见 [`Dockerfile`](Dockerfile))* | NodeSource 软件源签名密钥的指纹，apt 信任该源之前先校验 —— 密钥不符则构建失败。首次使用时记录：取自钉住当天 NodeSource 实际提供的密钥，因为 NodeSource 没有公布这把密钥的指纹。更换前请先向 NodeSource 核实新指纹 |
 | `TZ` | `UTC` | 容器时区,以 `ENV TZ` 暴露(运行时可覆盖;Compose 不把它作为构建参数转发 —— `.env` 里的 `TZ` 在下次启动时生效，无需重新构建) |
 
 ```bash
 docker compose build --build-arg CHROME_VERSION=<version>
 ```
-
-Selkies 的 wheel 由 `pip --require-hashes` 连同完整的依赖锁文件 [`requirements/runtime.txt`](requirements/runtime.txt) 一起安装：每个包都按版本和 sha256 钉住，没有任何未加锁的内容进入镜像。上面任一版本变动后都要重新生成它 —— 步骤见该文件的头注释。
 
 ### 环境变量
 
@@ -611,15 +607,14 @@ COMPOSE_FILE=compose.yaml:compose.host.yaml
 docker compose build            # 或:docker build -t agentene/browser .
 ```
 
-[`Dockerfile`](Dockerfile) 共三个 stage。两个小的构建 stage 编译没有现成软件包的东西：Selkies 设备 interposer(摄像头/手柄的 `LD_PRELOAD` 库，由 `SELKIES_VERSION` 的源码包编译)以及打过补丁的 `swaybg` 和 X11 背景 helper。最后一个 stage 是 `ubuntu:26.04` 运行镜像，每一层各管一件事：Node.js(`browser` 用户也在这一层创建)、nginx、桌面栈及 Selkies 的系统依赖(Xvfb、picom、labwc、PulseAudio、Mesa / VA-API / Vulkan 用户态)、Selkies release wheel 及其带哈希的 pip 锁文件、CDP 网关的 npm 依赖(按 lockfile `npm ci`)、Chrome for Testing 及其系统依赖和字体，最后是各服务的源码和监管脚本(`COPY` 层)。Chrome 直接从 Chrome for Testing 官方存储桶下载(不经过 Playwright);Selkies 及其 `pixelflux`/`pcmflux` 依赖从各自的 GitHub release 下载。
+[`Dockerfile`](Dockerfile) 共三个 stage。两个小的构建 stage 编译没有现成软件包的东西：Selkies 设备 interposer(摄像头/手柄的 `LD_PRELOAD` 库，由 `SELKIES_VERSION` 的源码包编译)以及打过补丁的 `swaybg` 和 X11 背景 helper。最后一个 stage 是 `ubuntu:26.04` 运行镜像，每一层各管一件事：Node.js(`browser` 用户也在这一层创建)、nginx、桌面栈及 Selkies 的系统依赖(Xvfb、picom、labwc、PulseAudio、Mesa / VA-API / Vulkan 用户态)、经 sha256 校验的 Selkies release wheel(以 `pip --only-binary=:all:` 安装)、CDP 网关的 npm 依赖(按 lockfile `npm ci`)、Chrome for Testing 及其系统依赖和字体，最后是各服务的源码和监管脚本(`COPY` 层)。Chrome 直接从 Chrome for Testing 官方存储桶下载(不经过 Playwright);Selkies 及其 `pixelflux`/`pcmflux` 依赖从各自的 GitHub release 下载。
 
 Chrome 层刻意排在所有大层之后：`CHROME_VERSION` 是唯一每天都会变的钉版，升级时只重建这一层 —— Node、nginx、Selkies 和 npm 依赖都不动。
 
 各项下载分别用什么校验(构建参数见上面的表格):
 
-* Selkies 源码包和三个 Selkies release wheel 按 sha256 钉住(`*_SHA256`),pip 以 `--require-hashes` 把它们和带哈希的锁文件 [`requirements/runtime.txt`](requirements/runtime.txt) 一起安装。
-* NodeSource 软件源密钥先与 `NODESOURCE_PGP_FINGERPRINT` 核对，apt 才信任它。
-* 只有 `chrome.zip` 故意不钉 sha256：Chrome for Testing 不公布校验和，而且钉版每天都在变。作为替代，构建时检查压缩包自带的 CRC、`chrome --version` 输出的正好是 `CHROME_VERSION`，以及启动后的构建在 `/json/version` 里报告同一版本。
+* 三个 Selkies release wheel(`selkies`、`pixelflux`、`pcmflux`)与 `swaybg` 发布包按 sha256 钉住(`*_SHA256`),pip 仅安装预编译 wheel(`--only-binary=:all:`)。
+* `chrome.zip` 故意不钉 sha256：Chrome for Testing 不公布校验和，而且钉版每天都在变。作为替代，构建时检查压缩包自带的 CRC、`chrome --version` 输出的正好是 `CHROME_VERSION`，以及启动后的构建在 `/json/version` 里报告同一版本。
 
 `docker build --check .` 通过,无警告。
 
@@ -642,7 +637,7 @@ node update-chrome-node.mjs --node 22        # 强制指定 Node 主版本,而�
 
 关窗测试会检查隔离浏览器进程是否退出、配置目录是否保留。如果 `wlrctl` 在关闭 Wayland 窗口时收到 `SIGSEGV`，测试还会检查目标窗口是否已从合成器的窗口列表中消失。在桌面缩放测试前后，CI 都会通过 Selkies 的 Unix 套接字访问 `/browser/`，确认桌面仍可用。
 
-发布的镜像就是被测试过的镜像。在可能发布的运行里（推送到 `main`、推送 `v*` 标签、在 `main` 上手动运行），`verify` 把构建出的镜像以临时的 `verify-<run>-<attempt>-<sha>` 标签推到 GHCR，冒烟测试跑在按摘要（digest）拉取的同一个镜像上；随后 `publish` 只是把该摘要重新打上下面的发布标签 —— 绝不二次构建。pull request 和推送到 `dev` 的运行只加载镜像。
+`verify` 作业严格保持只读权限（`contents: read`）：仅在本地构建并加载镜像、跑完全部冒烟测试，并写入 BuildKit GitHub Actions 缓存。只有 `publish` 作业拥有 `packages: write`，直接复用该热缓存推送下面的发布标签，不在 GHCR 中残留临时验证标签。
 
 只有 `main` 会发布版本 —— `dev` 与特性分支只做测试。合入 `main` 的变更构成一次发布时(见下文),同一次 CI 运行会发布 `linux/amd64` 镜像(Dockerfile 只支持这一种架构);只有改了 `VERSION` 的发布才打 git 标签:
 
@@ -676,7 +671,7 @@ node update-chrome-node.mjs --node 22        # 强制指定 Node 主版本,而�
 2. 自动开启一个包含变更 diff 的 bump PR;
 3. `ci.yaml` 在该 PR 上运行(lint + 完整构建 + 冒烟测试);
 4. CI 全绿后 PR 以 squash 方式自动合并;
-5. 同一次运行中的 `publish` job 给被测试过的镜像重新打标签 → 以 `<X.Y.Z>-<chrome 版本>` 发布到 GHCR / Docker Hub(Chrome 升级不打 git 标签);
+5. 同一次运行中的 `publish` job 复用 `verify` 的热缓存发布镜像 → 以 `<X.Y.Z>-<chrome 版本>` 发布到 GHCR / Docker Hub(Chrome 升级不打 git 标签);
 6. `ci.yaml` 中的 `cleanup-update-branch` job 删除已合并的 `chore/chrome-update` 分支(若新一轮 bump 已复用该分支则保留);
 
 合入 main 的 `VERSION` 变更仍由 `release-tag` job 打成代码版本标签 `v<X.Y.Z>`(一次合并同时改了 `VERSION` 和 Chrome 版本时,以代码版本为准)。每个 git 标签只发布一次:标签已存在于另一个提交上时 job 跳过并给出警告 —— 要再次发布代码改动,请升级 `VERSION`。如果是某次发布运行的重跑(标签已指向本提交),则会再次触发发布，镜像不会被静默漏发。

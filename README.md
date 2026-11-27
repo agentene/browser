@@ -351,20 +351,16 @@ Deployment parameters use environment variables; runtime preferences use web Set
 | --- | --- | --- |
 | `CHROME_VERSION` | `158.0.8127.107` | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) version (Stable channel by default; any version in the CfT known-good list works) |
 | `NODE_VERSION` | `26` | Node.js major (kept in sync by [`update-chrome-node.mjs`](#keeping-versions-in-sync)) |
-| `SELKIES_VERSION` | `2.2.1` | Selkies upstream release; its wheels and the pixelflux/pcmflux dependency wheels are fetched from the GitHub releases, and the webcam/gamepad interposers are built from the same tag's source (see [`Dockerfile`](Dockerfile)). Another version builds only together with its matching `*_SHA256` args: the build stops on the hash otherwise. Compose forwards this one but not the hashes — pass all of them with `docker compose build --build-arg …` (see the comment in [`compose.yaml`](compose.yaml)) |
-| `SELKIES_SRC_SHA256` | *(see [`Dockerfile`](Dockerfile))* | sha256 of the Selkies source archive of `SELKIES_VERSION`, which the interposers are built from. Documented first-use: the hash of what the URL delivered the day it was pinned — GitHub's on-demand archive has no published digest to compare with |
+| `SELKIES_VERSION` | `2.2.1` | Selkies upstream release; its wheel and the pixelflux/pcmflux dependency wheels are fetched from the GitHub releases, and the webcam/gamepad interposers are built from the same tag's source (see [`Dockerfile`](Dockerfile)). Another version builds only together with its matching wheel `*_SHA256` arg: the build stops on the hash otherwise. Compose forwards this one but not the hashes — pass both with `docker compose build --build-arg …` (see the comment in [`compose.yaml`](compose.yaml)) |
 | `SELKIES_WHEEL_SHA256` | *(see [`Dockerfile`](Dockerfile))* | sha256 of the `selkies` release wheel |
 | `PIXELFLUX_VERSION`, `PCMFLUX_VERSION` | *(see [`Dockerfile`](Dockerfile))* | the `pixelflux` / `pcmflux` releases that match `SELKIES_VERSION` (the ones its release pins); their wheels are fetched from the GitHub releases |
 | `PIXELFLUX_SHA256`, `PCMFLUX_SHA256` | *(see [`Dockerfile`](Dockerfile))* | sha256 of those two release wheels |
 | `SELKIES_PYTAG` | *(see [`Dockerfile`](Dockerfile))* | Python tag the `pixelflux`/`pcmflux` wheels are fetched for: that of the base image's Python, so it moves only with a base-image bump |
-| `NODESOURCE_PGP_FINGERPRINT` | *(see [`Dockerfile`](Dockerfile))* | fingerprint of NodeSource's repository signing key, checked before apt trusts it — a different key fails the build. Documented first-use: read from the key NodeSource served the day it was pinned, since NodeSource publishes no fingerprint for it. Confirm a new one with NodeSource before changing it |
 | `TZ` | `UTC` | container timezone, exposed as `ENV TZ` (runtime-overridable; Compose does not forward it as a build arg — a `TZ` in `.env` applies at the next start, without a rebuild) |
 
 ```bash
 docker compose build --build-arg CHROME_VERSION=<version>
 ```
-
-The Selkies wheels are installed by `pip --require-hashes` together with the complete dependency lock [`requirements/runtime.txt`](requirements/runtime.txt): every package pinned by version and sha256, so nothing unlocked reaches the image. Regenerate it whenever one of the versions above moves — the procedure is in the file's header comment.
 
 ### Environment variables
 
@@ -612,15 +608,14 @@ What changes in this mode:
 docker compose build            # or: docker build -t agentene/browser .
 ```
 
-The [`Dockerfile`](Dockerfile) has three stages. Two small build stages compile what no package ships: the Selkies device interposers (the webcam/gamepad `LD_PRELOAD` libraries, built from the source archive of `SELKIES_VERSION`) and the patched `swaybg` together with the X11 background helper. The last stage is the `ubuntu:26.04` runtime image, one layer per concern: Node.js (the `browser` user is created here too), nginx, the desktop stack with Selkies' system dependencies (Xvfb, picom, labwc, PulseAudio, the Mesa / VA-API / Vulkan userland), the Selkies release wheels with their hashed pip lock, the CDP gateway's npm dependencies (`npm ci` from its lockfile), Chrome for Testing with its system dependencies and fonts, then the service sources and the supervisor (`COPY` layers). Chrome is downloaded straight from the official Chrome for Testing bucket (no Playwright involved); Selkies and its `pixelflux`/`pcmflux` dependencies come from their GitHub releases.
+The [`Dockerfile`](Dockerfile) has three stages. Two small build stages compile what no package ships: the Selkies device interposers (the webcam/gamepad `LD_PRELOAD` libraries, built from the source archive of `SELKIES_VERSION`) and the patched `swaybg` together with the X11 background helper. The last stage is the `ubuntu:26.04` runtime image, one layer per concern: Node.js (the `browser` user is created here too), nginx, the desktop stack with Selkies' system dependencies (Xvfb, picom, labwc, PulseAudio, the Mesa / VA-API / Vulkan userland), the sha256-verified Selkies release wheels (installed with `pip --only-binary=:all:`), the CDP gateway's npm dependencies (`npm ci` from its lockfile), Chrome for Testing with its system dependencies and fonts, then the service sources and the supervisor (`COPY` layers). Chrome is downloaded straight from the official Chrome for Testing bucket (no Playwright involved); Selkies and its `pixelflux`/`pcmflux` dependencies come from their GitHub releases.
 
 The Chrome layer sits last among the heavy ones on purpose: `CHROME_VERSION` is the one pin that moves daily, so a bump rebuilds that layer alone — not Node, nginx, Selkies or the npm dependencies.
 
 What each download is checked against (the build args are in the table above):
 
-* The Selkies source archive and the three Selkies release wheels are pinned by sha256 (`*_SHA256`), and pip installs them under `--require-hashes` together with the hashed lock [`requirements/runtime.txt`](requirements/runtime.txt).
-* The NodeSource repository key is checked against `NODESOURCE_PGP_FINGERPRINT` before apt trusts it.
-* `chrome.zip` alone has no sha256, on purpose: Chrome for Testing publishes no checksums, and the pin moves daily. Instead the build checks the archive's own CRCs, that `chrome --version` reports exactly `CHROME_VERSION`, and that the started build answers the same version at `/json/version`.
+* The three Selkies release wheels (`selkies`, `pixelflux`, `pcmflux`) and the `swaybg` release archive are pinned by sha256 (`*_SHA256`), and pip installs only prebuilt wheels (`--only-binary=:all:`).
+* `chrome.zip` has no sha256, on purpose: Chrome for Testing publishes no checksums, and the pin moves daily. Instead the build checks the archive's own CRCs, that `chrome --version` reports exactly `CHROME_VERSION`, and that the started build answers the same version at `/json/version`.
 
 `docker build --check .` passes with no warnings.
 
@@ -643,7 +638,7 @@ Every pull request and every push to `main` or `dev` runs the same `lint` and `v
 
 The window-close test checks that the isolated browser exits and retains its profile. If `wlrctl` receives `SIGSEGV` while closing a Wayland window, the test also checks that the window disappeared from the compositor’s list. CI also probes the Selkies desktop at `/browser/` on its Unix socket before and after the resize tests.
 
-What is published is what was tested. On the runs that may publish (a push to `main`, a pushed `v*` tag, a manual run on `main`), `verify` pushes the image it built to GHCR under a temporary `verify-<run>-<attempt>-<sha>` tag, and the smoke tests run on a pull of exactly that digest; `publish` then only re-tags that digest to the release tags below — never a second build. Pull requests and pushes to `dev` just load the image.
+The `verify` job stays strictly read-only (`contents: read`): it builds and loads the image locally, runs all smoke tests, and warms the BuildKit GitHub Actions cache. Only the `publish` job holds `packages: write`, reusing that warm cache to push the release tags below without leaving temporary verification tags in GHCR.
 
 Releases are cut from `main` only — `dev` and feature branches are only tested. When a merge to `main` is a release (see below), the same CI run publishes the `linux/amd64` image (the only architecture the Dockerfile builds for); only a `VERSION` change also gets a git tag:
 
@@ -677,7 +672,7 @@ The workflows pin every GitHub Action to a commit SHA; [Dependabot](.github/depe
 2. a bump PR is opened with the diff,
 3. `ci.yaml` runs on the PR (lint + full build + smoke tests),
 4. the PR squashes via auto-merge once CI is green,
-5. the `publish` job in the same run re-tags the tested image → it lands on GHCR / Docker Hub as `<X.Y.Z>-<chrome-version>` — no git tag for a Chrome bump,
+5. the `publish` job in the same run publishes the image from `verify`'s warm cache → it lands on GHCR / Docker Hub as `<X.Y.Z>-<chrome-version>` — no git tag for a Chrome bump,
 6. the `cleanup-update-branch` job in `ci.yaml` deletes the merged `chore/chrome-update` branch (kept if a newer bump already reuses it),
 
 The `release-tag` job still tags a merged change of `VERSION` as the code release `v<X.Y.Z>` (if one merge changes both `VERSION` and the Chrome pin, the code release wins). Every git tag is released once: if it already exists on another commit, the job skips with a warning — bump `VERSION` to release a code change again. A re-run of a release run, whose tag already points at this commit, emits the release again, so its image is never silently unpublished.

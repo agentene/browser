@@ -155,6 +155,8 @@ function fakeChromium(page) {
   const fromChrome = new PassThrough();
   const got = [];
   let nextSession = 1;
+  let nextWorld = 7;
+  let activeWorld = null; // { id, frameId, doc }
   const emit = (msg) => fromChrome.write(`${JSON.stringify(msg)}\0`);
   let buf = '';
   toChrome.on('data', (d) => {
@@ -166,6 +168,8 @@ function fakeChromium(page) {
       got.push({ method, params, sessionId });
       const on = sessionId ? { sessionId } : {};
       const reply = (result) => emit({ id, result, ...on });
+      const curFrame = page.frameId ?? 'F1';
+      const curDoc = page.doc ?? 1;
       if (method === 'Target.attachToBrowserTarget' || method === 'Target.attachToTarget') {
         const child = `S${nextSession++}`;
         const targetInfo = { targetId: params.targetId ?? 'BROWSER', type: params.targetId ? 'page' : 'browser' };
@@ -174,11 +178,14 @@ function fakeChromium(page) {
       } else if (method === 'Browser.getWindowForTarget') {
         reply({ windowId: 1, bounds: { left: 0, top: 0, width: 2552, height: 1274, windowState: 'maximized' } });
       } else if (method === 'Page.getFrameTree') {
-        reply({ frameTree: { frame: { id: page.frameId ?? 'F1' } } });
+        reply({ frameTree: { frame: { id: curFrame } } });
       } else if (method === 'Page.createIsolatedWorld') {
         // as chromium: a frame a navigation replaced is not found
-        if (params.frameId !== (page.frameId ?? 'F1')) emit({ id, error: { code: -32000, message: 'Frame with the given id was not found.' }, ...on });
-        else reply({ executionContextId: 7 });
+        if (params.frameId !== curFrame) emit({ id, error: { code: -32000, message: 'Frame with the given id was not found.' }, ...on });
+        else {
+          activeWorld = { id: nextWorld++, frameId: curFrame, doc: curDoc };
+          reply({ executionContextId: activeWorld.id });
+        }
       } else if (method === 'Page.getLayoutMetrics') {
         reply({ cssVisualViewport: { zoom: 1 }, cssLayoutViewport: { clientWidth: page.w ?? 2552, clientHeight: page.h ?? 1186 } });
       } else if (method === 'Target.getTargets') {
@@ -187,9 +194,14 @@ function fakeChromium(page) {
           { targetId: 'T2', type: 'page', title: 'Inbox', url: 'https://other.example/' },
         ] });
       } else if (method === 'Runtime.evaluate') {
-        const seen = { w: page.w ?? 2552, h: page.h ?? 1186, vis: page.vis, sensitive: page.sensitive };
-        const answer = () => reply({ result: { type: 'object', value: seen } });
-        if (page.delay) setTimeout(answer, page.delay); else answer();
+        // as chromium: an isolated world ends when its document or frame navigates
+        if (params.contextId !== undefined && (!activeWorld || params.contextId !== activeWorld.id || activeWorld.frameId !== curFrame || activeWorld.doc !== curDoc)) {
+          emit({ id, error: { code: -32000, message: 'Cannot find context with specified id' }, ...on });
+        } else {
+          const seen = { w: page.w ?? 2552, h: page.h ?? 1186, vis: page.vis, sensitive: page.sensitive };
+          const answer = () => reply({ result: { type: 'object', value: seen } });
+          if (page.delay) setTimeout(answer, page.delay); else answer();
+        }
       } else {
         reply({});
       }
@@ -370,6 +382,17 @@ test('text asks the focused field every time: fill() into a password field with 
     const burst = texts().slice(2); // one op each here: the slow page spaces them out
     assert.equal(burst.filter((op) => op.masked).reduce((n, op) => n + op.n, 0), 3, 'the burst into the password field: only how many');
     assert.deepEqual(burst.filter((op) => !op.masked), [{ t: 'text', c: 1, b: 'main', s: 'ok' }]);
+    // all texts on the same document reused the one cached isolated world
+    assert.equal(got.filter((m) => m.method === 'Page.createIsolatedWorld').length, 1, 'isolated world is cached per document');
+
+    // same-frame navigation invalidates the cached world: recreated cleanly without re-fetching frameId
+    page.doc = 2;
+    page.sensitive = true;
+    input(8, 'Input.insertText', { text: 'nav' });
+    await sleep(150);
+    assert.equal(got.filter((m) => m.method === 'Page.createIsolatedWorld').length, 2, 'world recreated after document navigation');
+    assert.equal(got.filter((m) => m.method === 'Page.getFrameTree').length, 1, 'frameId stayed valid');
+    assert.deepEqual(texts().at(-1), { t: 'text', c: 1, b: 'main', n: 3, masked: true });
   } finally {
     viewer.close();
     conn.close();
@@ -439,7 +462,7 @@ test('live overlay modes stop observation and clear queued text on existing conn
   const { resetOverlayMode } = await import('../src/input-overlay.mjs');
   const values = structuredClone(STARTUP_SETTINGS);
   const mode = (value) => { values.overlay.mode = value; applyRuntimeSettings(values); resetOverlayMode(); };
-  const { pipe } = fakeChromium({ vis: 'visible', sensitive: false });
+  const { pipe, got } = fakeChromium({ vis: 'visible', sensitive: false });
   mainBrowser.state = 'running'; mainBrowser.pipe = pipe;
   const conn = await pipe.connect();
   const sessionId = await pageSession(conn, 'live-modes');
@@ -457,9 +480,17 @@ test('live overlay modes stop observation and clear queued text on existing conn
     mode('keys');
     assert.equal(pipe.listenerCount('input'), 1, 'existing subscribers resume without reconnecting');
     viewer.sent.length = 0;
+    const evalsBefore = got.filter((m) => m.method === 'Runtime.evaluate').length;
     conn.send({ id: 3, sessionId, method: 'Input.insertText', params: { text: 'hello' } });
     await sleep(150);
-    assert.deepEqual(viewer.ops().filter((op) => op.t === 'text').map(({ n, s }) => ({ n, s })), [{ n: 5, s: undefined }]);
+    // first text after mode reset fetches facts once; further keys-mode texts reuse the 1s cache
+    const evalsAfterFirst = got.filter((m) => m.method === 'Runtime.evaluate').length;
+    assert.equal(evalsAfterFirst, evalsBefore + 1);
+    conn.send({ id: 31, sessionId, method: 'Input.dispatchKeyEvent', params: { type: 'keyDown', key: 'a', text: 'a' } });
+    conn.send({ id: 32, sessionId, method: 'Input.dispatchKeyEvent', params: { type: 'keyDown', key: 'b', text: 'b' } });
+    await sleep(150);
+    assert.equal(got.filter((m) => m.method === 'Runtime.evaluate').length, evalsAfterFirst, 'keys mode does not re-query the page per character');
+    assert.deepEqual(viewer.ops().filter((op) => op.t === 'text').map(({ n, s }) => ({ n, s })), [{ n: 5, s: undefined }, { n: 2, s: undefined }]);
     mode('text');
     viewer.sent.length = 0;
     conn.send({ id: 4, sessionId, method: 'Input.insertText', params: { text: 'world' } });

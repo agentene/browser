@@ -70,7 +70,7 @@ CI's `verify` job additionally smoke-tests the web UI, the CDP gateway and the W
 | `.env.example` | documented deployment configuration template (runtime preferences live in web Settings) |
 | `update-chrome-node.mjs` | version-sync helper (Chrome for Testing ↔ Node) |
 | `VERSION` | the project version `X.Y.Z` (semver, bumped by hand); code releases are git-tagged `v<VERSION>` (e.g. `v0.1.0`), daily Chrome bumps publish image tag `<VERSION>-<chrome-version>` (e.g. `0.1.0-150.0.7871.100`) without a git tag |
-| `.github/workflows/ci.yaml` | lint → verify (build + smoke tests) → release-tag (code: git tag `v<VERSION>`; Chrome bump: tagless) → publish (re-tags the image `verify` pushed by digest — the tested one, never a second build) |
+| `.github/workflows/ci.yaml` | lint → verify (read-only build + smoke tests; writes GHA cache) → release-tag (code: git tag `v<VERSION>`; Chrome bump: tagless) → publish (pushes from the warm GHA cache to GHCR + optional Docker Hub) |
 | `.github/workflows/chrome-update.yaml` | daily Chrome for Testing (Stable) watch → bump PR → auto-merge → release → `chore/chrome-update` branch cleanup (in `ci.yaml`) |
 | `.github/tests/` | the smoke tests CI runs against the built image; `lib/` holds their shared helpers (`smoke-lib.sh`, `lib.py`, `lib.mjs`, `cdp.mjs`) and the pinned, test-only Playwright CLIs |
 | `.github/dependabot.yaml` | keeps the commit-SHA-pinned GitHub Actions current (weekly PRs to `dev`) |

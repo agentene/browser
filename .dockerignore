@@ -4,8 +4,8 @@
 # What stays out mirrors .gitignore's untracked state (runtime data, scratch)
 # plus what the Dockerfile never reads. Its COPY list, for comparison:
 # patches/, entrypoint/, cdp-gateway/ (package.json, package-lock.json, the
-# gateway sources — not test/ or node_modules), auth-server/ (not test/),
-# docker-entrypoint.sh and requirements/runtime.txt.
+# gateway sources — not test/ or node_modules), auth-server/ (not test/) and
+# docker-entrypoint.sh.
 
 # VCS + CI
 .git

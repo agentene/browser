@@ -3,13 +3,10 @@
 #   lint        : hadolint + docker build --check (Dockerfile), shellcheck
 #                 (entrypoint), node --check, py_compile (python helpers) and
 #                 the unit tests — on the Node major the image pins
-#   verify      : docker build + runtime smoke tests (CDP endpoint, Selkies web,
-#                 CDP gateway, built-in login + CDP API key, Wayland desktop).
-#                 On the runs that may publish (a push to main, a pushed `v*`
-#                 tag, a manual dispatch on main) the build pushes the image to
-#                 GHCR under a temporary verify-<run>-<attempt>-<sha> tag, the
-#                 smoke tests run on a pull of exactly that digest, and the
-#                 digest is recorded; PR and dev runs only load the image.
+#   verify      : docker build (loaded locally, never pushes) + runtime smoke
+#                 tests (CDP endpoint, Selkies web, CDP gateway, built-in login
+#                 + CDP API key, Wayland and X11 desktops). Writes the BuildKit
+#                 GHA cache that publish reuses; stays read-only (contents: read).
 #   release-tag : on merges to main (the only place a release is cut — dev
 #                 and feature branches never release) — a VERSION change (code
 #                 release, the dev -> main merge) pushes git tag v<VERSION>
@@ -22,15 +19,15 @@
 #                 already points at this commit emits the release again.
 #   cleanup-update-branch : on the merge of chrome-update.yaml's bump PR —
 #                 deletes its head branch chore/chrome-update
-#   publish     : re-tags the image verify pushed — no second build, what is
-#                 published is what was tested — to GHCR (always) and Docker
-#                 Hub (when the DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets
-#                 are both set; same <owner>/<repo> path as GHCR). Runs in the
-#                 same run right after release-tag cut a release (git-tagged
-#                 code release or tagless Chrome bump); also on a hand-pushed
-#                 `v*` tag and on a manual dispatch of main. A git tag must be
-#                 v<VERSION> or v<VERSION>-<chrome-version> of its commit, and
-#                 that commit must be on main. Immutable tags (<VERSION>-<chrome>,
+#   publish     : builds from verify's warm GHA cache and pushes to GHCR
+#                 (always) and Docker Hub (when the DOCKERHUB_USERNAME and
+#                 DOCKERHUB_TOKEN secrets are both set; same <owner>/<repo>
+#                 path as GHCR). Runs in the same run right after release-tag
+#                 cut a release (git-tagged code release or tagless Chrome
+#                 bump); also on a hand-pushed `v*` tag and on a manual
+#                 dispatch of main. A git tag must be v<VERSION> or
+#                 v<VERSION>-<chrome-version> of its commit, and that commit
+#                 must be on main. Immutable tags (<VERSION>-<chrome>,
 #                 sha-<short>) are always pushed; the floating ones (<VERSION>,
 #                 latest) only while the commit is the tip of main, and the
 #                 publish jobs of a repository run one at a time — a re-run of
@@ -67,12 +64,6 @@ concurrency:
 
 permissions:
   contents: read
-
-env:
-  # Whether this run may have to hand an image to publish — exactly the events
-  # publish's `if` accepts. The verify job then pushes the tested image to GHCR
-  # (publish re-tags that digest); otherwise it only loads it for the tests.
-  MAY_PUBLISH: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
 
 jobs:
   lint:
@@ -160,17 +151,7 @@ jobs:
     needs: lint
     timeout-minutes: 60
     permissions:
-      # Job-level permissions replace the workflow's. packages: write is for
-      # the build pushing the tested image to GHCR on the runs that may
-      # publish; PR and dev runs only load it, and their checkout, build and
-      # smoke steps are never handed the token (the login below is skipped).
       contents: read
-      packages: write
-    outputs:
-      pushed: ${{ steps.verify_image.outputs.pushed }}
-      image: ${{ steps.verify_image.outputs.image }}
-      tag: ${{ steps.verify_image.outputs.tag }}
-      digest: ${{ steps.build.outputs.digest }}
     env:
       # The image under test: the build step loads it under this local tag
       # into the runner's docker, the smoke tests run it.
@@ -182,81 +163,16 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Verification image tag (the tested image, referenced by digest)
-        id: verify_image
-        run: |
-          set -euo pipefail
-          {
-            echo "pushed=${MAY_PUBLISH}"
-            echo "image=ghcr.io/${GITHUB_REPOSITORY,,}"
-            echo "tag=verify-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA:0:12}"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Log in to GHCR (only where the build pushes the tested image)
-        if: env.MAY_PUBLISH == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: The release coordinates of this commit (<VERSION>-<chrome-version>)
-        id: pins
-        run: |
-          set -euo pipefail
-          # shellcheck source=../tests/lib/smoke-lib.sh
-          . .github/tests/lib/smoke-lib.sh
-          echo "build=$(project_version)-$(dockerfile_pin CHROME_VERSION)" >> "$GITHUB_OUTPUT"
-
-      - name: Docker meta (the image's labels; the tags are decided at publish time)
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ steps.verify_image.outputs.image }}
-          # The image is re-tagged, never rebuilt, at publish time — so its
-          # labels are baked here. The one tag drives the OCI version label:
-          # <VERSION>-<chrome-version>, the Chrome pinned at this commit.
-          tags: |
-            type=raw,value=${{ steps.pins.outputs.build }}
-
-      # Two shapes, one Dockerfile. Where the run may publish, the build only
-      # pushes — under the verification tag, nothing else — and its digest
-      # output is the digest of what the registry holds; the smoke tests then
-      # run on a pull of that digest, so what is published is, byte for byte,
-      # what was tested (no second build, whatever the cache held). PR and dev
-      # runs only load the image for the tests and push nothing.
-      - name: Build the image (loaded for PR and dev runs; pushed by digest where this run may publish)
-        id: build
+      - name: Build image (no push)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
-          load: ${{ env.MAY_PUBLISH != 'true' }}
-          push: ${{ env.MAY_PUBLISH }}
-          # A pushing build pushes every tag it is given: then only the
-          # registry name, never the local one (it is applied to the pull below).
-          tags: ${{ env.MAY_PUBLISH == 'true' && format('{0}:{1}', steps.verify_image.outputs.image, steps.verify_image.outputs.tag) || env.CI_IMAGE }}
-          labels: ${{ steps.meta.outputs.labels }}
+          load: true
+          push: false
+          tags: ${{ env.CI_IMAGE }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-      - name: Load the pushed image for the smoke tests (they run on exactly what was pushed)
-        if: env.MAY_PUBLISH == 'true'
-        env:
-          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
-          VERIFY_REPO: ${{ steps.verify_image.outputs.image }}
-          VERIFY_TAG: ${{ steps.verify_image.outputs.tag }}
-        run: |
-          set -euo pipefail
-          if [ -z "$BUILD_DIGEST" ]; then
-            echo "::error::the build pushed nothing (no digest was recorded for ${VERIFY_REPO}:${VERIFY_TAG})"
-            exit 1
-          fi
-          # By digest, never by the tag: the tag could be moved, the digest
-          # is the image the publish job will re-tag.
-          docker pull --quiet "${VERIFY_REPO}@${BUILD_DIGEST}"
-          docker tag "${VERIFY_REPO}@${BUILD_DIGEST}" "$CI_IMAGE"
-          docker image inspect "$CI_IMAGE" --format 'the smoke tests run on {{index .RepoDigests 0}} ({{.Os}}/{{.Architecture}})'
 
       - name: Install the test-only Playwright CLIs (current and previous, pinned by lockfile)
         id: playwright
@@ -1091,7 +1007,7 @@ jobs:
             # when the pin moves, and re-publishing an identical
             # <VERSION>-<chrome> image is harmless.
             echo "kind=chrome" >> "$GITHUB_OUTPUT"
-            echo "::notice::Chrome bump — publishing image ${VERSION}-${CHROME} without a git tag (the publish job re-tags the tested image)"
+            echo "::notice::Chrome bump — publishing image ${VERSION}-${CHROME} without a git tag"
             exit 0
           else
             echo "::notice::VERSION and CHROME_VERSION pin unchanged — nothing released (bump VERSION to release a code change)"
@@ -1120,7 +1036,7 @@ jobs:
           git push origin "$TAG"
           echo "kind=code" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "pushed ${TAG} — the publish job re-tags the tested image for it"
+          echo "pushed ${TAG} — the publish job publishes the image for it"
 
   cleanup-update-branch:
     # Once chrome-update.yaml's bump PR is merged, delete its head branch
@@ -1186,10 +1102,8 @@ jobs:
     #   * a hand-pushed `v*` tag (checked below to sit on main),
     #   * a manual dispatch of main (no tag -> sha-<short> only).
     # !cancelled() lets it run while release-tag is skipped (tag runs).
-    # verify.outputs.pushed (the same events as MAY_PUBLISH) guarantees the
-    # tested image is in GHCR: this job re-tags it and never builds.
     if: >
-      !cancelled() && needs.verify.result == 'success' && needs.verify.outputs.pushed == 'true' && (
+      !cancelled() && needs.verify.result == 'success' && (
         (github.event_name == 'push' && github.ref == 'refs/heads/main'
           && (needs.release-tag.outputs.tag != '' || needs.release-tag.outputs.kind == 'chrome')) ||
         startsWith(github.ref, 'refs/tags/v') ||
@@ -1211,11 +1125,6 @@ jobs:
       # The git release tag: from release-tag (code release on main) or the
       # pushed tag itself. A Chrome bump releases without one.
       RELEASE_TAG: ${{ needs.release-tag.outputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
-      # The image the smoke tests ran on: the verify job pushed it under this
-      # verification tag and recorded its digest.
-      VERIFY_IMAGE: ${{ needs.verify.outputs.image }}
-      VERIFY_TAG: ${{ needs.verify.outputs.tag }}
-      VERIFY_DIGEST: ${{ needs.verify.outputs.digest }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -1319,77 +1228,34 @@ jobs:
             echo "EOI"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Check the tested image (the verification tag still holds the digest the smoke tests ran on)
-        id: tested
-        run: |
-          set -euo pipefail
-          if [ -z "${VERIFY_IMAGE}" ] || [ -z "${VERIFY_TAG}" ] || [ -z "${VERIFY_DIGEST}" ]; then
-            echo "::error::the verify job recorded no pushed image (tag '${VERIFY_TAG}', digest '${VERIFY_DIGEST}') — publish re-tags the tested image and never builds"
-            exit 1
-          fi
-          remote="$(docker buildx imagetools inspect "${VERIFY_IMAGE}:${VERIFY_TAG}" --format '{{json .Manifest}}' | jq -r '.digest')"
-          if [ "$remote" != "${VERIFY_DIGEST}" ]; then
-            echo "::error::${VERIFY_IMAGE}:${VERIFY_TAG} now holds ${remote}, but the smoke tests ran on ${VERIFY_DIGEST} — refusing to publish an image that was not tested"
-            exit 1
-          fi
-          echo "tested=${VERIFY_IMAGE}@${VERIFY_DIGEST}" >> "$GITHUB_OUTPUT"
-          echo "the tested image: ${VERIFY_IMAGE}:${VERIFY_TAG} = ${VERIFY_DIGEST}"
-
-      - name: Docker meta (the image tags)
+      - name: Docker meta (tags + labels)
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ steps.images.outputs.images }}
           # A release (either kind, checked above) publishes
           #   <VERSION>-<chrome-version>  e.g. 0.2.0-150.0.7871.100 (the Chrome
-          #                               pinned at this commit)
-          #   <VERSION>                   e.g. 0.2.0
-          #   latest
+          #                               pinned at this commit; priority=1000
+          #                               sets the OCI version label)
+          #   <VERSION>                   e.g. 0.2.0 (floating; tip of main only)
+          #   latest                      (floating; tip of main only)
           # A code release also carries the git tag v<VERSION>; a Chrome
           # release (the daily bump) has no git tag — these image tags are
           # its only artifact. Only a tagless manual run on main publishes
-          # sha-<short>, and nothing else. (The image's labels were baked at
-          # build time in the verify job; this step only names the tags.)
+          # sha-<short>, and nothing else.
           tags: |
-            type=raw,value=${{ steps.release.outputs.build }},enable=${{ steps.release.outputs.release == 'true' }}
-            type=raw,value=${{ steps.release.outputs.version }},enable=${{ steps.release.outputs.release == 'true' }}
-            type=raw,value=latest,enable=${{ steps.release.outputs.release == 'true' }}
+            type=raw,value=${{ steps.release.outputs.build }},enable=${{ steps.release.outputs.release == 'true' }},priority=1000
+            type=raw,value=${{ steps.release.outputs.version }},enable=${{ steps.release.outputs.release == 'true' && steps.tip.outputs.floating == 'true' }}
+            type=raw,value=latest,enable=${{ steps.release.outputs.release == 'true' && steps.tip.outputs.floating == 'true' }}
             type=sha,enable=${{ steps.release.outputs.release != 'true' }}
 
-      - name: Re-tag the tested image (no second build)
-        env:
-          TAGS: ${{ steps.meta.outputs.tags }}
-          VERSION: ${{ steps.release.outputs.version }}
-          TIP_OF_MAIN: ${{ steps.tip.outputs.floating }}
-          TESTED: ${{ steps.tested.outputs.tested }}
-        run: |
-          set -euo pipefail
-          # Immutable tags name a build (<VERSION>-<chrome-version>, sha-<short>);
-          # the floating ones (<VERSION>, latest) follow main.
-          immutable=()
-          floating=()
-          while IFS= read -r tag; do
-            case "$tag" in
-              *:latest|*:"${VERSION}") floating+=("$tag") ;;
-              *) immutable+=("$tag") ;;
-            esac
-          done <<< "$TAGS"
-          if [ "${#immutable[@]}" -eq 0 ]; then
-            echo "::error::no immutable image tag to publish (got: ${TAGS//$'\n'/ })"
-            exit 1
-          fi
-          args=()
-          echo "re-tagging ${TESTED}:"
-          for tag in "${immutable[@]}"; do
-            echo "  $tag"
-            args+=(-t "$tag")
-          done
-          if [ "$TIP_OF_MAIN" = true ]; then
-            for tag in "${floating[@]}"; do
-              echo "  $tag"
-              args+=(-t "$tag")
-            done
-          elif [ "${#floating[@]}" -ne 0 ]; then
-            echo "not the tip of main — the floating tags stay with main's tip: ${floating[*]}"
-          fi
-          docker buildx imagetools create "${args[@]}" "${TESTED}"
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

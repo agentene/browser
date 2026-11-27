@@ -17,7 +17,7 @@ runtime smoke tests.
 
 | Path | Role |
 | --- | --- |
-| `Dockerfile` | ubuntu:26.04 runtime image (separate interposer and native background build stages): Node.js, pinned Chrome for Testing (Stable, downloaded straight from the CfT bucket — no Playwright involved; its layer sits last of the heavy ones so the daily bump rebuilds nothing else), nginx, Xvfb/picom/labwc/PulseAudio, the CDP gateway's npm deps, pinned Selkies wheels (source archive and wheels checked by sha256). **Source of truth for pinned versions.** |
+| `Dockerfile` | ubuntu:26.04 runtime image (separate interposer and native background build stages): Node.js, pinned Chrome for Testing (Stable, downloaded straight from the CfT bucket — no Playwright involved; its layer sits last of the heavy ones so the daily bump rebuilds nothing else), nginx, Xvfb/picom/labwc/PulseAudio, the CDP gateway's npm deps, pinned Selkies release wheels (checked by sha256, installed with `--only-binary=:all:`). **Source of truth for pinned versions.** |
 | `docker-entrypoint.sh` | PID-1 supervisor, kept thin: passthrough mode, sources the modules below, runs the stages labwc (or Xvfb → picom) → PulseAudio → Selkies → Chromium (+ CDP gateway) → nginx, then supervises |
 | `entrypoint/lib/*.sh` | The supervisor's modules, one per concern (installed to `/usr/local/lib/docker-entrypoint/lib`): `common` (log/die/helpers: `wait_until`, `wait_within` — a wall-clock budget for probes that may hang —, `give_to_run_user`, the address checks `ipv4_literal_ok`/`ipv6_literal_ok`, `sockets_init`), `config` (**the env knob reference + defaults/validation** — the `ENABLE_*` switches take strictly `true`/`false`, `LISTEN_ADDR` is a literal address without a port, anything else `die`s at start; a few module-local knobs — `SELKIES_EXTRA_ARGS`, `RUN_USER`, `CHROME_BIN` — are defaulted in their own module; settings the image fixes on purpose (data/TLS paths, X11 tuning, …) are constants there, not knobs), `privileges` (RUN_USER → `DROP`; the run user keeps its own supplementary groups plus the GPU device groups), `settings` (the CDP console's persisted settings, `/browser/settings/settings.json` — shared schema, live application and pending restarts; no preference env knobs), `auth` (web login controlled by `ENABLE_AUTH`, and independent CDP API key checks), `supervisor` (`start_service`, `drop_if_dead`, traps, the wait loop; `STOP_HOOKS` for orderly shutdowns, and `TICK_HOOKS` — a hook the wait loop runs on every pass until it succeeds, used by `selkies` to open its socket once it is bound), `gpu`, `display-x11`, `display-wayland`, `desktop-background` (the fixed background picture, both backends), `selkies`, `chromium`, `cdp-gateway`, `tls`, `nginx` (**generates `/tmp/nginx/nginx.conf` at every container start**; validates the `PORT_FORWARDS` entries right after `config_load`, before any service starts). Function definitions only — no side effects at source time |
 | `entrypoint/helpers/` | Standalone helpers the services run (labwc cursor theme + startup hook, window lock, X11 screen follower, the native X11 background in `x11-desktop-background.c`, the new-windows-to-the-front switch, chromium prefs seeding). The C helper is compiled with warnings as errors in the Dockerfile; scripts are installed directly |
@@ -32,12 +32,11 @@ runtime smoke tests.
 | `VERSION` | The project's own version, `X.Y.Z` (semver, hand-edited). Git release tags are `v<VERSION>` (code releases; a Chrome bump publishes only the `<VERSION>-<chrome-version>` image tag) — see [Releases](#releases) |
 | `update-chrome-node.mjs` | Version-sync script — resolves the Stable channel of the Chrome for Testing feed + the newest Node LTS, and rewrites the Chrome/Node pins in `Dockerfile` + `compose.yaml` + the README build-arg tables together |
 | `update-chrome-node.test.mjs` | The version-sync script's unit tests (`node --test`): the command line it accepts, and that the pins of the four files are found and replaced — nothing else in them touched |
-| `requirements/runtime.txt` | Hashed pip lock for the image: the complete dependency closure of the three Selkies release wheels, each pinned by version and sha256, installed with `--require-hashes` (Dockerfile, Selkies step 2). Regenerate it whenever a Selkies-side version moves — the procedure is in its header comment |
 | `.github/tests/` | The smoke tests CI's `verify` job runs against the built image; nothing of it ships in the image |
 | `.github/tests/lib/` | Their shared helpers — `smoke-lib.sh`, `lib.py`, `lib.mjs`, `cdp.mjs`, `hibernation-smoke.sh` — and the pinned, test-only Playwright CLIs (`package.json` + lockfile; current and previous release) |
 | `.github/dependabot.yaml` | Keeps the GitHub Actions current: every `uses:` is pinned to a commit SHA, Dependabot moves SHA and version comment together (weekly, PRs to `dev`, so each bump runs CI) |
 | `docs/` | Review reports, e.g. `code-audit-2026-11-26.md` (a dated snapshot — findings, not a living document) |
-| `.github/workflows/ci.yaml` | lint → verify (build + smoke tests; on the runs that may publish the image is pushed by digest as `verify-<run>-<attempt>-<sha>` and the tests run on that digest) → release-tag → publish (re-tags that digest — the tested image, never a second build; GHCR always, Docker Hub when its login works; `linux/amd64` only; floating tags only while the commit is main's tip) |
+| `.github/workflows/ci.yaml` | lint → verify (read-only build + smoke tests; writes GHA BuildKit cache) → release-tag → publish (builds from the warm GHA cache and pushes to GHCR always, Docker Hub when its login works; `linux/amd64` only; floating tags only while the commit is main's tip) |
 | `.github/workflows/chrome-update.yaml` | Daily cron: re-pin to the latest Stable Chrome for Testing → bump PR → auto-merge → release (ci.yaml's `cleanup-update-branch` then deletes `chore/chrome-update`) |
 | `examples/` | CDP client examples (`connect-playwright.mjs`, `webgl-renderer-probe.mjs`) |
 | `README.md` / `README.zh-CN.md` | Mirrored EN / zh-CN user docs |
@@ -118,11 +117,9 @@ node update-chrome-node.mjs --node 22        # force the Node major
    `PCMFLUX_VERSION` (the releases selkies pins) in the Dockerfile, and
    `SELKIES_PYTAG` if the base image's Python changes (ubuntu:26.04 →
    `cp314`). The build fails fast when a wheel does not exist (curl -f).
-   The source archive and the three wheels are pinned by sha256
-   (`SELKIES_SRC_SHA256`, `SELKIES_WHEEL_SHA256`, `PIXELFLUX_SHA256`,
-   `PCMFLUX_SHA256`): a bump stops on its stale hash until the args are
-   re-pinned, and `requirements/runtime.txt` (the hashed pip lock) is
-   regenerated for the new closure.
+   The three release wheels are pinned by sha256
+   (`SELKIES_WHEEL_SHA256`, `PIXELFLUX_SHA256`, `PCMFLUX_SHA256`): a bump
+   stops on its stale hash until the matching wheel hash args are re-pinned.
 3. **There is no static nginx config in the repo.** Listener/proxy/TLS
    changes go into the heredocs in `entrypoint/lib/nginx.sh` (certificates:
    `entrypoint/lib/tls.sh`) that generate `/tmp/nginx/nginx.conf`;
@@ -338,9 +335,9 @@ changes neither `VERSION` nor the Chrome pin releases nothing). Routine
 releases are fully automated — do not hand-tag. In the main-push CI run, the
 `release-tag` job pushes the code-release tag (with `GITHUB_TOKEN`, so it
 triggers no second run) or just marks a tagless Chrome release, and the
-`publish` job publishes right after it: it only re-tags the image `verify`
-pushed by digest — the one the smoke tests ran on, never a second build (GHCR
-always; Docker Hub when the `DOCKERHUB_*` secrets exist and the login works).
+`publish` job publishes right after it from `verify`'s warm BuildKit GHA
+cache (GHCR always; Docker Hub when the `DOCKERHUB_*` secrets exist and
+the login works).
 The floating `<VERSION>` / `latest` move only while the commit is main's tip.
 `publish` refuses a
 git tag that is neither `v<VERSION>` nor `v<VERSION>-<CHROME_VERSION>` of its
