@@ -91,7 +91,7 @@
             draft[section][key] = field.type === 'boolean' ? input.checked : field.type === 'number' ? input.valueAsNumber : input.value;
             if (draft[section][key] === state.values[section][key]) dirty.delete(name); else dirty.add(name);
             if (!dirty.size) baseRevision = state.revision;
-            if (name === 'contexts.overflow') render();
+            render();
             onDirty();
           });
           line.append(title, input);
@@ -141,9 +141,13 @@
     function update(view) {
       if (!view?.values) return;
       state = view;
-      if (draft && !dirty.size) baseRevision = view.revision;
-      if (draft) for (const [section, fields] of Object.entries(view.values)) for (const [key, value] of Object.entries(fields)) {
-        if (!dirty.has(`${section}.${key}`)) draft[section][key] = value;
+      if (draft) {
+        for (const [section, fields] of Object.entries(view.values)) for (const [key, value] of Object.entries(fields)) {
+          const name = `${section}.${key}`;
+          if (dirty.has(name) && draft[section][key] === value) dirty.delete(name);
+          else if (!dirty.has(name)) draft[section][key] = value;
+        }
+        if (!dirty.size) baseRevision = view.revision;
       }
       render(); onDirty();
     }

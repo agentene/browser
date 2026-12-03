@@ -58,19 +58,33 @@
   let due = 0; // wall-clock time of the next renewal; Infinity = stopped
   let timer = 0;
   let busy = false;
+  let pendingRecheck = false;
   let watch;
   let retry = 1000;
+  let rapidDrops = 0;
+  const STABLE_OPEN_MS = 5000;
 
   function watchSession() {
     if (watch) return;
     watch = new WebSocket(WATCH.href);
-    let opened = false;
-    watch.onopen = () => { opened = true; retry = 1000; };
+    let openedAt = 0;
+    watch.onopen = () => { openedAt = Date.now(); };
     watch.onclose = () => {
       watch = null;
-      // A disconnect can also mean a network outage. Only a confirmed 401
-      // should navigate away. Failed handshakes retry with backoff.
-      if (opened) recheck();
+      if (!openedAt) {
+        retryLater();
+        return;
+      }
+      if (Date.now() - openedAt >= STABLE_OPEN_MS) {
+        rapidDrops = 0;
+        retry = 1000;
+      } else {
+        rapidDrops += 1;
+      }
+      // Recheck immediately on an unexpected drop so a confirmed sign-out
+      // redirects right away, but back off after repeated rapid open->close
+      // cycles to prevent a 0 ms renew/reconnect storm.
+      if (rapidDrops <= 2) recheck();
       else retryLater();
     };
   }
@@ -92,6 +106,10 @@
 
   function recheck() {
     due = 0;
+    if (busy) {
+      pendingRecheck = true;
+      return;
+    }
     check();
   }
 
@@ -119,6 +137,11 @@
       retryLater();
     } finally {
       busy = false;
+      if (pendingRecheck) {
+        pendingRecheck = false;
+        due = 0;
+        check();
+      }
     }
   }
 

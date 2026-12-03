@@ -156,9 +156,9 @@ export class Mux {
     this.attaching = null; // the context startup in progress (attachContext)
     this.innerContexts = new Set(); // real extra contexts created inside the context's chromium
     // In-flight client commands the gateway may have to answer itself, kept
-    // until their reply: anything sent to the context chromium (which can
-    // die before answering) and the main chromium commands of READ_MAIN_REPLIES.
-    this.pending = new Map(); // upstream command id -> { origin, msg: the client's command }
+    // per upstream so identical client IDs on main and context never collide.
+    this.mainPending = new Map(); // upstream command id -> client command
+    this.contextPending = new Map(); // upstream command id -> client command
     this.sessionTarget = new Map(); // context chromium's sessionId -> targetId (any other session is main's)
     this.sessionParent = new Map(); // context sessionId -> the client session it was attached on
     this.contextTargets = new Set();
@@ -223,12 +223,14 @@ export class Mux {
     let wire = msg;
     if (msg.id !== undefined) {
       // The gateway's own commands count up from INTERNAL_ID_BASE; a client
-      // id that is one of those in flight goes up under a fresh id, and its
-      // reply gets the client's own back (fromUpstream) — the same as on a
-      // context chromium (toContext)
-      if (msg.id >= INTERNAL_ID_BASE && this.internal.get(msg.id)?.target === 'main') wire = { ...msg, id: this.freshId() };
+      // id that collides with one of those or with an already-in-flight id on
+      // main goes up under a fresh id, and its reply gets the client's id back.
+      if ((msg.id >= INTERNAL_ID_BASE && this.internal.get(msg.id)?.target === 'main')
+        || this.mainPending.has(msg.id) || this.mainInFlight.has(msg.id)) {
+        wire = { ...msg, id: this.freshId() };
+      }
       this.mainInFlight.set(wire.id, msg);
-      if (wire !== msg || READ_MAIN_REPLIES.has(msg.method)) this.pending.set(wire.id, { origin: 'main', msg });
+      if (wire !== msg || READ_MAIN_REPLIES.has(msg.method)) this.mainPending.set(wire.id, msg);
     }
     this.sendMain(wire);
   }
@@ -252,11 +254,10 @@ export class Mux {
       msg = { ...msg, params: { ...params, windowId: realWindowId(params.windowId) } };
     }
     if (msg.id !== undefined) {
-      // the gateway's own commands there count up from INTERNAL_ID_BASE; a
-      // client id that is one of those in flight goes up under a fresh id,
-      // and its reply gets the client's back (fromUpstream)
-      if (this.internal.has(msg.id)) msg = { ...msg, id: this.freshId() };
-      this.pending.set(msg.id, { origin: 'context', msg: answerAs });
+      // A client id colliding with an internal command or an already-in-flight
+      // context command gets a fresh wire id so replies cannot overwrite entries.
+      if (this.internal.has(msg.id) || this.contextPending.has(msg.id)) msg = { ...msg, id: this.freshId() };
+      this.contextPending.set(msg.id, answerAs);
     }
     this.sendContext(msg);
   }
@@ -294,7 +295,7 @@ export class Mux {
   // own (the counter has left those behind), and not a client's in flight.
   freshId() {
     let id;
-    do id = this.nextInternalId++; while (this.pending.has(id) || this.mainInFlight.has(id));
+    do id = this.nextInternalId++; while (this.mainPending.has(id) || this.contextPending.has(id) || this.mainInFlight.has(id) || this.internal.has(id));
     return id;
   }
 
@@ -408,8 +409,21 @@ export class Mux {
     // while that session's stand-in in the context chromium is being opened,
     // everything on it waits, so its commands keep their order
     const browserSession = this.browserSessions.get(sessionId);
-    if (browserSession && !browserSession.id) browserSession.waiting.push(msg);
-    else if (this.context && msg.id !== undefined && MERGED.has(msg.method) && this.clientBrowserSessions.has(sessionId)) {
+    if (browserSession && !browserSession.id) {
+      browserSession.waiting.push({ msg, forContext: this.routesContext(params) });
+      return;
+    }
+    if (this.context && msg.method === 'Target.disposeBrowserContext') {
+      if (params.browserContextId === this.alias) {
+        this.reply(msg, {});
+        destroyContext(this.context, 'Target.disposeBrowserContext');
+        return;
+      }
+      if (this.innerContexts.has(params.browserContextId)) {
+        this.innerContexts.delete(params.browserContextId);
+      }
+    }
+    if (this.context && msg.id !== undefined && MERGED.has(msg.method) && this.clientBrowserSessions.has(sessionId)) {
       // the lists a browser-target session asks for are the browser's: both
       // chromiums', as on the root connection
       this.mergedTargets(msg, params);
@@ -448,6 +462,7 @@ export class Mux {
   // known here.) The main chromium's part of the answer goes out unchanged,
   // like every other main reply.
   async mergedTargets(msg, params) {
+    const targetContext = this.context;
     // without a main browser its part is empty: nothing starts it for a list
     const mainPart = msg.method === 'Target.getTargets' ? { targetInfos: [] } : { browserContextIds: [] };
     const asks = [this.main ? this.internalSend('main', msg.method, params) : Promise.resolve(mainPart)];
@@ -461,17 +476,19 @@ export class Mux {
       return;
     }
     const merged = { ...main.value };
-    if (msg.method === 'Target.getBrowserContexts') {
-      merged.browserContextIds = [...(merged.browserContextIds ?? []), this.alias, ...this.innerContexts];
-    } else if (context.status === 'fulfilled') {
-      const infos = (context.value.targetInfos ?? []).map((info) => ({ ...info }));
-      for (const info of infos) {
-        this.contextTargets.add(info.targetId);
-        if (!this.innerContexts.has(info.browserContextId)) info.browserContextId = this.alias;
+    if (this.context === targetContext && targetContext) {
+      if (msg.method === 'Target.getBrowserContexts') {
+        merged.browserContextIds = [...(merged.browserContextIds ?? []), this.alias, ...this.innerContexts];
+      } else if (context.status === 'fulfilled') {
+        const infos = (context.value.targetInfos ?? []).map((info) => ({ ...info }));
+        for (const info of infos) {
+          this.contextTargets.add(info.targetId);
+          if (!this.innerContexts.has(info.browserContextId)) info.browserContextId = this.alias;
+        }
+        merged.targetInfos = [...(merged.targetInfos ?? []), ...infos];
+      } else {
+        log(`mux ${this.clientAddr}: merging ${msg.method}: ${context.reason instanceof Error ? context.reason.message : 'the context chromium did not answer'}`);
       }
-      merged.targetInfos = [...(merged.targetInfos ?? []), ...infos];
-    } else {
-      log(`mux ${this.clientAddr}: merging ${msg.method}: ${context.reason instanceof Error ? context.reason.message : 'the context chromium did not answer'}`);
     }
     this.reply(msg, merged);
   }
@@ -490,15 +507,15 @@ export class Mux {
       this.toContext(withAlias ? strippedAlias(out) : out, msg);
       return;
     }
-    const entry = { id: '', waiting: [msg] };
+    const entry = { id: '', waiting: [{ msg, forContext: true }] };
     this.browserSessions.set(clientSession, entry);
     const flush = (err) => {
       const { waiting } = entry;
       entry.waiting = [];
-      for (const m of waiting) {
-        // without a stand-in what needed one fails (no retry loop); the rest
-        // takes its usual way
-        if (err && this.routesContext(paramsOf(m))) this.replyError(m, err.message);
+      for (const { msg: m, forContext } of waiting) {
+        // without a stand-in what needed one fails (even if contextGone
+        // cleared this.context meanwhile); main-bound commands take their usual way
+        if (err && (forContext || this.routesContext(paramsOf(m)))) this.replyError(m, err.message);
         else this.fromClientSession(m);
       }
     };
@@ -637,18 +654,20 @@ export class Mux {
       return;
     }
 
-    const pending = msg.id !== undefined && this.pending.get(msg.id);
-    if (pending?.origin === origin) {
-      this.pending.delete(msg.id);
-      msg.id = pending.msg.id; // the client's own id (toContext may have sent another)
-      if (msg.error && pending.msg.method === 'Target.disposeBrowserContext') {
-        this.answerGone(pending.msg);
+    if (origin === 'main' && msg.id !== undefined) this.mainInFlight.delete(msg.id);
+    const pendingMap = origin === 'main' ? this.mainPending : this.contextPending;
+    const pendingMsg = msg.id !== undefined ? pendingMap.get(msg.id) : undefined;
+    if (pendingMsg) {
+      pendingMap.delete(msg.id);
+      msg.id = pendingMsg.id; // the client's own id (toMain/toContext may have sent another)
+      if (msg.error && pendingMsg.method === 'Target.disposeBrowserContext') {
+        this.answerGone(pendingMsg);
         return;
       }
-      if (pending.msg.method === 'Target.attachToBrowserTarget' && typeof msg.result?.sessionId === 'string') {
+      if (pendingMsg.method === 'Target.attachToBrowserTarget' && typeof msg.result?.sessionId === 'string') {
         this.clientBrowserSessions.add(msg.result.sessionId);
       }
-      if (origin === 'context' && pending.msg.method === 'Browser.getWindowForTarget'
+      if (origin === 'context' && pendingMsg.method === 'Browser.getWindowForTarget'
         && Number.isInteger(msg.result?.windowId) && msg.result.windowId > 0) {
         msg.result.windowId = contextWindowId(msg.result.windowId);
         this.contextWindows.add(msg.result.windowId);
@@ -820,7 +839,7 @@ export class Mux {
     this.mainTargets.clear();
     for (const msg of this.mainInFlight.values()) this.answerGone(msg, 'the main browser is gone');
     this.mainInFlight.clear();
-    for (const [id, p] of this.pending) if (p.origin === 'main') this.pending.delete(id);
+    this.mainPending.clear();
     for (const [id, p] of this.internal) {
       if (p.target !== 'main') continue;
       this.internal.delete(id);
@@ -846,18 +865,19 @@ export class Mux {
       const id = Number(reply[1]);
       if (this.internal.get(id)?.target === origin) return true;
       if (origin === 'main') this.mainInFlight.delete(id);
-      const pending = this.pending.get(id);
-      if (pending?.origin === origin) {
-        if (pending.msg.id !== id || READ_MAIN_REPLIES.has(pending.msg.method)) return true;
-        if (origin === 'context' && READ_CONTEXT_REPLIES.has(pending.msg.method)) return true;
-        this.pending.delete(id);
+      const pendingMap = origin === 'main' ? this.mainPending : this.contextPending;
+      const pendingMsg = pendingMap.get(id);
+      if (pendingMsg) {
+        if (pendingMsg.id !== id || READ_MAIN_REPLIES.has(pendingMsg.method)) return true;
+        if (origin === 'context' && READ_CONTEXT_REPLIES.has(pendingMsg.method)) return true;
+        pendingMap.delete(id);
         // The reply is nobody's to rewrite now. On a context chromium its
         // result may still carry a target or a context to track
         // (trackContextMessage), so only a command known to carry none is
         // let through unread — and never while a stand-in session exists,
         // whose id a reply's sessionId may need back. Unread, a screenshot
         // costs nothing here; read, it was searched five times end to end.
-        if (origin === 'context' && !this.browserSessionOf.size && PLAIN_RESULTS.test(pending.msg.method)) return false;
+        if (origin === 'context' && !this.browserSessionOf.size && PLAIN_RESULTS.test(pendingMsg.method)) return false;
       }
     }
     if (origin === 'main') return MAIN_TRACKED.test(head);
@@ -909,11 +929,8 @@ export class Mux {
       this.sendClient({ method: 'Target.targetDestroyed', params: { targetId } });
     }
     // commands still in flight to the dead browser never get an answer
-    for (const [id, p] of this.pending) {
-      if (p.origin !== 'context') continue;
-      this.pending.delete(id);
-      this.answerGone(p.msg);
-    }
+    for (const msg of this.contextPending.values()) this.answerGone(msg);
+    this.contextPending.clear();
     for (const [id, p] of this.internal) {
       if (p.target !== 'context') continue;
       this.internal.delete(id);

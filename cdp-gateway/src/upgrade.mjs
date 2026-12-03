@@ -94,7 +94,9 @@ async function upgrade(req, socket, head, resolveTarget) {
   // starts): a connection reset meanwhile would be an unhandled 'error'
   // event, which takes the whole gateway (and so the container) down
   const onError = () => socket.destroy();
+  const onEnd = () => socket.destroy();
   socket.on('error', onError);
+  socket.once('end', onEnd);
   const p = requestPath(req);
   let target;
   try {
@@ -103,12 +105,14 @@ async function upgrade(req, socket, head, resolveTarget) {
     log(`upgrade ${p}: ${err.message}`);
     target = { refuse: 502 };
   }
+  socket.removeListener('end', onEnd);
   if (target.refuse) {
     refuseUpgrade(socket, target.refuse);
     return;
   }
-  if (socket.destroyed) {
+  if (socket.destroyed || !socket.readable || !socket.writable) {
     target.upstream?.close(); // the client gave up while we waited
+    socket.destroy();
     return;
   }
   if (target.upstream && target.upstream.readyState !== 1) {

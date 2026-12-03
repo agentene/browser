@@ -83,7 +83,12 @@ export class Context {
   async start() {
     const t0 = Date.now();
     await fs.mkdir(this.dir, { recursive: true });
-    const localStorageSnapshot = await snapshotLocalStorage();
+    let localStorageSnapshot = new Map();
+    try {
+      localStorageSnapshot = await snapshotLocalStorage();
+    } catch (err) {
+      log(`${this.name}: localStorage snapshot skipped: ${err.message}`);
+    }
     await cloneProfile(MAIN_PROFILE, this.profile);
     await preparePrefs(this.profile, this.color);
     const tClone = Date.now();
@@ -318,7 +323,7 @@ export class Context {
         let pages;
         try { pages = await restoreTabs(this, native); }
         catch (err) {
-          if (!native) throw err;
+          if (!native || this.destroyed) throw err;
           this.restoreWarning = `${err.message}; restored URLs instead`;
           log(`${this.name}: ${this.restoreWarning}`);
           await this.stop(true);
@@ -339,6 +344,7 @@ export class Context {
         if (this.destroyed) throw new Error('context was deleted');
         await this.watchPages();
         await finishSessionFiles(this, true);
+        if (this.destroyed) throw new Error('context was deleted');
         this.state = 'running';
         this.hibernatedAt = null;
         this.touch();
@@ -404,9 +410,14 @@ export class Context {
       await Promise.allSettled([this.starting, this.wakeActive ? this.waking : null, this.hibernating, this.closing].filter(Boolean));
       await this.stop(false);
       this.slot = false;
-      await fs.rm(this.dir, { recursive: true, force: true });
-      this.registry.forget(this);
-      notifyChange();
+      try {
+        await fs.rm(this.dir, { recursive: true, force: true });
+      } catch (err) {
+        log(`${this.name}: failed to remove ${this.dir}: ${err.message}`);
+      } finally {
+        this.registry.forget(this);
+        notifyChange();
+      }
     });
     this.mux?.contextGone(this);
     this.session?.close();

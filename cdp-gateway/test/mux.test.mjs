@@ -143,7 +143,7 @@ test('main chromium replies are passed on as they came while nothing is awaited'
     const reply = await client.command({ id: 8, method: 'Runtime.evaluate', params: { expression: big } });
     assert.deepEqual(reply, { id: 8, result: { echo: 'Runtime.evaluate' } });
     assert.equal(received.find((m) => m.id === 8).params.expression.length, big.length);
-    assert.equal(mux.pending.size, 0);
+    assert.equal(mux.mainPending.size + mux.contextPending.size, 0);
   } finally {
     client.close();
   }
@@ -398,7 +398,7 @@ test('a client id that is one of the gateway\'s own in flight on the context get
     assert.deepEqual(reply, { id, result: { targetId: 'CT1' } });
     while (!internalReply) await new Promise((resolve) => setTimeout(resolve, 5));
     assert.deepEqual(internalReply, CTX_RESULTS['Target.getTargets']);
-    assert.equal(mux.pending.size, 0);
+    assert.equal(mux.mainPending.size + mux.contextPending.size, 0);
     assert.equal(mux.internal.size, 0);
   } finally {
     client.close();
@@ -419,7 +419,7 @@ test('context replies with nothing to track pass as they came, their bookkeeping
     // reply ({}) needs no rewriting
     await client.command({ id: 81, method: 'Storage.getCookies', params: { browserContextId } });
     assert.ok(raw.some((d) => Buffer.isBuffer(d) && d.toString() === '{"id":81,"result":{}}'), 'forwarded as it came');
-    assert.equal(mux.pending.size, 0);
+    assert.equal(mux.mainPending.size + mux.contextPending.size, 0);
     const last = contextReceived[contextReceived.length - 1];
     assert.deepEqual(last.params, {}, 'the alias stripped on the way there');
     // one that names a target is parsed and tracked
@@ -918,7 +918,7 @@ test('a client id that is one of the gateway\'s own in flight on main gets its o
     assert.deepEqual(reply, { id, result: { echo: 'Browser.getVersion' } }, "the client's reply is the client's own");
     await internal;
     assert.deepEqual(own, { delayed: true }, "and the gateway's own is nobody else's");
-    assert.equal(mux.pending.size, 0);
+    assert.equal(mux.mainPending.size + mux.contextPending.size, 0);
     assert.equal(mux.internal.size, 0);
     assert.equal(mux.mainInFlight.size, 0);
   } finally {
@@ -953,9 +953,9 @@ test('a context reply with nothing to track passes unread; one with something is
       const data = Buffer.from(frame);
       let looks = 0;
       data.includes = (...args) => { looks++; return Buffer.prototype.includes.apply(data, args); };
-      mux.pending.set(5000, { origin: 'context', msg: { id: 5000, method, params: {} } });
+      mux.contextPending.set(5000, { id: 5000, method, params: {} });
       const needed = mux.needsParse('context', data);
-      mux.pending.delete(5000);
+      mux.contextPending.delete(5000);
       return { needed, looks };
     };
     const screenshot = `{"id":5000,"result":{"data":"${'A'.repeat(200000)}"}}`;
@@ -973,7 +973,7 @@ test('a context reply with nothing to track passes unread; one with something is
       assert.deepEqual(lookups('Runtime.evaluate', screenshot), { needed: true, looks: 0 });
     } finally { mux.browserSessionOf.clear(); }
     // main's replies are untouched by this
-    mux.pending.set(5001, { origin: 'main', msg: { id: 5001, method: 'Target.disposeBrowserContext', params: {} } });
+    mux.mainPending.set(5001, { id: 5001, method: 'Target.disposeBrowserContext', params: {} });
     assert.equal(mux.needsParse('main', Buffer.from('{"id":5001,"result":{}}')), true);
     assert.equal(mux.needsParse('main', Buffer.from('{"method":"Target.targetDestroyed","params":{"targetId":"MT1"}}')), true);
   } finally {

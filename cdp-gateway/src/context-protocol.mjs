@@ -46,7 +46,7 @@ export class ProtocolIds {
 
   table(kind, session = '') {
     const key = this.key(kind, session);
-    if (!this.maps.has(key)) this.maps.set(key, { to: new Map(), from: new Map(), used: new Set() });
+    if (!this.maps.has(key)) this.maps.set(key, { to: new Map(), from: new Map() });
     return this.maps.get(key);
   }
 
@@ -54,9 +54,10 @@ export class ProtocolIds {
     const t = this.table(kind, session);
     const previous = t.to.get(logical);
     if (previous !== undefined) t.from.delete(previous);
+    const prevLogical = t.from.get(physical);
+    if (prevLogical !== undefined && prevLogical !== logical) t.to.delete(prevLogical);
     t.to.set(logical, physical);
     t.from.set(physical, logical);
-    t.used.add(logical);
     return logical;
   }
 
@@ -86,7 +87,6 @@ export class ProtocolIds {
     if (logical === undefined) return;
     t.from.delete(physical);
     if (t.to.get(logical) === physical) t.to.delete(logical);
-    t.used.delete(logical);
     if (!t.from.size) this.maps.delete(this.key(kind, session));
   }
 
@@ -108,7 +108,7 @@ export class ProtocolIds {
 
   restart() {
     this.generation++;
-    for (const t of this.maps.values()) { t.to.clear(); t.from.clear(); }
+    this.maps.clear();
   }
 
   dropTransient(session) {

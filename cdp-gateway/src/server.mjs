@@ -15,7 +15,7 @@ import { probeReflink } from './profile.mjs';
 import { handleCdpUpgrade, handleConsoleUpgrade } from './upgrade.mjs';
 import { createShutdown } from './shutdown.mjs';
 import { closeSettings } from './settings.mjs';
-import { log } from './util.mjs';
+import { log, sleep } from './util.mjs';
 
 // How long an orderly shutdown after an uncaught exception may take before
 // the process is made to exit regardless (the browsers' own stop budgets
@@ -60,10 +60,17 @@ export async function startGateway() {
   }
   const shutdown = createShutdown({ servers, sockets, contexts, mainBrowser });
   await listenAll(listeners, sockets);
+  for (const { server, path } of listeners) {
+    server.on('error', (err) => log(`listener ${path}: ${err.message}`));
+  }
   log(`listening on ${listeners.map(({ path }) => path).join(', ')} (main browser on demand, max ${MAX_CONTEXTS} running contexts, overflow=${CONTEXTS_OVERFLOW}, max ${HIBERNATED_MAX} sleepers, data in ${CONTEXTS_DIR}; the browsers speak CDP on their pipes only)`);
 
-  process.on('SIGTERM', () => closeSettings().then(() => shutdown('SIGTERM')));
-  process.on('SIGINT', () => closeSettings().then(() => shutdown('SIGINT')));
+  const stop = (signal) => {
+    contexts.close();
+    Promise.race([closeSettings().catch(() => {}), sleep(1000)]).then(() => shutdown(signal));
+  };
+  process.on('SIGTERM', () => stop('SIGTERM'));
+  process.on('SIGINT', () => stop('SIGINT'));
 
   // After an uncaught exception the process is in an unknown state: the
   // browsers are closed the orderly way, then it exits non-zero whatever the
@@ -72,6 +79,8 @@ export async function startGateway() {
   // back. The watchdog makes the exit certain even if the shutdown hangs.
   const crash = (reason) => {
     process.exitCode = 1;
+    contexts.close();
+    closeSettings().catch(() => {});
     const watchdog = setTimeout(() => {
       log(`${reason}: the orderly shutdown did not finish within ${CRASH_EXIT_MS / 1000}s; exiting`);
       process.exit(1);

@@ -179,8 +179,9 @@
     $('#setup-lead').textContent = t('setupLead');
     for (const node of document.querySelectorAll('[data-t]')) node.textContent = t(node.dataset.t);
     for (const b of document.querySelectorAll('[data-lang]')) b.setAttribute('aria-pressed', String(b.dataset.lang === lang));
-    window.AgenteneAuthClient?.setLang(lang);
-    window.AgenteneAuth?.setLang(lang === 'zh' ? 'zh-CN' : 'en-US');
+    const uiLang = lang === 'zh' ? 'zh-CN' : 'en-US';
+    if (window.AgenteneAuthClient) window.AgenteneAuthClient.setLang(uiLang);
+    else window.AgenteneAuth?.setLang(uiLang);
   }
   for (const b of document.querySelectorAll('[data-lang]')) b.addEventListener('click', () => setLang(b.dataset.lang, true));
 
@@ -231,7 +232,7 @@
       $('#account .error').textContent = state.broken || t('signInFirst');
       return;
     }
-    window.AgenteneAuthClient.mount({ language: lang, menu: $('#account-box'), root: document.body,
+    window.AgenteneAuthClient.mount({ language: lang === 'zh' ? 'zh-CN' : 'en-US', menu: $('#account-box'), root: document.body,
       onError: (err) => { $('#account .error').textContent = err ? err.message : ''; } });
   }
 

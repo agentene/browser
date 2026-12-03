@@ -6,7 +6,8 @@ import { PUBLIC_FALLBACK } from './config.mjs';
 
 export function refuseUpgrade(socket, status) {
   if (socket.destroyed || socket.writableEnded) return;
-  socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  socket.once('finish', () => socket.destroy());
+  socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status] || 'Error'}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
 }
 
 // The public host:port the client dialed (nginx passes the original Host through).

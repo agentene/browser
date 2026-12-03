@@ -107,9 +107,11 @@ export async function restoreTabs(context, native) {
     const tabSessions = new Map();
     const deadline = Date.now() + RESTORE_TIMEOUT_MS;
     try {
-      while (Date.now() < deadline) {
+      while (Date.now() < deadline && !context.destroyed) {
         await attachRestoredTabs(pipe, tabSessions);
+        if (context.destroyed) break;
         for (const info of await pageInfos(pipe)) {
+          if (context.destroyed) break;
           if ([...found.values()].includes(info.targetId)) continue;
           // Chrome restores the selected tab in every window. Probe without
           // activating: cycling candidates changes those selections and fires

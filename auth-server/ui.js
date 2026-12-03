@@ -365,7 +365,7 @@
   }
 
   function setLang(next) {
-    lang = next === 'zh-CN' ? 'zh' : 'en';
+    lang = /^zh\b/i.test(String(next || '')) ? 'zh' : 'en';
     render();
   }
 

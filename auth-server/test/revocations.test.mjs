@@ -3,6 +3,9 @@
 // session can be valid any more (node --test).
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { Revocations } from '../src/revocations.mjs';
 
@@ -44,4 +47,19 @@ test('the set holds digests of the session ids, stays bounded, and drops what ex
   revoked.revoke({ sid: 'legacy-😀-id' }, 2000);
   assert.equal(revoked.has('legacy-😀-id', 2000), true);
   assert.equal(revoked.has('legacy-😀-i', 2000), false);
+});
+
+test('persisted revocations survive a service restart and clear on rotation', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'revocations-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'auth.json.revocations');
+  const now = Date.now();
+  const first = new Revocations({ ttlMs: 60_000, file });
+  first.revoke({ sid: 'sid-persisted' }, now);
+  assert.equal(fs.existsSync(file), true);
+  const reloaded = new Revocations({ ttlMs: 60_000, file });
+  assert.equal(reloaded.has('sid-persisted', now + 1000), true);
+  reloaded.clear();
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(new Revocations({ ttlMs: 60_000, file }).has('sid-persisted', now + 1000), false);
 });

@@ -70,10 +70,10 @@ const STOP_GRACE_MS = 1000;
 
 const log = (msg) => console.log(`[auth] ${new Date().toISOString()} ${msg}`);
 const store = new AuthStore(FILE, log);
-// Sessions ended by a logout. In memory only: a restart of the service
-// forgets them — it rotates nothing else either, the tokens are stateless
-// by design.
-const revocations = new Revocations();
+// Sessions ended by a logout, persisted beside AUTH_FILE so container
+// restarts (e.g. console Restart) cannot resurrect logged-out cookies.
+// Cleared whenever the signing secret rotates (credential change / reset).
+const revocations = new Revocations({ file: `${FILE}.revocations`, log });
 const limiter = new Limiter();
 const cdpLimiter = new Limiter();
 const PAGE = fs.readFileSync(path.join(ROOT, 'page.html'), 'utf8');
@@ -290,15 +290,22 @@ async function api(req, res, name) {
 
   if (name === 'credentials' && req.method === 'PUT') {
     await requirePassword(req, body.currentPassword);
+    // Re-check after async scrypt: the session may have logged out in flight.
+    if (!sessionOf(req)) return fail(res, 401, 'sign in first', 'signInFirst');
     await store.setLogin(body.username, body.password);
+    revocations.clear();
     const token = store.newSession(session.sid);
     extendWatches(store.session(token));
     revokeOtherSessions(session.sid);
     return send(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, token) });
   }
   if (name === 'apikey' && req.method === 'PUT') {
-    if (WEB_LOGIN) await requirePassword(req, body.currentPassword);
-    else if (store.apiKeySet) await requireSecret(req, () => store.cdpAllowed(body.currentApiKey), 'the current API key is wrong', 'currentApiKeyWrong');
+    if (WEB_LOGIN) {
+      await requirePassword(req, body.currentPassword);
+      if (!sessionOf(req)) return fail(res, 401, 'sign in first', 'signInFirst');
+    } else if (store.apiKeySet) {
+      await requireSecret(req, () => store.cdpAllowed(body.currentApiKey), 'the current API key is wrong', 'currentApiKeyWrong');
+    }
     // The field has to be there: "" (or null) removes the key on purpose,
     // a request that left it out must not.
     if (!('apiKey' in body)) throw new InputError('the API key is missing: send the new key, or "" to remove the current one', 400, 'apiKeyMissing');
@@ -309,7 +316,10 @@ async function api(req, res, name) {
 }
 
 async function route(req, res) {
-  if (store.refresh()) revokeOtherSessions();
+  if (store.refresh()) {
+    revocations.clear();
+    revokeOtherSessions();
+  }
   // like the CDP gateway (respond.mjs: requestPath): only request targets
   // nginx and the WHATWG URL parser read alike (not //, which the parser
   // reads as a host; no backslash, no whitespace)

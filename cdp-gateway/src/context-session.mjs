@@ -35,7 +35,7 @@ export class ContextSession extends EventEmitter {
   }
 
   entry(id, targetId, type, parent) {
-    const s = { id, targetId, type, parent, journal: new ContextJournal(), worlds: new Map(), windows: new Set() };
+    const s = { id, targetId, type, parent, frameId: type === 'page' && targetId ? targetId : undefined, journal: new ContextJournal(), worlds: new Map(), windows: new Set() };
     this.sessions.set(id, s);
     return s;
   }
@@ -115,6 +115,7 @@ export class ContextSession extends EventEmitter {
   localResult(msg, session) {
     switch (msg.method) {
       case 'Target.detachFromTarget': {
+        if (this.mode !== 'suspended') return undefined;
         const detached = new Set([msg.params?.sessionId]);
         for (const s of this.sessions.values()) if (detached.has(s.parent)) detached.add(s.id);
         for (const id of detached) {
@@ -303,12 +304,27 @@ export class ContextSession extends EventEmitter {
     }
     if (this.mode !== 'restoring' && raw.method === 'Runtime.executionContextDestroyed') {
       for (const [key, c] of s?.worlds ?? []) if (c.id === params.executionContextId) s.worlds.delete(key);
-      s?.journal.clearWorld(params.executionContextId);
+      s?.journal.clearWorld(params.executionContextId, params.executionContextUniqueId);
       this.ids.forget('world', p.executionContextId, parent);
       if (p.executionContextUniqueId) this.ids.forget('uniqueWorld', p.executionContextUniqueId, parent);
     }
+    if (raw.method === 'Page.frameNavigated' && s && !params.frame?.parentId && params.frame?.id) {
+      s.frameId = params.frame.id;
+    }
     if (params.targetInfo) this.targets.set(params.targetInfo.targetId, params.targetInfo);
     if (this.mode === 'restoring') {
+      if (raw.method === 'Target.detachedFromTarget') {
+        this.sessions.delete(params.sessionId);
+        this.ids.forgetSession(params.sessionId, p.sessionId);
+        // Cancel a matching deferred attach from the same restoration pass.
+        this.deferredEvents = this.deferredEvents.filter((ev) => !(ev.method === 'Target.attachedToTarget' && ev.params?.sessionId === params.sessionId));
+        return;
+      }
+      if (raw.method === 'Target.targetDestroyed') {
+        this.targets.delete(params.targetId);
+        this.ids.forget('target', p.targetId);
+        return;
+      }
       // A dialog must reach its client even now, or the page (and with it the readiness probe of restore) waits for an answer that never comes.
       if (raw.method.startsWith('Fetch.') || DIALOG_EVENTS.has(raw.method)
         || (raw.method.startsWith('Network.') && s?.journal.states.get('Fetch.enable')?.method === 'Fetch.enable')) {
@@ -352,8 +368,10 @@ export class ContextSession extends EventEmitter {
       else this.error(p.msg, `${interruption} while the command was in flight`);
       this.pending.delete(id);
     }
+    const savedTabs = this.context.snapshot?.tabs ? new Set(this.context.snapshot.tabs.map((t) => t.id)) : null;
     for (const [id, s] of this.sessions) {
-      if (s.type === 'browser' || (keepPages && s.type === 'page')) {
+      const keepPage = keepPages && s.type === 'page' && (!savedTabs || savedTabs.has(s.targetId));
+      if (s.type === 'browser' || keepPage) {
         if (s.type === 'page') {
           for (const [key, world] of s.worlds) {
             if (world.auxData?.frameId === s.frameId) continue;
@@ -432,7 +450,7 @@ export class ContextSession extends EventEmitter {
     // Snapshot-created pages are blank until all their pre-navigation
     // settings and scripts have been reinstalled.
     for (const page of pages) {
-      if (!page.navigate) continue;
+      if (!page.navigate || !page.url || page.url === 'about:blank') continue;
       await pipe.call('Target.activateTarget', { targetId: page.physical });
       const primary = saved.find((s) => s.type === 'page' && s.targetId === page.id);
       const sessionId = primary?.physical ?? (await pipe.call('Target.attachToTarget', { targetId: page.physical, flatten: true })).sessionId;
@@ -446,7 +464,8 @@ export class ContextSession extends EventEmitter {
         const r = await this.rpc('Runtime.evaluate', { expression: '({state:document.readyState,url:location.href})', returnByValue: true }, s.physical);
         const expected = pages.find((p) => p.id === s.targetId);
         const v = r.result?.value;
-        if (v && ['interactive', 'complete'].includes(v.state) && (v.url !== 'about:blank' || expected?.url === 'about:blank')) break;
+        const expectBlank = !expected?.url || expected.url === 'about:blank' || expected.url.startsWith('about:blank');
+        if (v && ['interactive', 'complete'].includes(v.state) && (v.url !== 'about:blank' || expectBlank)) break;
         if (i === 149) throw new Error('restored page did not become ready');
         await sleep(100);
       }
@@ -462,6 +481,9 @@ export class ContextSession extends EventEmitter {
         const r = await this.rpc('Runtime.evaluate', params, s.physical);
         if (!r.result?.objectId) throw new Error('could not rebuild Playwright helper');
         this.ids.bind('object', r.result.objectId, logical, s.id);
+      }
+      if (s.journal.states.get('Runtime.enabled')?.method !== 'Runtime.enable') {
+        await this.rpc('Runtime.disable', {}, s.physical);
       }
       const { frameTree } = await this.rpc('Page.getFrameTree', {}, s.physical);
       const translated = this.ids.translate('Page.getFrameTree', { frameTree }, 'result', 'out', s.id);
@@ -488,7 +510,11 @@ export class ContextSession extends EventEmitter {
   }
 
   async replay(s) {
-    for (const state of s.journal.states.values()) await this.replayOne(s, state);
+    for (const state of s.journal.states.values()) {
+      // Isolated worlds are recreated once post-readiness in restore().
+      if (state.method === 'Page.createIsolatedWorld') continue;
+      await this.replayOne(s, state);
+    }
   }
 
   async replayOne(s, state) {

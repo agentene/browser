@@ -551,7 +551,13 @@
         onclick: () => {
           start.disabled = true;
           start.textContent = t('starting');
-          call('POST', '/main/start').catch(showError);
+          call('POST', '/main/start').catch((err) => {
+            showError(err);
+            if (browsers.get('main')?.state !== 'starting') {
+              start.disabled = false;
+              start.textContent = t('startBrowser');
+            }
+          });
         } }, starting ? t('starting') : t('startBrowser'));
       start.disabled = starting;
       return { card: el('section', { class: 'card' },

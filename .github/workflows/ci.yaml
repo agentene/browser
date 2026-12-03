@@ -171,8 +171,10 @@ jobs:
           load: true
           push: false
           tags: ${{ env.CI_IMAGE }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: |
+            type=gha,scope=${{ github.ref_name == 'main' && 'main' || 'dev' }}
+            type=gha,scope=main
+          cache-to: type=gha,mode=max,scope=${{ github.ref_name == 'main' && 'main' || 'dev' }}
 
       - name: Install the test-only Playwright CLIs (current and previous, pinned by lockfile)
         id: playwright
@@ -994,13 +996,16 @@ jobs:
             || { echo "::error::VERSION is not X.Y.Z: '${VERSION}'"; exit 1; }
           [[ "$CHROME" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
             || { echo "::error::cannot read CHROME_VERSION: '${CHROME}'"; exit 1; }
+          CHROME_BEFORE=""
+          if git cat-file -e "${BASE}:Dockerfile" 2>/dev/null; then
+            CHROME_BEFORE="$(git show "${BASE}:Dockerfile" | sed -n 's/^ARG CHROME_VERSION=//p' | head -n 1)"
+          fi
           if ! git diff --quiet "$BASE" HEAD -- VERSION; then
             # code release — the only kind that gets a git tag
             TAG="v${VERSION}"
             MSG="Release ${VERSION} (Chrome for Testing ${CHROME})"
             HINT="bump VERSION to release this change"
-          elif git diff "$BASE" HEAD -- Dockerfile \
-                 | grep -Ec '^[-+]ARG CHROME_VERSION=' >/dev/null; then
+          elif [ -n "${CHROME_BEFORE}" ] && [ "${CHROME_BEFORE}" != "${CHROME}" ]; then
             # Chrome bump — no git tag: publish tags the image
             # <VERSION>-<chrome> straight from this job's kind output. No
             # released-once marker needed: the automatic bump only merges
@@ -1257,5 +1262,6 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: |
+            type=gha,scope=${{ github.ref_name == 'main' && 'main' || 'dev' }}
+            type=gha,scope=main

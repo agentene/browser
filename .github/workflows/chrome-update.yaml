@@ -35,6 +35,7 @@ on:
 permissions:
   contents: write # push the update branch
   pull-requests: write # open/update the bump PR
+  issues: write # open/close the single tracking issue when bump PR checks fail
 
 concurrency:
   group: chrome-update
@@ -222,7 +223,7 @@ jobs:
             dependencies
 
       - name: Enable auto-merge (squash once CI is green)
-        if: steps.change.outputs.kind != 'none' && env.HAS_PAT == 'true'
+        if: steps.change.outputs.kind != 'none' && env.HAS_PAT == 'true' && steps.pr.outputs.pull-request-number != ''
         env:
           GH_TOKEN: ${{ env.PR_TOKEN }}
           PR: ${{ steps.pr.outputs.pull-request-number }}
@@ -234,3 +235,48 @@ jobs:
           if ! gh pr merge "$PR" --auto --squash; then
             echo "::warning::gh pr merge --auto failed — enable 'Allow auto-merge' in repo settings (Settings > General > Pull Requests), or merge the PR manually."
           fi
+
+      - name: Watch bump PR checks and alert on persistent CI failures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ISSUE_TITLE="Chrome update PR CI failing"
+          pr_json="$(gh pr list --head chore/chrome-update --state open --limit 1 --json number,url,headRefOid,statusCheckRollup)"
+          pr_number="$(printf '%s' "$pr_json" | jq -r '.[0].number // empty')"
+          existing_issue="$(gh issue list --state open --search "\"${ISSUE_TITLE}\" in:title" --json number,title | jq -r --arg t "$ISSUE_TITLE" '.[] | select(.title == $t) | .number' | head -n 1)"
+
+          if [ -z "$pr_number" ]; then
+            if [ -n "$existing_issue" ]; then
+              gh issue close "$existing_issue" --comment "No open \`chore/chrome-update\` PR remains; closing tracking issue."
+            fi
+            exit 0
+          fi
+
+          pr_url="$(printf '%s' "$pr_json" | jq -r '.[0].url')"
+          head_sha="$(printf '%s' "$pr_json" | jq -r '.[0].headRefOid')"
+          failed="$(printf '%s' "$pr_json" | jq -r '
+            .[0].statusCheckRollup // []
+            | map(select(
+                (.conclusion // "" | IN("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"))
+                or (.state // "" | IN("FAILURE", "ERROR"))
+              ))
+            | map("- " + (.name // .context // "check") + " (" + (.conclusion // .state) + ")")
+            | unique | join("\n")
+          ')"
+
+          if [ -z "$failed" ]; then
+            if [ -n "$existing_issue" ]; then
+              gh issue close "$existing_issue" --comment "Checks on ${pr_url} (\`${head_sha}\`) are no longer failing; closing tracking issue."
+            fi
+            exit 0
+          fi
+
+          body="$(printf 'Automatic Chrome update PR %s (commit `%s`) has failing CI checks:\n\n%s\n' "$pr_url" "$head_sha" "$failed")"
+          if [ -n "$existing_issue" ]; then
+            gh issue comment "$existing_issue" --body "$body"
+          else
+            gh issue create --title "$ISSUE_TITLE" --body "$body"
+          fi
+          echo "::error::${pr_url} has failing CI checks — see tracking issue"
+          exit 1

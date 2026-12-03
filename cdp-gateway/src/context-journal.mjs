@@ -98,28 +98,36 @@ export class ContextJournal {
   // bounds of closed before hibernation) is dropped for good.
   forget(key) {
     this.#drop(this.states, this.#states, key);
+    if (this.blockers.has('size') && this.bytes <= 8 * 1024 * 1024) this.blockers.delete('size');
   }
 
   record(msg, result) {
     const { method, params: p = {} } = msg;
     let key;
+    let paramsToStore = p;
     const [domain, action] = method.split('.');
     if (DOMAINS.has(domain) && ['enable', 'disable'].includes(action)) key = `${domain}.enabled`;
     else if (SETTERS.has(method)) key = method.replace('.clear', '.set').replace('Fetch.disable', 'Fetch.enable');
     else if (method === 'Page.createIsolatedWorld') key = `world:${p.frameId}:${p.worldName}`;
     else if (method === 'Page.addScriptToEvaluateOnNewDocument') key = `script:${result.identifier}`;
     else if (method === 'Page.removeScriptToEvaluateOnNewDocument') this.forget(`script:${p.identifier}`);
-    else if (method === 'Runtime.addBinding') key = `binding:${p.name}:${p.executionContextName ?? ''}`;
+    else if (method === 'Runtime.addBinding') key = `binding:${p.name}:${p.executionContextName ?? ''}:${p.executionContextId ?? ''}`;
     else if (method === 'Runtime.removeBinding') {
       for (const k of this.states.keys()) if (k.startsWith(`binding:${p.name}:`)) this.forget(k);
     } else if (method === 'Browser.resetPermissions') {
       for (const k of this.states.keys()) if (k.startsWith('permission:')) this.forget(k);
-    } else if (method === 'Browser.grantPermissions' || method === 'Browser.setPermission') {
+    } else if (method === 'Browser.grantPermissions') {
+      key = `permission:${method}:${p.origin ?? ''}:${p.browserContextId ?? ''}`;
+      const existing = this.states.get(key)?.params?.permissions;
+      if (Array.isArray(existing) && Array.isArray(p.permissions)) {
+        paramsToStore = { ...p, permissions: [...new Set([...existing, ...p.permissions])] };
+      }
+    } else if (method === 'Browser.setPermission') {
       key = `permission:${method}:${p.origin ?? ''}:${JSON.stringify(p.permission ?? '')}`;
     } else if (method === 'Runtime.evaluate' && result.result?.objectId
       && ['UtilityScript', 'InjectedScript'].includes(result.result.className)) {
       if (helperScript(p.expression, result.result.className)) {
-        this.#set(this.helpers, this.#helpers, result.result.objectId, { msg, contextId: p.contextId });
+        this.#set(this.helpers, this.#helpers, result.result.objectId, { msg, contextId: p.contextId, uniqueContextId: p.uniqueContextId });
       } else this.blockers.set('helper', 'unrecognized Playwright helper; update gateway compatibility before hibernating');
     } else if (method === 'Runtime.releaseObject') this.#drop(this.helpers, this.#helpers, p.objectId);
     else if (method === 'Runtime.releaseObjectGroup' && typeof p.objectGroup === 'string') {
@@ -144,8 +152,9 @@ export class ContextJournal {
       && !['Page.removeScriptToEvaluateOnNewDocument', 'Runtime.removeBinding', 'Browser.resetPermissions'].includes(method)) {
       this.blockers.set(method, `${method} state cannot be replayed`);
     }
-    if (key) this.#set(this.states, this.#states, key, { method, params: structuredClone(p), result });
-    if ((key || method === 'Runtime.evaluate') && this.bytes > 8 * 1024 * 1024) this.blockers.set('size', 'context replay state exceeds 8 MiB');
+    if (key) this.#set(this.states, this.#states, key, { method, params: structuredClone(paramsToStore), result });
+    if (this.bytes > 8 * 1024 * 1024) this.blockers.set('size', 'context replay state exceeds 8 MiB');
+    else if (this.blockers.has('size')) this.blockers.delete('size');
   }
 
   get controlled() {
@@ -154,7 +163,23 @@ export class ContextJournal {
       || ['Fetch.enable', 'Network.setExtraHTTPHeaders', 'Network.setUserAgentOverride', 'Emulation.setUserAgentOverride'].includes(method));
   }
 
-  clearWorld(id) {
-    for (const [objectId, h] of this.helpers) if (id === undefined || h.contextId === id) this.#drop(this.helpers, this.#helpers, objectId);
+  clearWorld(id, uniqueId) {
+    for (const [objectId, h] of this.helpers) {
+      if (id === undefined || h.contextId === id || (uniqueId && h.uniqueContextId === uniqueId)) {
+        this.#drop(this.helpers, this.#helpers, objectId);
+      }
+    }
+    if (id === undefined) {
+      this.blockers.delete('helper');
+      for (const k of this.states.keys()) {
+        if (k.startsWith('world:')) this.forget(k);
+        else if (k.startsWith('binding:') && this.states.get(k)?.params?.executionContextId !== undefined) this.forget(k);
+      }
+    } else {
+      for (const [k, state] of this.states) {
+        if (k.startsWith('binding:') && state.params?.executionContextId === id) this.forget(k);
+      }
+    }
+    if (this.blockers.has('size') && this.bytes <= 8 * 1024 * 1024) this.blockers.delete('size');
   }
 }
