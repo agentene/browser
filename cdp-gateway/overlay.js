@@ -441,7 +441,8 @@
       addSeg(l, node, seg);
     }
     if (kind === 'text') {
-      seg.s = (seg.s + op.s).slice(-MAX_TEXT);
+      const chars = [...(seg.s + op.s)];
+      seg.s = chars.slice(-MAX_TEXT).join('');
       seg.node.textContent = seg.s;
       seg.node.classList.add('text-last');
     } else {
@@ -587,8 +588,10 @@
   }
   function clearDrawing() {
     for (const c of [...pointers.keys(), ...shownBadges.keys()]) forget(c);
+    clearTimeout(lastLine?.timer);
     lines.replaceChildren();
     lastLine = null;
+    stage.querySelectorAll('.click, .wheel').forEach((n) => n.remove());
   }
 
   document.addEventListener('visibilitychange', () => {
@@ -597,7 +600,7 @@
   });
   window.addEventListener('resize', layout);
   // what a resize does not tell (an element swapped, one moved): the once-a-second look
-  setInterval(() => { if (ws) layout(); }, 1000);
+  setInterval(() => { if (ws && serverMode !== 'off') layout(); }, 1000);
 
   // for the sidebar's settings (panel.js)
   window.AgenteneInputOverlay = {

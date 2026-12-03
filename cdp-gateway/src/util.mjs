@@ -41,6 +41,7 @@ export function run(cmd, args, { timeout = HELPER_TIMEOUT_MS } = {}) {
 export function output(cmd, args, { timeout = HELPER_TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
     const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'] });
+    child.stdout.setEncoding('utf8');
     let out = '';
     child.stdout.on('data', (chunk) => { out += chunk; });
     const timer = setTimeout(() => {

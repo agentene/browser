@@ -27,6 +27,10 @@ import { withRequestLanguage } from './language.mjs';
 import { watchWebSession } from './web-session.mjs';
 
 const wss = new WebSocketServer({ noServer: true, ...WS_OPTIONS });
+// Console WebSockets (/console/ws, /console/overlay, /console/ws/session) are
+// server-push-only; cap incoming client payloads instead of sharing the 256 MiB
+// CDP frame limit.
+const consoleWss = new WebSocketServer({ noServer: true, maxPayload: 4096 });
 // the console's WebSockets, the only ones the web UI port may open
 const CONSOLE_SOCKETS = new Map([['/console/ws', 'console']]);
 if (OVERLAY_AVAILABLE) CONSOLE_SOCKETS.set('/console/overlay', 'overlay');
@@ -125,7 +129,8 @@ async function upgrade(req, socket, head, resolveTarget) {
   // upstream would be left open
   let adopted = false;
   socket.once('close', () => { if (!adopted) target.upstream?.close(); });
-  wss.handleUpgrade(req, socket, head, (client) => {
+  const wsServer = target.kind === 'browser' || target.kind === 'page' ? wss : consoleWss;
+  wsServer.handleUpgrade(req, socket, head, (client) => {
     adopted = true;
     if (target.kind === 'browser') new Mux(client, clientAddress(req), target.upstream);
     else if (target.kind === 'console') subscribe(client);

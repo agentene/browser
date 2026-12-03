@@ -38,6 +38,7 @@
 // only logged and answered as {error: 'internal error', code: 'internal'}.
 // The state lives in AUTH_FILE (store.mjs).
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -78,7 +79,9 @@ const limiter = new Limiter();
 const cdpLimiter = new Limiter();
 const PAGE = fs.readFileSync(path.join(ROOT, 'page.html'), 'utf8');
 const UI = fs.readFileSync(path.join(ROOT, 'ui.js'));
+const UI_ETAG = `"${crypto.createHash('sha256').update(UI).digest('hex')}"`;
 const CLIENT = fs.readFileSync(path.join(ROOT, 'client.js'));
+const CLIENT_ETAG = `"${crypto.createHash('sha256').update(CLIENT).digest('hex')}"`;
 
 // --- request helpers -------------------------------------------------------------
 
@@ -362,7 +365,13 @@ async function route(req, res) {
     return page(req, res, mode, 401);
   }
   if ((p === '/ui.js' || p === '/client.js') && req.method === 'GET') {
-    return send(res, 200, p === '/ui.js' ? UI : CLIENT, { 'Content-Type': 'text/javascript; charset=UTF-8', 'Cache-Control': 'no-cache' });
+    const isUi = p === '/ui.js';
+    const etag = isUi ? UI_ETAG : CLIENT_ETAG;
+    const inm = req.headers['if-none-match'];
+    if (typeof inm === 'string' && inm.split(',').some((t) => { const v = t.trim(); return v === '*' || v.replace(/^W\//, '') === etag; })) {
+      return send(res, 304, undefined, { ETag: etag, 'Cache-Control': 'no-cache' });
+    }
+    return send(res, 200, isUi ? UI : CLIENT, { 'Content-Type': 'text/javascript; charset=UTF-8', 'Cache-Control': 'no-cache', ETag: etag });
   }
   const m = p.match(/^\/api\/([a-z]+)$/);
   if (m) return api(req, res, m[1]);

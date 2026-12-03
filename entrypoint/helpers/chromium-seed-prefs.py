@@ -18,7 +18,8 @@ except (OSError, ValueError):
 # a file holding something else (or nothing readable) starts over
 if not isinstance(prefs, dict):
     prefs = {}
-prefs.setdefault("intl", {})
+if not isinstance(prefs.get("intl"), dict):
+    prefs["intl"] = {}
 prefs["intl"]["accept_languages"] = langs
 prefs["intl"]["selected_languages"] = langs
 # HTTPS-First balanced mode is switched by this PREF, not by the
@@ -49,11 +50,14 @@ try:
         os.fchmod(fd, mode)
     except OSError:
         pass  # a nicety; the odd filesystem refuses it
-    with os.fdopen(fd, "w") as target:
+    raw_fd = fd
+    fd = None  # ownership transferred to os.fdopen()
+    with os.fdopen(raw_fd, "w") as target:
         json.dump(prefs, target)
         target.flush()
         os.fsync(target.fileno())
     os.replace(tmp, path)
+    tmp = None
 except OSError as error:
     sys.exit(f"chromium-seed-prefs: cannot write {path}: {error}")
 finally:

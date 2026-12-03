@@ -27,6 +27,7 @@ export function extendWatches({ sid, exp }) {
 }
 
 export function watchSession(session, res) {
+  if (res.destroyed || res.socket?.destroyed) return;
   const { sid } = session;
   const group = sessions.get(sid) ?? { watches: new Set(), exp: 0 };
   sessions.set(sid, group);

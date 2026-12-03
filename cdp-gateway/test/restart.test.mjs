@@ -128,6 +128,6 @@ test('the gateway survives a floating rejection (logged) and ends an uncaught ex
     assert.match(out, /uncaught exception: .*boom in a timer/);
     // the browsers are closed first, the way a signal closes them
     assert.match(out, /uncaught exception: closing the gateway and 0 context\(s\)/);
-    assert.ok(out.indexOf('uncaught exception: closing') < out.lastIndexOf('uncaught exception:') || true);
+    assert.ok(out.indexOf('uncaught exception: Error: boom in a timer') < out.indexOf('uncaught exception: closing the gateway'));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

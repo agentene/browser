@@ -32,17 +32,22 @@ export async function targetAddress(targetId, wakeReason) {
   for (const context of contexts.values()) {
     const known = context.session?.targets.has(targetId) || context.snapshot?.tabs.some((t) => t.id === targetId);
     if (known && wakeReason) await context.wake(wakeReason);
+  }
+  const probes = [];
+  for (const context of contexts.values()) {
     if (context.state !== 'running') continue;
     let id;
     try { id = context.physicalTarget(targetId); } catch { continue; }
     const pipe = context.pipe;
-    if (await pipe?.call('Target.getTargetInfo', { targetId: id }).then(() => true, () => false)) {
-      return { pipe, id, context };
-    }
+    if (!pipe) continue;
+    probes.push(pipe.call('Target.getTargetInfo', { targetId: id })
+      .then(() => ({ pipe, id, context }), () => null));
   }
-  if (mainBrowser.running) {
+  if (mainBrowser.running && mainBrowser.pipe) {
     const pipe = mainBrowser.pipe;
-    if (await pipe.call('Target.getTargetInfo', { targetId }).then(() => true, () => false)) return { pipe, id: targetId, context: null };
+    probes.push(pipe.call('Target.getTargetInfo', { targetId })
+      .then(() => ({ pipe, id: targetId, context: null }), () => null));
   }
-  return null;
+  const results = await Promise.all(probes);
+  return results.find(Boolean) ?? null;
 }

@@ -336,7 +336,6 @@
       settingsBtn.setAttribute('aria-pressed', String(open));
       showError(null);
       $('.settings-status').textContent = '';
-      settingsEditor.update(serverSettings);
       if (open) $('.settings-title').focus();
       else settingsBtn.focus();
     }
@@ -604,10 +603,17 @@
       v.meta = el('div', { class: 'meta' });
       v.img = el('img', { class: 'thumb', alt: '' });
       v.title = el('div', { class: 'cur-title' });
-      const shot = el('div', { class: 'shot', title: t('shotTitle') }, v.img, v.title);
-      shot.onclick = () => {
+      const shot = el('div', { class: 'shot', title: t('shotTitle'), tabindex: '0', role: 'button' }, v.img, v.title);
+      const activateShot = () => {
         const current = browsers.get(name)?.current;
         if (current) focusTab(name, current);
+      };
+      shot.onclick = activateShot;
+      shot.onkeydown = (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          activateShot();
+        }
       };
       v.list = el('ul', { class: 'tabs' });
       v.tabview = el('div', { class: 'tabview' }, shot, el('div', { class: 'tabs-box' }, v.list));
@@ -817,7 +823,6 @@
         connected = true;
         touched.forEach(update);
         renderSummary();
-        settingsEditor.update(serverSettings);
         if (restarting && restartDisconnected && snapshot) {
           restartReady = true;
           finishRestart();

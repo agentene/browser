@@ -63,8 +63,8 @@ export function send(res, status, body, type = 'application/json; charset=UTF-8'
 // content's hash: it changes exactly when the script does, whatever the
 // gateway's version or uptime. (nginx weakens it to W/"..." when it
 // compresses on the way out; that is matched here.)
-export function sendScript(res, req, body, type) {
-  const etag = `"${createHash('sha256').update(body).digest('hex')}"`;
+export function sendScript(res, req, body, type, precomputedEtag) {
+  const etag = precomputedEtag ?? `"${createHash('sha256').update(body).digest('hex')}"`;
   // only a GET or HEAD may be answered with a 304
   if ((req.method === 'GET' || req.method === 'HEAD') && matches(req.headers['if-none-match'], etag)) {
     res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache' });

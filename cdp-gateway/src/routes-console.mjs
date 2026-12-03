@@ -13,6 +13,7 @@
 //   PATCH  /console/api/settings            change some: {section: {key: value}}
 //   GET/POST /console/api/restart             capability / restart the container
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { notifyChange } from './changes.mjs';
@@ -35,6 +36,17 @@ const FILES = {
   '/console/panel.js': ['panel.js', 'text/javascript; charset=UTF-8'],
   '/console/overlay.js': ['overlay.js', 'text/javascript; charset=UTF-8'],
 };
+const STATIC_CACHE = new Map(); // pathname -> { body, etag }
+
+async function loadStatic(pathname, file) {
+  let cached = STATIC_CACHE.get(pathname);
+  if (!cached) {
+    const body = await fs.readFile(path.join(ROOT, file));
+    cached = { body, etag: `"${createHash('sha256').update(body).digest('hex')}"` };
+    STATIC_CACHE.set(pathname, cached);
+  }
+  return cached;
+}
 
 // Why an action the console asked for did not happen — the capacity, a
 // browser that did not start, a tab that is gone — reaches the client as a
@@ -62,10 +74,10 @@ export async function consoleRoute(req, res, url, restart) {
   }
   if (FILES[p]) {
     const [file, type] = FILES[p];
-    const body = await fs.readFile(path.join(ROOT, file));
+    const { body, etag } = await loadStatic(p, file);
     // the scripts never change within a run and are asked for on every page
     // load: a reload that changed nothing is a 304 (respond.mjs)
-    if (type.startsWith('text/javascript')) sendScript(res, req, body, type);
+    if (type.startsWith('text/javascript')) sendScript(res, req, body, type, etag);
     else send(res, 200, body, type);
     return true;
   }
@@ -155,7 +167,7 @@ export async function consoleRoute(req, res, url, restart) {
     if (!context) throw new HttpError(404, 'context not found');
     if (!CONSOLE_ACTIONS) throw new HttpError(403, 'console browser actions are disabled');
     try { await (action === 'wake' ? context.wake('console wake') : context.hibernate()); }
-    catch (err) { throw new HttpError(409, err.message); }
+    catch (err) { throw refused(err); }
     send(res, 200, { ok: true, state: context.state });
     return true;
   }
@@ -176,7 +188,12 @@ export async function consoleRoute(req, res, url, restart) {
       send(res, 409, { error: `the main browser is ${mainBrowser.state}` });
       return true;
     }
-    try { focused = await focus(name, targetId); } catch (err) { throw refused(err); }
+    let decodedTarget;
+    if (targetId !== undefined) {
+      try { decodedTarget = decodeURIComponent(targetId); }
+      catch { throw new HttpError(400, 'malformed tab id'); }
+    }
+    try { focused = await focus(name, decodedTarget); } catch (err) { throw refused(err); }
     if (!focused) {
       send(res, 404, { error: 'nothing to focus' });
     } else {

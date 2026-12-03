@@ -45,8 +45,8 @@ docker run -d --name cdp-smoke -e LISTEN_ADDR=0.0.0.0 -p 127.0.0.1:9222:9222 -e 
 curl -sf http://127.0.0.1:9222/json/version | jq -e '.Browser and .webSocketDebuggerUrl'
 docker rm -f cdp-smoke
 
-# Web-UI path (CDP off)
-docker run -d --name web-smoke -e LISTEN_ADDR=0.0.0.0 -p 127.0.0.1:8080:80 -e ENABLE_CDP=false \
+# Web-UI path (CDP off, login off)
+docker run -d --name web-smoke -e LISTEN_ADDR=0.0.0.0 -p 127.0.0.1:8080:80 -e ENABLE_CDP=false -e ENABLE_AUTH=false \
   agentene/browser:latest
 curl -sf http://127.0.0.1:8080/browser/ | grep -qi '<html'
 docker rm -f web-smoke
@@ -62,17 +62,18 @@ CI's `verify` job additionally smoke-tests the web UI, the CDP gateway and the W
 | `docker-entrypoint.sh` | PID-1 supervisor: Xvfb + picom (or labwc), PulseAudio, Selkies, Chromium (+ CDP gateway), nginx — a thin `main()` over the modules below |
 | `entrypoint/lib/` | supervisor modules, one per concern (`config.sh` holds the env knob reference + defaults, `nginx.sh` generates the nginx config) |
 | `entrypoint/helpers/` | service helpers (labwc helpers, window lock, screen follower, profile seeding); `x11-desktop-background.c` is compiled with warnings as errors in the Dockerfile |
-| `patches/` | Build-time swaybg fixes (`swaybg-memfd.patch`: checked anonymous buffers; `swaybg-center-surfaces.patch`: a solid color and image-sized subsurface instead of a full-screen bitmap; upstream archive + checksum pinned in `Dockerfile`) |
-| `entrypoint/assets/` | static files the services use (`desktop-background.png`, the desktop background picture) |
+| `patches/` | Build-time swaybg fixes (`swaybg-memfd.patch`: checked anonymous buffers; `swaybg-center-surfaces.patch`: a solid color and image-sized subsurface instead of a full-screen bitmap; upstream archive + checksum pinned in `Dockerfile`), plus `brand-selkies.py` (titles, icons and manifests for the bundled Selkies web client) |
+| `entrypoint/assets/` | static files the services use (`desktop-background.png` for the desktop background; `chrome-logo.png` for the Selkies web icons) |
 | `compose.yaml` | base compose file |
 | `compose.https.yaml`, `compose.gpu.yaml`, `compose.gpu-nvidia.yaml`, `compose.host.yaml` | opt-in overlays: HTTPS, Intel/AMD GPU, NVIDIA GPU, host networking |
 | `cdp-gateway/` | CDP gateway (always in front of the CDP port): Node service (`gateway.mjs` entry, modules in `src/`, unit tests in `test/`) + web `/console/` dashboard on a separate Unix socket |
+| `auth-server/` | built-in web login (`ENABLE_AUTH=true`) and optional CDP API key: dependency-free Node service (`server.mjs`, modules in `src/`, unit tests in `test/`) + setup/login/account page and shared auth client scripts |
 | `.env.example` | documented deployment configuration template (runtime preferences live in web Settings) |
 | `update-chrome-node.mjs` | version-sync helper (Chrome for Testing ↔ Node) |
 | `VERSION` | the project version `X.Y.Z` (semver, bumped by hand); code releases are git-tagged `v<VERSION>` (e.g. `v0.1.0`), daily Chrome bumps publish image tag `<VERSION>-<chrome-version>` (e.g. `0.1.0-150.0.7871.100`) without a git tag |
 | `.github/workflows/ci.yaml` | lint → verify (read-only build + smoke tests; writes GHA cache) → release-tag (code: git tag `v<VERSION>`; Chrome bump: tagless) → publish (pushes from the warm GHA cache to GHCR + optional Docker Hub) |
 | `.github/workflows/chrome-update.yaml` | daily Chrome for Testing (Stable) watch → bump PR → auto-merge → release → `chore/chrome-update` branch cleanup (in `ci.yaml`) |
-| `.github/tests/` | the smoke tests CI runs against the built image; `lib/` holds their shared helpers (`smoke-lib.sh`, `lib.py`, `lib.mjs`, `cdp.mjs`) and the pinned, test-only Playwright CLIs |
+| `.github/tests/` | the smoke tests CI runs against the built image; `lib/` holds their shared helpers (`smoke-lib.sh`, `lib.py`, `lib.mjs`, `cdp.mjs`, `hibernation-smoke.sh`) and the pinned, test-only Playwright CLIs |
 | `.github/dependabot.yaml` | keeps the commit-SHA-pinned GitHub Actions current (weekly PRs to `dev`) |
 | `examples/` | CDP client examples |
 

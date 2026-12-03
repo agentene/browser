@@ -105,11 +105,14 @@ tls_generate_self_signed() {
     TLS_KEY="${gen_dir}/privkey.pem"
     log "HTTPS: no valid certificate found -> generating self-signed ${TLS_CERT} (CN=${TLS_SELF_SIGNED_CN})"
     rm -f "${TLS_CERT}" "${TLS_KEY}"
+    local san="DNS:${TLS_SELF_SIGNED_CN},IP:127.0.0.1,IP:::1"
+    [ "${TLS_SELF_SIGNED_CN}" = "localhost" ] || san="DNS:${TLS_SELF_SIGNED_CN},DNS:localhost,IP:127.0.0.1,IP:::1"
     openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 3650 \
         -keyout "${TLS_KEY}" -out "${TLS_CERT}" \
         -subj "/CN=${TLS_SELF_SIGNED_CN}" \
-        -addext "subjectAltName=DNS:${TLS_SELF_SIGNED_CN},DNS:localhost,IP:127.0.0.1" \
+        -addext "subjectAltName=${san}" \
         >/dev/null 2>&1 || die "self-signed certificate generation failed"
+    chmod 600 "${TLS_KEY}" || die "cannot tighten permissions on ${TLS_KEY}"
     tls_valid_for_nginx "${TLS_CERT}" "${TLS_KEY}" \
         || die "generated self-signed pair failed its own validation check"
 }

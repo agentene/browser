@@ -47,11 +47,14 @@ const ws = new WebSocket('ws+unix://' + socketPath + ':' + new URL(version.webSo
 await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
 const timer = setTimeout(() => { throw new Error('cookie probe timed out'); }, 10000);
 const command = (method, params = {}) => new Promise((resolve, reject) => {
-  ws.once('message', (frame) => {
+  const onMessage = (frame) => {
     const message = JSON.parse(frame);
+    if (message.id !== 1) return;
+    ws.off('message', onMessage);
     if (message.error) reject(new Error(message.error.message));
     else resolve(message.result);
-  });
+  };
+  ws.on('message', onMessage);
   ws.send(JSON.stringify({ id: 1, method, params }));
 });
 if (process.env.MODE === 'set') {

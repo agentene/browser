@@ -103,13 +103,15 @@ function savedListing(context) {
 async function tick() {
   const ops = [];
   const settings = settingsView();
-  if (JSON.stringify(settings) !== settingsSent) {
-    settingsSent = JSON.stringify(settings);
+  const settingsJson = JSON.stringify(settings);
+  if (settingsJson !== settingsSent) {
+    settingsSent = settingsJson;
     ops.push({ t: 'settings', settings });
   }
   const ai = workingTabs().map((tab) => ({ ...tab, id: contexts.get(tab.name)?.logicalTarget(tab.id) ?? tab.id }));
-  if (JSON.stringify(ai) !== aiSent) {
-    aiSent = JSON.stringify(ai);
+  const aiJson = JSON.stringify(ai);
+  if (aiJson !== aiSent) {
+    aiSent = aiJson;
     ops.push({ t: 'ai', ai });
   }
   const names = browserNames();

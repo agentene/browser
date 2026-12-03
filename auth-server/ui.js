@@ -262,6 +262,7 @@
   }
 
   function openLogin() {
+    if (!state) return;
     openDialog(() => [
       el('h3', {}, t('loginTitle')),
       el('p', {}, t('loginLead')),
@@ -294,7 +295,8 @@
   }
 
   function openApiKey() {
-    const isSet = !!state?.apiKey;
+    if (!state) return;
+    const isSet = !!state.apiKey;
     let input;
     openDialog(() => {
       input = el('input', { name: 'apiKey', class: 'aa-key', autocomplete: 'off', spellcheck: 'false', placeholder: t('apiKeyPlaceholder') });

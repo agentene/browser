@@ -17,6 +17,21 @@
 
 ---
 
+## 修复状态（同日分 4 批落地于 `dev`）
+
+全部可本地验证的 P0/P1/P2 项与绝大部分 P3 项已按批次修复并通过全量单测与静态检查（`cdp-gateway` **233/233**、`auth-server` **39/39**、`update-chrome-node` **5/5**、`compose-paths/ports` & `listen-address` 全过、`bash -n` / `node --check` / Python 语法编译全过；因本地无 Docker 守护进程，镜像构建及容器内 `hadolint` / `shellcheck` / 冒烟测试留待 CI 执行）：
+
+| 批次 | 提交 | 覆盖项 | 备注 |
+| --- | --- | --- | --- |
+| 第 1 批（安全加固） | `28ee743` | P0 #1–#4，P2 #13、#15、#16 | `chown -h` 与符号链接防御、GPU 附加组跳过 GID `0`/`0666`、封堵 `/__auth/check/*` 与 `/check/cdp` 限流、`scrypt` 异步 `acquire()` 并发槽位、悬空软链校验、`sameOrigin` 协议/端口规范化、socket 目录权限收紧 |
+| 第 2 批（网关/覆盖层/监管/启动） | `da049f4` | P0 #5，P1 #9–#12，P2 #17–#22、#30 | 输入覆盖层 `setInputGate` + `writeQueue` 消除密码 TOCTOU、闭源 Shadow DOM 启发式与 Wayland Scale、移除无效 `wait -n -t` 与僵尸进程清理、`CdpPipe`/`ContextSession`/`console-live`/`screencast` 生命周期加固、`ALLOWED_HOSTS`/`PORT_FORWARDS` 校验、内部 socket 健康检查、服务存活感知等待、Dockerfile `curl --retry` |
+| 第 3 批（CI/发版/Mux/吊销/UI） | `50f2ae2` | P1 #6–#8，P2 #14、#23–#29、#31 | `release-tag` 改用 `git show` 精确比对 `CHROME_VERSION`、`chrome-update` PR 检查与单 issue 告警、BuildKit 缓存按分支隔离并去冗余 `cache-to`、登出吊销持久化与重验、`Mux`/`ContextSession`/`Profile`/`StorageSync`/`MainBrowser` 边界修复、优雅停机、前端语言/断线重连/按钮状态修复 |
+| 第 4 批（性能/测试/卫生/文档） | 本提交 | P2 #32–#34，P3 各项 | 控制台去重渲染与 JSON 序列化缓存、Wayland `wlrctl` 过滤与 250ms 缓存、静态资源与 `/json/protocol` 内存缓存、控制台 WS `maxPayload: 4096`、`targetAddress` 并行探测、`overlay.js` 码点切片与清理、键盘无障碍、`browser.language` 规范化、单测去抖动与清理、CI 冒烟补充与超时保护、`update-chrome-node.mjs` / `examples/` 加固、双语文档与规范对齐 |
+
+> 未在本次改动的纯 CI 编排项：#8 的镜像 tar 跨 job 传递（需引入 SHA 锁定的 `actions/upload-artifact`）与 P3 的 `verify` 冒烟矩阵拆分，可在后续 CI 专项中配合真实运行结果调整。
+
+---
+
 ## P0 — 高危安全与隔离边界（5 项）
 
 ### 1. 容器内本地提权（`RUN_USER` → `root` PID 1）：符号链接穿透 `chown` 与重启期 root 覆盖写

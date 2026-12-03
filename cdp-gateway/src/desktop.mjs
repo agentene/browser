@@ -24,12 +24,30 @@ export async function applyRaiseNewWindows(on) {
 // The selected tab comes directly from Chrome over its pipe.
 let x11FrontPid = null;
 let frontWatch = null;
+// Short shared TTL cache + in-flight coalescing for Wayland `wlrctl` so
+// console-live and input-overlay do not spawn redundant subprocesses.
+const FRONT_CACHE_MS = 250;
+let waylandFrontCache = { at: 0, text: null };
+let waylandFrontInFlight = null;
+
+function readWaylandFocused() {
+  if (waylandFrontCache.text !== null && Date.now() - waylandFrontCache.at < FRONT_CACHE_MS) {
+    return Promise.resolve(waylandFrontCache.text);
+  }
+  waylandFrontInFlight ??= output('wlrctl', ['toplevel', 'list', 'state:focused'])
+    .then((text) => {
+      waylandFrontCache = { at: Date.now(), text };
+      return text;
+    })
+    .finally(() => { waylandFrontInFlight = null; });
+  return waylandFrontInFlight;
+}
 
 export async function frontBrowser(names) {
   if (!WAYLAND) return names.find((name) => browserPid(name) === x11FrontPid) ?? null;
-  const running = names.filter((name) => name !== 'main' || mainBrowser.running);
+  const running = names.filter((name) => Boolean(pipeOf(name)));
   if (!running.length) return null;
-  const focused = await output('wlrctl', ['toplevel', 'list', 'state:focused']);
+  const focused = await readWaylandFocused();
   for (const line of focused.split('\n')) {
     const name = running.find((candidate) => line.startsWith(`${appId(candidate)}:`));
     if (name) return name;
@@ -145,7 +163,11 @@ async function focusWindow(name, targetId) {
   const pipe = pipeOf(name);
   if (!pipe) return false;
   const context = contexts.get(name);
-  let id = targetId && (context?.physicalTarget(targetId) ?? targetId);
+  let id;
+  if (targetId) {
+    try { id = context?.physicalTarget(targetId) ?? targetId; }
+    catch { return false; }
+  }
   if (context && targetId) context.selected = targetId;
   const opened = !id && !(await pageInfos(pipe)).length;
   if (opened) ({ targetId: id } = await pipe.call('Target.createTarget', { url: 'about:blank' }));
@@ -169,6 +191,7 @@ async function focusWindow(name, targetId) {
 // Wayland labwc refuses activation requests that no user input led to, so
 // wlrctl activates the window through labwc's foreign-toplevel protocol.
 function raise(name) {
+  waylandFrontCache = { at: 0, text: null };
   if (WAYLAND) return run('wlrctl', ['toplevel', 'focus', `app_id:${appId(name)}`]);
   const pid = browserPid(name);
   return pid ? run('python3', [path.join(ROOT, 'raise-window.py'), String(pid)]) : 1;

@@ -17,6 +17,7 @@
 # service (its exit later stops the container).
 
 desktop_background_start() {
+    [ "${ENABLE_SELKIES}" = "true" ] || return 0
     local image="${ENTRYPOINT_HOME}/assets/desktop-background.png"
     log "starting the desktop background (${image##*/})"
     case "${DISPLAY_BACKEND}" in

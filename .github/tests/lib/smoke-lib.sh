@@ -46,8 +46,13 @@ smoke_cleanup_volume() {
     trap smoke_on_exit EXIT
 }
 
+smoke_cleanup_path() {
+    SMOKE_PATHS+=("$1")
+    trap smoke_on_exit EXIT
+}
+
 smoke_on_exit() {
-    local status=$? index container reader
+    local status=$? index container reader path
     local -a args=()
     for index in "${!SMOKE_CONTAINERS[@]}"; do
         container="${SMOKE_CONTAINERS[index]}"
@@ -66,6 +71,9 @@ smoke_on_exit() {
     for container in "${SMOKE_VOLUMES[@]}"; do
         docker volume rm "$container" >/dev/null 2>&1 || true
     done
+    for path in ${SMOKE_PATHS[@]+"${SMOKE_PATHS[@]}"}; do
+        [ -n "$path" ] && rm -rf "$path" 2>/dev/null || true
+    done
     exit "$status"
 }
 
@@ -75,7 +83,7 @@ smoke_on_exit() {
 # ws_code <curl args...>     The same for a WebSocket handshake. The runner's
 #                             curl has no ws:// scheme: pass http(s):// URLs.
 # http_json <curl args...>   A request carrying the JSON content type.
-http_code() { curl -s -o /dev/null -w '%{http_code}' "$@" || true; }
+http_code() { curl -s --max-time 5 -o /dev/null -w '%{http_code}' "$@" || true; }
 WS_HEADERS=(-H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
 ws_code() { http_code "${WS_HEADERS[@]}" "$@"; }
 http_json() { curl -s -H 'Content-Type: application/json' "$@"; }

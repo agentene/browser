@@ -4,13 +4,21 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { Limiter } from '../src/limiter.mjs';
 import {
   AuthStore, SESSION_RENEW_AFTER_MS, SESSION_TTL_MS, apiKeyProblem, passwordProblem, usernameProblem,
 } from '../src/store.mjs';
 
-const tmpFile = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'auth-')), 'settings', 'auth.json');
+const tmpDirs = [];
+const tmpFile = () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'auth-'));
+  tmpDirs.push(dir);
+  return path.join(dir, 'settings', 'auth.json');
+};
+after(() => {
+  for (const dir of tmpDirs) fs.rmSync(dir, { recursive: true, force: true });
+});
 const error = async (fn) => {
   try {
     await fn();

@@ -125,13 +125,48 @@ export function repin(text, subs) {
   return next;
 }
 
-async function fetchJson(url) {
-  const res = await fetch(url, {
-    headers: { "accept": "application/json" },
-    signal: AbortSignal.timeout(20_000),
-  });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText} for ${url}`);
-  return res.json();
+async function fetchJson(url, retries = 3) {
+  let lastError;
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: { "accept": "application/json" },
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (res.ok) return await res.json();
+      lastError = new Error(`${res.status} ${res.statusText} for ${url}`);
+      if (res.status < 500 && res.status !== 429) throw lastError;
+    } catch (err) {
+      lastError = err;
+      if (err instanceof Error && /^\d{3} /.test(err.message) && !/^(429|5\d\d) /.test(err.message)) {
+        throw err;
+      }
+    }
+    if (attempt < retries) {
+      await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+    }
+  }
+  throw lastError;
+}
+
+export function pickNodeMajor(index) {
+  // index.json is newest-first. Collect the majors that have shipped LTS
+  // releases (r.lts is a non-empty codename string once the line goes LTS),
+  // then prefer the newest LTS major >= NODE_MIN_MAJOR; fall back to the
+  // newest even major (the upcoming LTS line) when no LTS qualifies.
+  const majorOf = (r) => parseInt(String(r?.version ?? "").replace(/^v/, "").split(".")[0], 10);
+  const ltsMajors = [
+    ...new Set(index.filter((r) => typeof r?.lts === "string" && r.lts.length > 0).map(majorOf)),
+  ].filter(Number.isInteger);
+  const allMajors = [...new Set(index.map(majorOf))].filter(Number.isInteger);
+  const pick = (majors) =>
+    majors.filter((m) => m >= NODE_MIN_MAJOR).sort((a, b) => b - a)[0] ?? null;
+  const nodeMajor = pick(ltsMajors) ?? pick(allMajors.filter((m) => m % 2 === 0));
+  if (nodeMajor === null) return { nodeMajor: null, nodeSource: null };
+  const nodeSource = ltsMajors.includes(nodeMajor)
+    ? `newest Node LTS major >= ${NODE_MIN_MAJOR}`
+    : `no LTS major >= ${NODE_MIN_MAJOR} -> newest even major`;
+  return { nodeMajor, nodeSource };
 }
 
 async function main() {
@@ -153,6 +188,8 @@ async function main() {
     entry = lkg.channels?.Stable ?? die("feed has no Stable channel");
   }
   const chromeVersion = entry.version;
+  if (typeof chromeVersion !== "string" || !VERSION_RE.test(chromeVersion))
+    die(`feed returned an invalid Chrome for Testing version: ${String(chromeVersion)}`);
   if (!entry.downloads?.chrome?.some((d) => d.platform === PLATFORM))
     die(`Chrome for Testing ${chromeVersion} has no ${PLATFORM} download`);
 
@@ -163,40 +200,27 @@ async function main() {
     const index = await fetchJson("https://nodejs.org/dist/index.json").catch(
       (e) => die(`cannot reach nodejs.org/dist: ${e.message}`),
     );
-    // index.json is newest-first. Collect the majors that have shipped LTS
-    // releases (r.lts is false until the line goes LTS), then prefer the
-    // newest LTS major >= NODE_MIN_MAJOR; fall back to the newest even
-    // major (the upcoming LTS line) when no LTS qualifies.
-    const majorOf = (r) => parseInt(r.version.replace(/^v/, "").split(".")[0], 10);
-    const ltsMajors = [
-      ...new Set(index.filter((r) => r.lts !== false).map(majorOf)),
-    ].filter(Number.isInteger);
-    const allMajors = [...new Set(index.map(majorOf))].filter(Number.isInteger);
-    const pick = (majors) =>
-      majors.filter((m) => m >= NODE_MIN_MAJOR).sort((a, b) => b - a)[0] ?? null;
-    nodeMajor = pick(ltsMajors) ?? pick(allMajors.filter((m) => m % 2 === 0));
+    const picked = pickNodeMajor(index);
+    nodeMajor = picked.nodeMajor;
+    nodeSource = picked.nodeSource;
     if (nodeMajor === null)
       die(`no released Node major satisfies >= ${NODE_MIN_MAJOR}`);
-    nodeSource = ltsMajors.includes(nodeMajor)
-      ? `newest Node LTS major >= ${NODE_MIN_MAJOR}`
-      : `no LTS major >= ${NODE_MIN_MAJOR} -> newest even major`;
   }
 
   log(`chrome for testing ${chromeVersion}`);
   log(`node ${nodeMajor} (${nodeSource})`);
 
   // --- 3. rewrite the pinned defaults — all of the files, or none -------------
-  // Every file is read and rewritten in memory first: a pin that is not
-  // where the script expects it stops the run before the first write.
+  // Every file is read and rewritten in memory first: a missing file or a pin
+  // that is not where the script expects it stops the run before the first write.
   const planned = [];
   for (const { file, subs } of rewrites(chromeVersion, nodeMajor)) {
     const abs = path.join(repoRoot, file);
     let text;
     try {
       text = readFileSync(abs, "utf8");
-    } catch {
-      log(`SKIP ${file} (not found)`);
-      continue;
+    } catch (e) {
+      die(`cannot read ${file}: ${e.message}`);
     }
     let next;
     try {

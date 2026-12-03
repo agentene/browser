@@ -26,7 +26,7 @@ docker run ─┬─ labwc       虚拟 Wayland 桌面(DISPLAY_BACKEND=x11 时�
 * **可实时观看的桌面** — 浏览器始终以**有头模式**运行在虚拟桌面上，默认使用 Wayland([labwc](https://labwc.github.io/))(`DISPLAY_BACKEND=x11` 时为 Xvfb/X11),[Selkies](https://github.com/selkies-project/selkies) 2.x 经 WebSocket/WebCodecs 把画面(含音频)串流到任意浏览器(WebRTC 可选)。自动化过程实时可见、可交互。
 * **持久化配置目录** — 通过 bind mount,cookies、登录态、扩展在容器重建后依然保留。
 * **支持 HTTPS** — 默认自动生成自签证书,也可挂载自己的证书;已存在的有效证书永远优先复用。
-* **合理的默认值** — UTC 时区、`en-US` 浏览器语言;时区通过部署变量设置，浏览器语言在 Web 配置页设置。
+* **合理的默认值** — UTC 时区、`自动` 浏览器语言（跟随调用方 `Accept-Language`，回退到 `en-US`）；时区通过部署变量设置，浏览器语言在 Web 配置页设置。
 
 ## 目录
 
@@ -168,7 +168,7 @@ await browser.close();  // 只关闭 CDP 会话,不关浏览器
 
 * 默认 context 使用**持久化配置目录**,登录态和 cookies 在多次运行间保留。
 * `curl http://localhost:9222/json/version` 是最快速的健康检查。
-* Puppeteer 同样适用:`puppeteer.connect({ browserURL: "http://localhost:9222" })`。它的 `browser.close()` 会发送 CDP `Browser.close`,这会关掉所有客户端共享的浏览器(由于容器托管着它,容器也会随之退出);网关会代为应答,只关闭该客户端自己的连接,效果等同于 `browser.disconnect()`。设置 `CDP_ALLOW_BROWSER_CLOSE=true` 则原样转发。
+* Puppeteer 同样适用:`puppeteer.connect({ browserURL: "http://localhost:9222" })`。它的 `browser.close()` 会发送 CDP `Browser.close`,这会关掉所有客户端共享的主浏览器(容器和网关会继续运行);网关会代为应答,只关闭该客户端自己的连接,效果等同于 `browser.disconnect()`。设置 `CDP_ALLOW_BROWSER_CLOSE=true` 则原样转发。
 * 设置了 [CDP API Key](#登录与-cdp-api-key) 之后,通过请求头携带:`chromium.connectOverCDP(url, { headers: { Authorization: "Bearer <key>" } })`(Puppeteer:`connect({ browserURL, headers })`;`examples/connect-playwright.mjs` 读取 `CDP_API_KEY`)。未设置时端点保持开放,与以前一样。
 * 网页无法使用 CDP API:凡是带 `Origin` 请求头的 CDP 请求(某个浏览器里网页发起的 WebSocket 握手或 `fetch`,比照 Chromium 的 `--remote-allow-origins` 规则检查)或 `Sec-Fetch-Site` 不是 `none` 的请求,网关一律拒绝(403)—— 网页的请求要么跨站、要么同站、要么(在 DNS rebinding 之后,即某个网站把自己的域名指向这个容器)同源,而同源 GET 连 `Origin` 都不带,只有 `Sec-Fetch-Site` 能把它和客户端请求区分开。因此无论是否设置了 API Key,你(或容器自己的浏览器)打开的任何网站都无法接管浏览器。Playwright、Puppeteer 等 CDP 客户端既不发 `Origin` 也不发 `Sec-Fetch-*`,不受影响;在地址栏打开 `/json/version`(`Sec-Fetch-Site: none`)也不受影响。需要放行某个页面(例如 DevTools 前端 `devtools://devtools`)时,把它的 origin 写进 `CDP_ALLOW_ORIGINS`。少数非浏览器客户端也会发送 `Origin` —— 例如 Python 的 `websocket-client`,除非传入 `suppress_origin=True` —— 它们会收到 403,与 Chromium 111 起自身的行为一致;网关日志里会写明被拒绝的 origin。
 * `/json/new` 只接受 `PUT`,与 Chromium 本身一致(`GET` 返回 405),因此一个链接或图片无法打开标签页。
@@ -212,13 +212,13 @@ CDP 控制台在 **`http://localhost:8080/console/`**,由 Web HTTP/HTTPS 入口�
 
 在 Selkies 关闭 context 的最后一个窗口,或关闭最后一个标签时,会清空标签并退出浏览器进程,释放运行名额。context、profile(包括 cookie 和 localStorage)及所属 CDP 连接保留。控制台和侧边栏中的 **关闭中**、**已停止**、**启动中** 只显示状态,不附带标签数量。已停止的卡片提供 **启动浏览器** 按钮,打开的新窗口只含一个空白标签,不恢复已关闭的标签;**正在唤醒** 专用于休眠恢复。CDP 指令也能重新启动同一个 context;`newPage()` 只创建一个新页面。**休眠** 则先保存打开的标签再退出进程,**唤醒** 时恢复。多个窗口只关闭其中一个时,其他窗口继续运行。新建后尚未打开过页面的 context 会保持运行,供客户端完成初始化。若还有额外无痕 context 或无法跨进程保留的活跃 CDP 状态,空浏览器会继续运行。已停止的 profile 保留到删除、客户端断开或容器重启;休眠保留上限只作用于已休眠的 profile。
 
-每个隔离 context 有自己的浏览器边框颜色,与控制台卡片颜色一致,方便在桌面上区分窗口。控制台页面的状态只通过 `/console/ws` WebSocket 获取:连上时先收到一份全量快照,之后只收变化;页面上的操作则是 `/console/api/` 下的普通 HTTP 请求,所有写操作(`POST`/`PATCH`/`DELETE`)都必须带 `X-CDP-Console: 1` 请求头,跨站表单无法发送它。控制台(以及下面的侧边栏)支持英文和简体中文:默认跟随浏览器语言,可在配置页(标题栏的齿轮按钮)里切换(按浏览器记住)。
+每个隔离 context 有自己的浏览器边框颜色,与控制台卡片颜色一致,方便在桌面上区分窗口。控制台页面的状态只通过 `/console/ws` WebSocket 获取:连上时先收到一份全量快照,之后只收变化;页面上的操作则是 `/console/api/` 下的普通 HTTP 请求,所有写操作(`POST`/`PATCH`/`DELETE`)都必须带 `X-CDP-Console: 1` 请求头,跨站表单无法发送它。控制台(以及下面的侧边栏)支持英文和简体中文:在默认的 `自动` 语言下跟随观看端浏览器语言(`Accept-Language`),在配置页(标题栏的齿轮按钮)中选择显式语言后,会作为 `browser.language` 保存在服务端,同时用于控制台界面与新启动的浏览器。
 
 点击标题栏的齿轮后，浏览器卡片区域切换为独立配置页，标题栏保留。配置内容可以滚动，底部操作栏固定显示：左侧为红色 **重启**，右侧为 **保存并应用** 和 **取消**。语言、*最新活跃窗口切到最前* 和*AI 操作展示* 都在点击 **保存并应用** 后才生效，不会因此重启容器。点击 **取消**、再次点击齿轮或按 Escape 会返回卡片列表并丢弃这些未保存修改；关闭侧边栏也会丢弃。*访问控制* 中的账号和 API Key 继续通过各自弹窗单独保存，配置页的取消不会撤销弹窗内已经保存的修改。
 
 **重启** 会立即重启整个容器，不弹出确认，也不保存待提交的修改。CDP 客户端会断开，隔离 context 会被清理；主浏览器正常关闭，将配置数据写入磁盘。页面等待网关恢复后自动刷新。此操作依赖 Docker 的重启策略：Compose 已设置 `restart: always`；使用 `docker run` 时需加 `--restart always`（没有重启策略时，容器退出后会保持停止）。`CDP_CONSOLE_RESTART=false` 隐藏按钮并禁用重启 API。`GET /console/api/restart` 返回 `{ "enabled": true|false }`；`POST` 接受重启后返回 HTTP 202 和 `{ "ok": true }`，沿用控制台写操作的 Web 登录校验及 `X-CDP-Console: 1` 请求头。
 
-桌面上新打开的浏览器窗口(例如新隔离 context 的窗口)默认会切到最前,和一般窗口管理器的行为一样。在同一个配置页里关闭 *最新活跃窗口切到最前*,之后新窗口就会开在当前最前窗口的后面,自动化任务不会抢走你正在看的窗口;「Show」仍然可以把任意窗口切到最前。开关只影响之后新打开的窗口,并保存在服务端:控制台的设置存放在 `/browser` 挂载下的 `/browser/settings/settings.json`(按分组组织的 JSON 对象,例如 `{"desktop": {"raiseNewWindows": false}}`),容器重启或重建后依然保留;这些设置没有对应的环境变量,控制台通过 `GET` / `PATCH /console/api/settings` 读取和修改。语言设置因人而异,仍保存在各自的浏览器里。桌面服务开启时可使用这个开关。Wayland 下由 labwc 在新窗口映射时、画出第一帧之前把它放到底层;X11 下由屏幕跟随进程代替缺失的窗口管理器(Chromium 改为请求它激活窗口,而不是自己置顶),因此不存在事后再切回去的过程。开关开启时，控制台不会去动它刚打开的窗口，由 labwc 自行把该窗口放到最前。
+桌面上新打开的浏览器窗口(例如新隔离 context 的窗口)默认会切到最前,和一般窗口管理器的行为一样。在同一个配置页里关闭 *最新活跃窗口切到最前*,之后新窗口就会开在当前最前窗口的后面,自动化任务不会抢走你正在看的窗口;「Show」仍然可以把任意窗口切到最前。开关只影响之后新打开的窗口,并保存在服务端:控制台的设置存放在 `/browser` 挂载下的 `/browser/settings/settings.json`(按分组组织的 JSON 对象,例如 `{"desktop": {"raiseNewWindows": false}}`),容器重启或重建后依然保留;这些设置没有对应的环境变量,控制台通过 `GET` / `PATCH /console/api/settings` 读取和修改。桌面服务开启时可使用这个开关。Wayland 下由 labwc 在新窗口映射时、画出第一帧之前把它放到底层;X11 下由屏幕跟随进程代替缺失的窗口管理器(Chromium 改为请求它激活窗口,而不是自己置顶),因此不存在事后再切回去的过程。开关开启时，控制台不会去动它刚打开的窗口，由 labwc 自行把该窗口放到最前。
 
 同一个控制台也放在了**实时桌面旁边**:把鼠标移到 Selkies 页面的右边缘,点出现的拉手即可展开(触屏上拉手常显)。拖动侧边栏的左边缘可以调整宽度,最宽为页面宽度的一半或 1000px(取较小者,按浏览器记住),卡片随宽度自适应,空间足够时并排显示。侧边栏提供与 `/console/` 相同的卡片和操作;*Show* 会直接在你正在看的串流里置顶对应窗口。nginx 把侧边栏脚本(`cdp-gateway/panel.js`)注入 Selkies 页面,使用与独立控制台相同的 `/console/api/` 和 `/console/ws` 入口,不依赖 `BROWSER_SUBPATH`。两者都跟随内置登录;WebSocket 还只接受同源页面的连接。Selkies 启用时侧边栏就会出现；关闭 CDP 时提供配置入口。
 
@@ -466,7 +466,7 @@ RUN_USER=0             # 不降权:所有进程以 root 运行
 
 ### 时区与语言
 
-默认值是对容器友好的 **UTC** 时区与**系统默认英语**(`en-US`)浏览器语言。时区仍通过环境变量设置；浏览器语言请在 Web 配置页的下拉框中选择，保存后对新启动的浏览器进程生效，无需重启容器:
+默认值是对容器友好的 **UTC** 时区与 **自动** 浏览器语言（跟随调用方 `Accept-Language`，回退到 `en-US`）。时区仍通过环境变量设置；浏览器语言请在 Web 配置页的下拉框中选择，保存后对新启动的浏览器进程生效，无需重启容器:
 
 ```bash
 # docker run
@@ -531,7 +531,7 @@ COMPOSE_FILE=compose.yaml:compose.gpu.yaml
 * 浏览器窗口由 labwc 最大化,保留标签栏和地址栏,并且始终锁定:只显示关闭按钮,双击/中键标签栏空白处无效,拖动窗口或窗口边缘(包括 Alt+拖动)都无法移动或调整大小,标签栏右键菜单里的「最小化」/「恢复」会在不到一秒内被撤销(负责撤销的监视进程在没有窗口时休眠,空桌面不占 CPU);弹出窗口和右键菜单由合成器原生合成(不需要 picom)。Alt+Tab 切换窗口;CDP 控制台的 *Show* 通过 labwc 把窗口提到最前。
 * labwc 自己的 60 Hz 帧时钟驱动浏览器,不论是否有人在看串流;被其他窗口挡住的窗口也照常渲染,所以自动化的行为与 Xvfb 上一致。
 * 鼠标指针只由 Selkies 客户端在本地绘制,没有串流延迟(labwc 自己的指针不进入视频画面 —— 否则它会延迟跟随,形成第二个"重影"指针)。指针始终是箭头:screencopy 不携带光标形状,所以不像 `x11` 那样有文本/手形光标。
-* Selkies 按浏览器窗口调整分辨率(**跟随观看窗口调整分辨率**,默认开启)时调整的是 labwc 的输出;设为 **跟随观看窗口调整分辨率** = `false` 时输出保持 **默认分辨率**。
+* Selkies 按浏览器窗口调整分辨率时会动态调整 labwc 的输出，初始尺寸使用 Web 配置页中的 **桌面分辨率**（默认 `1920x1080`）。
 * Chromium 走它原生的 Wayland/EGL 路径,不使用上面的 Vulkan 标志(Chromium 不支持 Wayland 下的 Vulkan)。
 * Selkies 通过 wlr-screencopy 采集 labwc(`PIXELFLUX_HOST_CAPTURE=zwlr`,由入口脚本设置)。labwc 也提供更新的 ext-image-copy-capture,pixelflux 会优先用它,但 labwc 无法导入 pixelflux 为它分配的 GPU 缓冲区,挂了 GPU 时串流根本起不来。
 

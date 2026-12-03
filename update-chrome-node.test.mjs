@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { parseArgs, repin, rewrites } from "./update-chrome-node.mjs";
+import { parseArgs, pickNodeMajor, repin, rewrites } from "./update-chrome-node.mjs";
 
 test("command line: no arguments is the latest Stable; one version is that version", () => {
   assert.deepEqual(parseArgs([]), { check: false, chrome: null, nodeMajor: null });
@@ -45,4 +45,16 @@ test("a pin that is not where the script expects it is an error, not a file left
   const [{ subs }] = rewrites("1.2.3.4", 99);
   assert.throws(() => repin("ARG CHROME_VERSION=1.0.0.0\n", subs), /pattern .* not found/);
   assert.equal(repin("ARG CHROME_VERSION=1.0.0.0\nARG NODE_VERSION=22\n", subs), "ARG CHROME_VERSION=1.2.3.4\nARG NODE_VERSION=99\n");
+});
+
+test("pickNodeMajor treats only non-empty LTS codenames as LTS", () => {
+  const index = [
+    { version: "v27.1.0", lts: undefined },
+    { version: "v26.0.0", lts: null },
+    { version: "v25.0.0", lts: "" },
+    { version: "v24.2.0", lts: "Krypton" },
+    { version: "v22.14.0", lts: "Jod" },
+  ];
+  assert.equal(pickNodeMajor(index).nodeMajor, 24);
+  assert.equal(pickNodeMajor([{ version: "v26.0.0", lts: false }, { version: "v25.0.0", lts: false }]).nodeMajor, 26);
 });

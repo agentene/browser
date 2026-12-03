@@ -29,7 +29,7 @@ export function parsePatch(schema, patch) {
       if (!field) throw new HttpError(400, `unknown setting "${section}.${key}"`);
       if (!field.valid(value)) throw new HttpError(400, `invalid value for "${section}.${key}"`);
       if (!available(field)) throw new HttpError(409, `"${section}.${key}" is not available here`);
-      changes.push([section, key, value]);
+      changes.push([section, key, field.normalize ? field.normalize(value) : value]);
     }
   }
   return changes;
