@@ -24,6 +24,7 @@ export class Screencast {
   // onFrame(jpeg): hands one out, false when it was not sent (unchanged);
   // onEnd(): the tab or its connection is gone.
   constructor(pipe, targetId, { interval, onFrame, onEnd }) {
+    this.pipe = pipe;
     this.id = targetId;
     this.interval = interval;
     this.onFrame = onFrame;
@@ -70,6 +71,10 @@ export class Screencast {
     } catch (err) {
       cdp?.close();
       if (this.closed) return;
+      if (pipe.closed) {
+        this.onEnd();
+        return;
+      }
       // The tab may have closed in between, or cannot be screencast at all
       // (the next tick drops the former). This object stays where it is and
       // asks again later itself, backing off; one line says why.

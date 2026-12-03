@@ -25,9 +25,17 @@ case "${1:-}" in
         ;;
 esac
 
-printf '%s\n' "$1" >/tmp/desktop-raise-new-windows || exit 1
+tmp="$(mktemp /tmp/desktop-raise-new-windows.XXXXXX)" || exit 1
+if ! printf '%s\n' "$1" >"${tmp}" || ! chmod 644 "${tmp}" || ! mv -f "${tmp}" /tmp/desktop-raise-new-windows; then
+    rm -f "${tmp}"
+    exit 1
+fi
 if [ "${DISPLAY_BACKEND:-}" = "wayland" ]; then
     ln -sfn "rc-raise-new-windows-$1.xml" /tmp/labwc/rc.xml || exit 1
-    # not running yet (entrypoint): it reads rc.xml when it starts
-    pkill -HUP -x labwc || true
+    # labwc is not running yet during entrypoint startup (no pid file yet);
+    # once running, signal its recorded PID directly with bash's builtin kill.
+    if [ -s /tmp/labwc/pid ]; then
+        read -r labwc_pid </tmp/labwc/pid || exit 1
+        kill -HUP "${labwc_pid}" || exit 1
+    fi
 fi

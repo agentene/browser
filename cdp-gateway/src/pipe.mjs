@@ -47,6 +47,9 @@ const SESSION_EVENTS = new Set(['Target.attachedToTarget', 'Target.detachedFromT
 // where it lands. A command wrapped in Target.sendMessageToTarget (the old,
 // non-flat sessions) is not looked into.
 const OBSERVED = /^(Input\.|Emulation\.(set|clear)DeviceMetricsOverride$)/;
+// Text-producing input methods that may be gated before writing to Chromium
+// so the focus/password check runs before subsequent commands move focus.
+const GATED_INPUT = /^Input\.(insertText|dispatchKeyEvent)$/;
 
 const CALL_TIMEOUT_MS = 15_000;
 // A client that has read nothing for this long while its browser waited for
@@ -71,6 +74,7 @@ export class CdpPipe extends EventEmitter {
   #forwarded = new Map(); // pipe id -> a connection's command: { conn, id, session, dispose }
   #sessions = new Map(); // sessionId -> the PipeConnection that owns it
   #stalls = new Map(); // connection whose client cannot keep up -> its stall timer
+  #inputGate = null; // optional pre-write gate for text input (input-overlay.mjs)
   closed = false;
   version = null; // Browser.getVersion, once the browser answered (launch.mjs)
 
@@ -115,16 +119,32 @@ export class CdpPipe extends EventEmitter {
     });
   }
 
+  // Register (or clear with null) an async gate called before text-producing
+  // Input.* commands are written to Chromium. Only set while an overlay
+  // viewer is watching in `text` mode.
+  setInputGate(fn) {
+    this.#inputGate = typeof fn === 'function' ? fn : null;
+  }
+
   // A connection of its own for a client: a browser-target session, or with
   // targetId a session of that target (what /devtools/page/<id> was).
   async connect({ targetId } = {}, timeout = CALL_TIMEOUT_MS) {
-    const { sessionId } = targetId === undefined
-      ? await this.call('Target.attachToBrowserTarget', {}, { timeout })
-      : await this.call('Target.attachToTarget', { targetId, flatten: true }, { timeout });
+    const detached = new Set();
+    const onDetached = (id) => detached.add(id);
+    this.on('detached', onDetached);
+    let sessionId;
+    try {
+      ({ sessionId } = targetId === undefined
+        ? await this.call('Target.attachToBrowserTarget', {}, { timeout })
+        : await this.call('Target.attachToTarget', { targetId, flatten: true }, { timeout }));
+    } finally {
+      this.off('detached', onDetached);
+    }
+    if (this.closed) throw new Error('the browser is gone');
+    if (detached.has(sessionId)) throw new Error('the target closed before attach completed');
     const conn = new PipeConnection(this, sessionId);
     if (targetId !== undefined) conn.targets.set(sessionId, targetId);
-    if (this.closed) conn.gone();
-    else this.#sessions.set(sessionId, conn);
+    this.#sessions.set(sessionId, conn);
     return conn;
   }
 
@@ -161,12 +181,48 @@ export class CdpPipe extends EventEmitter {
       sessionId = msg.sessionId;
     }
     const params = msg.params !== null && typeof msg.params === 'object' ? msg.params : {};
+    const targetId = conn.targets.get(sessionId);
+    const shouldGate = Boolean(this.#inputGate && targetId && typeof msg.method === 'string' && GATED_INPUT.test(msg.method));
+    if (shouldGate || conn.writeQueue) {
+      const prev = conn.writeQueue ?? Promise.resolve();
+      const step = prev.then(async () => {
+        if (this.closed || conn.readyState !== OPEN) {
+          cb?.(new Error('the connection is closed'));
+          return;
+        }
+        if (msg.sessionId !== undefined && this.#sessions.get(msg.sessionId) !== conn) {
+          if (msg.id !== undefined) {
+            conn.deliverObject({ id: msg.id, error: { code: -32001, message: 'Session with given id not found.' }, sessionId: msg.sessionId });
+          }
+          cb?.();
+          return;
+        }
+        let gated;
+        const currentTarget = conn.targets.get(sessionId);
+        if (shouldGate && currentTarget && this.#inputGate) {
+          try {
+            gated = await this.#inputGate({ conn, sessionId, targetId: currentTarget, msg });
+          } catch {
+            gated = { sensitive: true, vis: null };
+          }
+        }
+        this.#dispatch(conn, sessionId, msg, params, cb, gated);
+      });
+      conn.writeQueue = step.finally(() => {
+        if (conn.writeQueue === step) conn.writeQueue = null;
+      });
+      return;
+    }
+    this.#dispatch(conn, sessionId, msg, params, cb);
+  }
+
+  #dispatch(conn, sessionId, msg, params, cb, gated) {
     if (msg.method === 'Target.disposeBrowserContext') conn.contexts.delete(params.browserContextId);
     // The input overlay (input-overlay.mjs) watches what clients make the
     // pages see — only while a viewer has it open: no listener, no cost but
     // this count. The message is the object the gateway parsed anyway.
     if (this.listenerCount('input') && typeof msg.method === 'string' && OBSERVED.test(msg.method)) {
-      this.emit('input', { conn, sessionId, targetId: conn.targets.get(sessionId), msg });
+      this.emit('input', { conn, sessionId, targetId: conn.targets.get(sessionId), msg, gated });
     }
     let id;
     if (msg.id !== undefined) {
@@ -336,6 +392,7 @@ export class PipeConnection extends EventEmitter {
     this.targets = new Map(); // its target sessions -> their targetId (the input overlay's)
     this.contexts = new Set(); // contexts to dispose when it closes
     this.pending = new Set(); // pipe ids of its commands not answered yet
+    this.writeQueue = null; // FIFO chain when an async input gate is active
   }
 
   get bufferedAmount() {

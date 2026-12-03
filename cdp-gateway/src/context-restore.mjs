@@ -11,10 +11,15 @@ import { log, sleep } from './util.mjs';
 // restored document (and sessionStorage namespace) is ready to be read.
 const RESTORE_TIMEOUT_MS = 15_000;
 
-async function evaluate(pipe, targetId, expression) {
-  const { sessionId } = await pipe.call('Target.attachToTarget', { targetId, flatten: true });
+function remainingMs(deadline, cap) {
+  if (!Number.isFinite(deadline)) return cap;
+  return Math.max(1, Math.min(cap, deadline - Date.now()));
+}
+
+async function evaluate(pipe, targetId, expression, deadline = Infinity) {
+  const { sessionId } = await pipe.call('Target.attachToTarget', { targetId, flatten: true }, { timeout: remainingMs(deadline, 15_000) });
   try {
-    const r = await pipe.call('Runtime.evaluate', { expression, returnByValue: true }, { sessionId, timeout: 2000 });
+    const r = await pipe.call('Runtime.evaluate', { expression, returnByValue: true }, { sessionId, timeout: remainingMs(deadline, 2000) });
     if (r.exceptionDetails) return null;
     return r.result?.value;
   } finally { await pipe.call('Target.detachFromTarget', { sessionId }).catch(() => {}); }
@@ -33,8 +38,8 @@ export async function captureTabs(context, deadline = Infinity) {
     // here (the context stays running; the markers are never looked at again).
     if (Date.now() > deadline) throw new Error(`snapshot timed out (${tabs.length}/${listing.tabs.length} tabs read)`);
     const id = context.logicalTarget(tab.id);
-    const window = await pipe.call('Browser.getWindowForTarget', { targetId: tab.id }).catch(() => null);
-    const marked = await evaluate(pipe, tab.id, `(() => { try { sessionStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(id)}); return true; } catch { return false; } })()`).catch(() => false);
+    const window = await pipe.call('Browser.getWindowForTarget', { targetId: tab.id }, { timeout: remainingMs(deadline, 15_000) }).catch(() => null);
+    const marked = await evaluate(pipe, tab.id, `(() => { try { sessionStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(id)}); return true; } catch { return false; } })()`, deadline).catch(() => false);
     tabs.push({ ...tab, id, window: window?.windowId ?? null, marked: marked === true });
   }
   const order = session ? [...session.targets.keys()] : [];
@@ -56,11 +61,13 @@ export async function parkSessionFiles(context) {
   const backup = path.join(context.dir, 'saved-session');
   await fs.rm(backup, { recursive: true, force: true });
   await fs.mkdir(backup, { recursive: true });
+  // Record the backup before moving files so a mid-loop rename failure still
+  // lets finishSessionFiles(context, false) move already-parked files back.
+  context.sessionBackup = backup;
   for (const name of await fs.readdir(directory)) {
     if (!name.startsWith('Sessions') && !/^(Current|Last) (Session|Tabs)$/.test(name)) continue;
     await fs.rename(path.join(directory, name), path.join(backup, name));
   }
-  context.sessionBackup = backup;
 }
 
 export async function finishSessionFiles(context, success) {

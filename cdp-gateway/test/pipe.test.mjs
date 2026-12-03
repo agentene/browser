@@ -353,3 +353,18 @@ test('the console follows the primary page ID of the selected tab with identical
     pipe.close();
   }
 });
+
+test('connect() rejects instead of returning a closed or already-detached PipeConnection', async () => {
+  // Target detaches in the exact same chunk as attachToTarget reply
+  const { pipe, emit } = fakeBrowser({
+    answers: {
+      'Target.attachToTarget': () => {
+        emit({ method: 'Target.detachedFromTarget', params: { sessionId: 'S-early' } });
+        return { sessionId: 'S-early' };
+      },
+    },
+  });
+  await assert.rejects(pipe.connect({ targetId: 'T-gone' }), /closed before attach/);
+  pipe.close();
+  await assert.rejects(pipe.connect(), /the browser is gone/);
+});

@@ -696,6 +696,10 @@ export class Mux {
 
   // --- the main browser, when it is not there ---------------------------------
   adoptMain(main) {
+    if (main.readyState === WebSocket.CLOSED) {
+      this.mainGone();
+      return;
+    }
     this.main = main;
     main.on('message', (data) => { if (this.main === main) this.fromUpstream('main', data); });
     main.on('close', () => { if (this.main === main) this.mainGone(); });

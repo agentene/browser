@@ -52,6 +52,7 @@ const CALL_MS = 1000; // the gateway's window / layout questions
 const TAB_CHARS = 40; // a tab title longer than this is cut
 const WORKING_MS = 60000; // a console marks a client's tab this long after its last input
 const FACTS_MS = 300; // the page's own answer (a dialog or a busy page may never give it)
+const MAX_QUEUE = 128; // bound per-target work queue when a page is frozen or blocked on a dialog
 const CHROME_DIP = 88; // the browser chrome above the viewport when none was measured: a maximized window on labwc
 // A viewport that leaves the window at least this much taller than itself
 // is not a window-fitting page with tall toolbars (tab strip + toolbar +
@@ -73,11 +74,13 @@ const EMULATED_MIN_SIDE_GAP = 32;
 const PAGE_FACTS = `(() => {
   let e = document.activeElement;
   while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;
-  const tag = e ? e.tagName : '';
+  const tag = (e && e.tagName ? e.tagName : '').toUpperCase();
   const ac = String((e && e.getAttribute && e.getAttribute('autocomplete')) || '').toLowerCase();
   let masked = false;
   try { masked = !!e && e !== document.body && getComputedStyle(e).webkitTextSecurity !== 'none'; } catch (_) {}
+  const closedShadowHost = !!e && tag.includes('-') && !e.isContentEditable && !e.shadowRoot;
   const sensitive = ['IFRAME', 'FRAME', 'OBJECT', 'EMBED'].includes(tag)
+    || closedShadowHost
     || (tag === 'INPUT' && e.type === 'password') || masked
     || /password|one-time-code|cc-/.test(ac);
   return { w: innerWidth, h: innerHeight, vis: document.visibilityState, sensitive };
@@ -342,9 +345,39 @@ function syncPipes() {
     if (live.get(pipe) === w.name) continue;
     unwatchPipe(pipe);
   }
+  const wantGate = INPUT_OVERLAY === 'text' && subscribers.size > 0;
   for (const [pipe, name] of live) {
     if (!watched.has(pipe)) watchPipe(pipe, name);
+    pipe.setInputGate?.(wantGate ? (event) => gateTextInput(pipe, event) : null);
   }
+}
+
+// Pre-write focus check in `text` mode: runs before Chromium processes a
+// text-producing Input.* command (or any pipelined command behind it on the
+// same connection), closing the TOCTOU window where a subsequent Tab/click
+// moves focus out of a password field before PAGE_FACTS executes.
+// Single-flight page facts query on target `t` so concurrent ask(t) and
+// pre-write gate probes never create competing isolated worlds at once.
+function pageAsk(t) {
+  t.pageAsking ??= askPage(t).finally(() => { t.pageAsking = null; });
+  return t.pageAsking;
+}
+
+async function gateTextInput(pipe, { targetId, msg }) {
+  if (INPUT_OVERLAY !== 'text' || !subscribers.size || !targetId) return undefined;
+  const params = msg.params !== null && typeof msg.params === 'object' ? msg.params : {};
+  if (msg.method === 'Input.dispatchKeyEvent') {
+    if (!keyAction(params)?.text) return undefined;
+  } else if (msg.method === 'Input.insertText') {
+    if (typeof params.text !== 'string' || !params.text) return undefined;
+  } else {
+    return undefined;
+  }
+  const t = targetOf(pipe, targetId);
+  const page = await pageAsk(t);
+  const pf = pageFacts(page);
+  if (t.facts) t.facts = { ...t.facts, ...pf };
+  return pf;
 }
 
 function watchPipe(pipe, name) {
@@ -364,6 +397,7 @@ function unwatchPipe(pipe) {
   const w = watched.get(pipe);
   if (!w) return;
   watched.delete(pipe);
+  pipe.setInputGate?.(null);
   pipe.off('input', w.onInput);
   pipe.off('detached', w.onDetached);
   pipe.off('close', w.onClose);
@@ -390,19 +424,18 @@ function forgetSession(pipe, sessionId) {
 
 // --- input ------------------------------------------------------------------------
 
-function onInput(pipe, name, { conn, targetId, msg }) {
+function onInput(pipe, name, { conn, targetId, msg, gated }) {
   if (INPUT_OVERLAY === 'off') return;
   if (!targetId) return; // not a page's session: chromium refuses input there
   const params = msg.params !== null && typeof msg.params === 'object' ? msg.params : {};
-  const t = targetOf(pipe, targetId);
   if (msg.method === 'Emulation.setDeviceMetricsOverride') {
-    t.emulated = true;
-    t.facts = null;
+    const t = subscribers.size ? targetOf(pipe, targetId) : targets.get(pipe)?.get(targetId);
+    if (t) { t.emulated = true; t.facts = null; }
     return;
   }
   if (msg.method === 'Emulation.clearDeviceMetricsOverride') {
-    t.emulated = false;
-    t.facts = null;
+    const t = subscribers.size ? targetOf(pipe, targetId) : targets.get(pipe)?.get(targetId);
+    if (t) { t.emulated = false; t.facts = null; }
     return;
   }
   const items = [];
@@ -418,8 +451,9 @@ function onInput(pipe, name, { conn, targetId, msg }) {
   if (!items.length) return;
   const { c } = clientOf(conn);
   working.set(conn, { c, name, id: targetId, at: Date.now() });
-  if (!subscribers.size) return; // only a console watches
-  for (const item of items) enqueue(t, { ...item, c, conn, name });
+  if (!subscribers.size) return; // only a console watches: do not allocate a Target
+  const t = targetOf(pipe, targetId);
+  for (const item of items) enqueue(t, { ...item, c, conn, name, ...(gated !== undefined ? { preProbed: gated } : {}) });
 }
 
 // A target's input is handled in order, one at a time (text in text mode
@@ -435,6 +469,7 @@ function enqueue(t, item) {
   } else if (last && last.conn === item.conn && last.kind === 'text' && item.kind === 'text' && INPUT_OVERLAY !== 'text') {
     last.text += item.text;
   } else {
+    if (t.queue.length >= MAX_QUEUE) t.queue.shift();
     t.queue.push(item);
   }
   if (!t.draining) drain(t);
@@ -460,10 +495,12 @@ async function handle(t, item) {
   const epoch = modeEpoch;
   const emit = (op) => { if (epoch === modeEpoch) push(op); };
   if (item.kind === 'key' || item.kind === 'text') {
-    // In text mode, ask the page what is focused now (factsOf) so scripted
-    // focus moves into a password field never reuse an earlier non-sensitive
-    // answer. In keys mode, sensitive is unused — the 1 s cache suffices.
-    const facts = await factsOf(t, item.kind === 'text' && INPUT_OVERLAY === 'text');
+    // In text mode, the pre-write pipe gate already captured focus facts
+    // before Chromium processed the keystroke (item.preProbed); fall back to
+    // factsOf(..., true) only when an event arrived without a gate.
+    const needFresh = item.kind === 'text' && INPUT_OVERLAY === 'text' && !item.preProbed;
+    const baseFacts = await factsOf(t, needFresh);
+    const facts = item.preProbed ? { ...baseFacts, ...item.preProbed } : baseFacts;
     const away = await hiddenBecause(t, item.name, facts);
     let op;
     if (item.kind === 'key') op = { t: 'key', c: item.c, b: item.name, combo: item.combo };
@@ -555,10 +592,11 @@ async function frontName() {
 // counts as sensitive: text is never shown on a guess.
 async function factsOf(t, forText) {
   if (!forText && t.facts && Date.now() - t.facts.at < GEOMETRY_MS) return t.facts;
-  if (forText && t.facts) {
-    t.pageAsking ??= askPage(t).finally(() => { t.pageAsking = null; });
-    const page = await t.pageAsking;
-    t.facts = { ...t.facts, ...pageFacts(page), at: Date.now() };
+  if (forText && t.facts && Date.now() - t.facts.at < GEOMETRY_MS) {
+    const page = await pageAsk(t);
+    // Preserve t.facts.at (when window/layout geometry was last measured) so
+    // continuous typing never starves ask(t) from refreshing geometry/screen.
+    t.facts = { ...t.facts, ...pageFacts(page) };
     return t.facts;
   }
   t.asking ??= ask(t).finally(() => { t.asking = null; });
@@ -598,10 +636,14 @@ async function askPage(t, again = true) {
     const r = await t.pipe.call('Runtime.evaluate', { expression: PAGE_FACTS, returnByValue: true, silent: true, contextId: t.worldId }, { sessionId, timeout: FACTS_MS })
       .catch((err) => err);
     if (!(r instanceof Error)) {
-      return r?.result?.value && typeof r.result.value === 'object' ? r.result.value : null;
+      if (!r?.exceptionDetails && r?.result?.value && typeof r.result.value === 'object') return r.result.value;
+      // An exception or empty value on the cached world may indicate a broken
+      // execution context: drop it and recreate the isolated world once.
+      t.worldId = null;
+    } else {
+      if (isTimeoutOrGone(r)) return null;
+      t.worldId = null;
     }
-    if (isTimeoutOrGone(r)) return null;
-    t.worldId = null;
   }
   if (!t.frameId) {
     t.frameId = await t.pipe.call('Page.getFrameTree', {}, { sessionId, timeout: FACTS_MS }).then((r) => r.frameTree?.frame?.id ?? null, () => null);
@@ -628,11 +670,12 @@ async function askPage(t, again = true) {
 
 async function ask(t) {
   const { pipe, targetId } = t;
-  if ((await ownSession(t)) === null) return { at: Date.now(), geo: null, ...pageFacts(null) };
+  const sessionId = await ownSession(t);
+  if (sessionId === null) return { at: Date.now(), geo: null, ...pageFacts(null) };
   const [win, metrics, page] = await Promise.all([
     pipe.call('Browser.getWindowForTarget', { targetId }, { timeout: CALL_MS }).catch(() => null),
-    pipe.call('Page.getLayoutMetrics', {}, { sessionId: await t.session, timeout: CALL_MS }).catch(() => null),
-    askPage(t),
+    pipe.call('Page.getLayoutMetrics', {}, { sessionId, timeout: CALL_MS }).catch(() => null),
+    pageAsk(t),
   ]);
   const facts = { at: Date.now(), geo: null, ...pageFacts(page) };
   const bounds = win?.bounds;
@@ -666,8 +709,12 @@ async function noteScreen(bounds) {
     next = { w: bounds.left + bounds.width, h: bounds.top + bounds.height };
   } else if (Date.now() - screenAt >= SCREEN_MS || !screen) {
     screenAt = Date.now();
-    const size = /^(\d+)x(\d+)$/.exec((await readScreen()).current ?? '');
-    if (size) next = { w: Number(size[1]), h: Number(size[2]) };
+    const info = await readScreen();
+    const size = /^(\d+)x(\d+)$/.exec(info.current ?? '');
+    if (size) {
+      const scale = WAYLAND && Number.isFinite(info.scale) && info.scale > 0 ? info.scale : 1;
+      next = { w: Math.round(Number(size[1]) / scale), h: Math.round(Number(size[2]) / scale) };
+    }
   }
   if (next && (next.w !== screen?.w || next.h !== screen?.h)) {
     screen = next;
@@ -747,7 +794,7 @@ export function subscribeOverlay(ws) {
     front = { at: 0, name: null, known: false };
   });
   if (ws.readyState !== WebSocket.OPEN) return;
-  ws.send(JSON.stringify({ t: 'hello', v: 1, mode: INPUT_OVERLAY }));
+  ws.send(JSON.stringify({ t: 'hello', v: 1, mode: INPUT_OVERLAY, ...(screen ? { screen } : {}) }));
   if (screen) ws.send(JSON.stringify({ ops: [{ t: 'screen', ...screen }] }));
   subscribers.add(ws);
   if (subscribers.size === 1) {
@@ -772,7 +819,8 @@ export function resetOverlayMode() {
   targets.clear();
   working.clear();
   for (const client of clients.values()) client.shown = null;
-  for (const ws of subscribers) if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: 'hello', v: 1, mode: INPUT_OVERLAY }));
+  const hello = JSON.stringify({ t: 'hello', v: 1, mode: INPUT_OVERLAY, ...(screen ? { screen } : {}) });
+  for (const ws of subscribers) if (ws.readyState === WebSocket.OPEN) ws.send(hello);
   syncOverlayFront();
   syncPipes();
 }

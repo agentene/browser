@@ -20,6 +20,8 @@ privileges_setup() {
     RUN_UID="" RUN_GID="" RUN_NAME="" RUN_GROUPS=""
 
     privileges_resolve_user
+    privileges_clear_root_leftovers
+    privileges_clear_run_user_leftovers
     if [ "${RUN_UID}" = "0" ]; then
         RUN_UID="" RUN_GID="" RUN_NAME=""
         log "RUN_USER=${RUN_USER}: everything runs as root (no privilege drop)"
@@ -28,8 +30,6 @@ privileges_setup() {
     privileges_prepare_home
     privileges_build_drop
     privileges_own_profile
-    privileges_clear_root_leftovers
-    privileges_clear_run_user_leftovers
 
     log "RUN_USER: desktop stack + nginx workers run as ${RUN_NAME} (uid=${RUN_UID} gid=${RUN_GID}${RUN_GROUPS:+ groups=${RUN_GROUPS}}); PID 1 + nginx master stay root"
 }
@@ -167,7 +167,7 @@ privileges_handover() {
 # "securely" itself (_XSERVTransmkdir error).
 privileges_clear_root_leftovers() {
     rm -rf "${PULSE_RUNTIME_PATH}"
-    rm -f /tmp/.X11-unix/X*
+    rm -f /tmp/.X11-unix/X* /tmp/.X*-lock
     mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
 }
 

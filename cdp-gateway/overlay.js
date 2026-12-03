@@ -556,6 +556,9 @@
       }
       if (msg.t === 'hello') {
         serverMode = msg.mode;
+        if (msg.screen && Number.isFinite(msg.screen.w) && Number.isFinite(msg.screen.h)) {
+          screen = { w: msg.screen.w, h: msg.screen.h };
+        }
         modeEpoch++;
         clearDrawing();
         host.style.display = serverMode !== 'off' ? '' : 'none';

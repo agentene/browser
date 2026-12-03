@@ -120,7 +120,8 @@ wayland_start_labwc() {
     start_service /tmp/labwc.log \
         env "${labwc_env[@]}" "${DROP[@]}" labwc -C /tmp/labwc \
         -s "${ENTRYPOINT_HELPERS}/labwc-report-display.sh"
-    wait_until 100 0.2 test -s /tmp/labwc-display \
+    printf '%s\n' "${SERVICE_PID}" >/tmp/labwc/pid || die "cannot record labwc pid"
+    wait_service_until "${SERVICE_PID}" 100 0.2 test -s /tmp/labwc-display \
         || die "labwc did not come up within 20s; see /tmp/labwc.log"
     WAYLAND_DISPLAY="$(cat /tmp/labwc-display)"
     export WAYLAND_DISPLAY

@@ -205,13 +205,13 @@ ARG PCMFLUX_SHA256=cc703adcefcf0fc6e8daecb5c4e2bac9f2cfb4de16b9deafef8ea13201daf
 ARG SELKIES_PYTAG=cp314
 RUN apt-get update && \
     apt-get install -y --no-install-recommends python3-pip && \
-    curl -fsSL --retry 3 -o "/tmp/selkies-${SELKIES_VERSION}-py3-none-any.whl" \
+    curl -fsSL --retry 10 --retry-delay 10 -o "/tmp/selkies-${SELKIES_VERSION}-py3-none-any.whl" \
     "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-py3-none-any.whl" && \
     echo "${SELKIES_WHEEL_SHA256}  /tmp/selkies-${SELKIES_VERSION}-py3-none-any.whl" | sha256sum -c - && \
-    curl -fsSL --retry 3 -o "/tmp/pixelflux-${PIXELFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" \
+    curl -fsSL --retry 10 --retry-delay 10 -o "/tmp/pixelflux-${PIXELFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" \
     "https://github.com/selkies-project/pixelflux/releases/download/${PIXELFLUX_VERSION}/pixelflux-${PIXELFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" && \
     echo "${PIXELFLUX_SHA256}  /tmp/pixelflux-${PIXELFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" | sha256sum -c - && \
-    curl -fsSL --retry 3 -o "/tmp/pcmflux-${PCMFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" \
+    curl -fsSL --retry 10 --retry-delay 10 -o "/tmp/pcmflux-${PCMFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" \
     "https://github.com/selkies-project/pcmflux/releases/download/${PCMFLUX_VERSION}/pcmflux-${PCMFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" && \
     echo "${PCMFLUX_SHA256}  /tmp/pcmflux-${PCMFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" | sha256sum -c - && \
     PIP_BREAK_SYSTEM_PACKAGES=1 pip3 install --no-cache-dir --only-binary=:all: \

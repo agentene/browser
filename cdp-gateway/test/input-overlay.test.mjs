@@ -502,3 +502,35 @@ test('live overlay modes stop observation and clear queued text on existing conn
     mode('text');
   }
 });
+
+test('pre-write gate prevents TOCTOU password leak when focus moves right after insertText', async () => {
+  const page = { vis: 'visible', sensitive: true };
+  const { pipe, got } = fakeChromium(page);
+  // Flip sensitive to false as soon as Chromium receives the pipelined click
+  // that follows insertText — simulating `fill('#pw', 's3cr3t'); click('#submit')`.
+  const origEmit = pipe.emit.bind(pipe);
+  pipe.emit = (ev, data, ...rest) => {
+    if (ev === 'input' && data?.msg?.method === 'Input.dispatchMouseEvent') page.sensitive = false;
+    return origEmit(ev, data, ...rest);
+  };
+  mainBrowser.state = 'running'; mainBrowser.pipe = pipe;
+  const conn = await pipe.connect();
+  const sessionId = await pageSession(conn, 'toctou-tab');
+  const viewer = fakeViewer();
+  subscribeOverlay(viewer);
+  try {
+    conn.send({ id: 2, sessionId, method: 'Input.insertText', params: { text: 's3cr3t' } });
+    conn.send({ id: 3, sessionId, method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: 50, y: 50, button: 'left', clickCount: 1 } });
+    await sleep(150);
+    const texts = viewer.ops().filter((op) => op.t === 'text');
+    assert.deepEqual(texts, [{ t: 'text', c: 1, b: 'main', n: 6, masked: true }]);
+    // Ensure Runtime.evaluate ran before Input.insertText was written to Chromium
+    const evalIdx = got.findIndex((m) => m.method === 'Runtime.evaluate');
+    const insertIdx = got.findIndex((m) => m.method === 'Input.insertText');
+    const clickIdx = got.findIndex((m) => m.method === 'Input.dispatchMouseEvent');
+    assert.ok(evalIdx >= 0 && evalIdx < insertIdx && insertIdx < clickIdx);
+  } finally {
+    viewer.close(); conn.close(); pipe.close();
+    mainBrowser.state = 'stopped'; mainBrowser.pipe = null;
+  }
+});

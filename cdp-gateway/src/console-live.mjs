@@ -175,8 +175,12 @@ async function tick() {
         ops.push({ t: 'current', name, id: view.current });
       }
     }
-    syncCast(name, view, pipe);
-    view.cast?.reschedule(); // it may have come to the front, or gone behind
+    try {
+      syncCast(name, view, pipe);
+      view.cast?.reschedule(); // it may have come to the front, or gone behind
+    } catch (err) {
+      log(`console screencast sync for ${name}: ${err.message}`);
+    }
   }
   broadcast(ops);
 }
@@ -198,10 +202,20 @@ function snapshot() {
 // Screencast the browser's current tab while a console is connected.
 function syncCast(name, view, pipe) {
   const want = subscribers.size && pipe ? view.current : null;
-  if ((view.cast?.logicalId ?? null) === want) return;
+  if (!want) {
+    stopCast(view);
+    return;
+  }
+  let physical = want;
+  try {
+    physical = contexts.get(name)?.physicalTarget(want) ?? want;
+  } catch {
+    stopCast(view);
+    return;
+  }
+  if (view.cast?.logicalId === want && view.cast.pipe === pipe && view.cast.id === physical) return;
   stopCast(view);
-  if (!want) return;
-  const cast = new Screencast(pipe, contexts.get(name)?.physicalTarget(want) ?? want, {
+  const cast = new Screencast(pipe, physical, {
     interval: () => (view.fields.front || !anyFront ? THUMB_FRONT_MS : THUMB_BACK_MS),
     onFrame: (jpeg) => {
       if (view.thumb?.id === want && view.thumb.jpeg === jpeg) return false;

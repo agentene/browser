@@ -270,9 +270,13 @@ export class Context {
       try {
         this.snapshot = await captureTabs(this, deadline);
       } catch (err) {
+        this.lastError = `snapshot failed: ${err.message}`;
+        if (!this.destroyed && (!this.pipe || this.pipe.closed)) {
+          this.destroy('chromium exited while hibernating');
+          throw err;
+        }
         this.state = this.destroyed ? 'destroying' : 'running';
         if (this.session && !this.destroyed) { this.session.mode = 'running'; this.session.flush(); }
-        this.lastError = `snapshot failed: ${err.message}`;
         notifyChange();
         throw err;
       }
@@ -344,7 +348,11 @@ export class Context {
       } catch (err) {
         this.session?.suspend();
         await this.stop(false);
-        await finishSessionFiles(this, false);
+        try {
+          await finishSessionFiles(this, false);
+        } catch (cleanupErr) {
+          log(`${this.name}: restoring parked session files failed: ${cleanupErr.message}`);
+        }
         this.slot = false;
         this.state = this.destroyed ? 'destroying' : previousState;
         this.lastError = err.message;
@@ -441,13 +449,17 @@ export class ContextRegistry {
     // for longer than the budget, nor fail the create when another browser
     // could make room instead.
     const deadline = Date.now() + this.waitMs;
-    const eligible = (c) => c !== exclude && c.state === 'running' && !c.closing && !c.destroyed && !c.blockedReason;
+    const failed = new Set();
+    const eligible = (c) => c !== exclude && !failed.has(c) && c.state === 'running' && !c.closing && !c.destroyed && !c.blockedReason;
     while (this.running >= MAX_CONTEXTS) {
       if (Date.now() < deadline && this.values().some((c) => c.closing)) { await sleep(20); continue; }
       if (CONTEXTS_OVERFLOW === 'reject') throw new Error(`CDP context limit reached (${MAX_CONTEXTS}); close another isolated session or increase the running-browser limit in web Settings`);
       const candidates = this.values().filter(eligible);
-      // Query the browser itself: console-owned contexts may have no client session, and its target cache may be incomplete. A failed query cannot establish that a browser is empty — and a browser that did not answer is no victim either: its snapshot would not be answered.
-      const tabs = await Promise.allSettled(candidates.map((c) => Promise.resolve().then(() => c.pipe.call('Target.getTargets', {}, { timeout: Math.max(1, deadline - Date.now()) }))));
+      // Bound each candidate's probe to a short slice of the deadline so one
+      // stalled browser cannot burn the whole 15s budget before a healthy
+      // victim even starts captureTabs().
+      const probeTimeout = Math.min(1000, Math.max(1, deadline - Date.now()));
+      const tabs = await Promise.allSettled(candidates.map((c) => Promise.resolve().then(() => c.pipe.call('Target.getTargets', {}, { timeout: probeTimeout }))));
       const answered = new Set();
       const empty = new Set();
       candidates.forEach((c, i) => {
@@ -460,14 +472,19 @@ export class ContextRegistry {
       if (this.running < MAX_CONTEXTS) return;
       const victim = candidates.find((c) => answered.has(c) && eligible(c));
       if (victim) {
-        await victim.hibernateNow(`${empty.has(victim) ? 'least recently used empty browser' : 'least recently used'}; running limit reached`, deadline);
+        try {
+          await victim.hibernateNow(`${empty.has(victim) ? 'least recently used empty browser' : 'least recently used'}; running limit reached`, deadline);
+        } catch (err) {
+          failed.add(victim);
+          log(`makeRoom: ${victim.name} could not hibernate (${err.message}); trying another browser`);
+        }
         continue;
       }
       // A newly created context's Mux finishes attaching outside the registry
       // lock. Wait for that short lease, not for an arbitrary user command.
       if (Date.now() < deadline && this.values().some((c) => c.holds || c.closing || c.destroyed)) { await sleep(20); continue; }
       const stalled = new Set(candidates.filter((c) => eligible(c) && !answered.has(c)));
-      throw new Error(`CDP context limit reached (${MAX_CONTEXTS}); no hibernatable browser: ${this.values().filter((c) => c.slot).map((c) => `${c.name}: ${c.blockedReason || (stalled.has(c) ? 'not answering its DevTools pipe' : c.state)}`).join('; ')}`);
+      throw new Error(`CDP context limit reached (${MAX_CONTEXTS}); no hibernatable browser: ${this.values().filter((c) => c.slot).map((c) => `${c.name}: ${c.blockedReason || (stalled.has(c) ? 'not answering its DevTools pipe' : failed.has(c) ? (c.lastError || 'hibernation failed') : c.state)}`).join('; ')}`);
     }
   }
 

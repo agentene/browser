@@ -15,12 +15,13 @@
 #
 # nginx_start generates the config and checks it with `nginx -t`.
 
-# Listener plan + PORT_FORWARDS validation, run right after config_load: a
-# port clash or a malformed forward stops the container before any service
-# starts.
+# Listener plan + PORT_FORWARDS / ALLOWED_HOSTS validation, run right after
+# config_load: a port clash or a malformed forward/host stops the container
+# before any service starts.
 nginx_prepare() {
     nginx_plan_ports
     nginx_parse_port_forwards
+    nginx_parse_allowed_hosts
     nginx_check_port_collisions
 }
 
@@ -132,6 +133,10 @@ $(nginx_forward_server "${fwd_listen}" "${fwd_target}" "${resolver}")"
 nginx_forward_target_ok() {
     local label='[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?' name_re
     local target="$1" host port
+    case "${target}" in
+        *:*) : ;;
+        *) return 1 ;;
+    esac
     host="${target%:*}"
     port="${target##*:}"
     [[ "${port}" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
@@ -162,29 +167,84 @@ nginx_check_port_collisions() {
 
 # --- config rendering -----------------------------------------------------------
 
+# ALLOWED_HOSTS validation & normalization (called from nginx_prepare so bad
+# syntax fails fast before any service starts). Populates ALLOWED_HOST_ENTRIES,
+# ALLOWED_HOST_GUARD, and ALLOWED_HOST_HAS_DOT_LOCALHOST.
+nginx_parse_allowed_hosts() {
+    ALLOWED_HOST_ENTRIES=()
+    ALLOWED_HOST_GUARD=false
+    ALLOWED_HOST_HAS_DOT_LOCALHOST=false
+    [ -n "${ALLOWED_HOSTS}" ] || return 0
+
+    local label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?' host_re
+    host_re="^(\*\.|\.)?${label}(\.${label})*\$"
+    local raw=() parsed=() dotted=() entry lower seen existing domain
+    IFS=' ' read -r -a raw <<<"${ALLOWED_HOSTS//[$' \t\n,']/ }"
+    for entry in "${raw[@]}"; do
+        [ -n "${entry}" ] || continue
+        if [ "${entry}" = "*" ]; then
+            ALLOWED_HOST_ENTRIES=()
+            ALLOWED_HOST_GUARD=false
+            ALLOWED_HOST_HAS_DOT_LOCALHOST=false
+            return 0
+        fi
+        lower="$(printf '%s' "${entry}" | tr '[:upper:]' '[:lower:]')"
+        if [ "${lower}" = "default" ] || ! [[ "${lower}" =~ ${host_re} ]]; then
+            die "ALLOWED_HOSTS entry '${entry}' is not a valid host name or leading wildcard (*.example.com / .example.com)"
+        fi
+        ALLOWED_HOST_GUARD=true
+        # localhost is always allowed by the map; skip exact duplicates
+        [ "${lower}" = "localhost" ] && continue
+        [ "${lower}" = ".localhost" ] && ALLOWED_HOST_HAS_DOT_LOCALHOST=true
+        seen=false
+        for existing in "${parsed[@]}"; do
+            [ "${existing}" = "${lower}" ] && { seen=true; break; }
+        done
+        [ "${seen}" = "true" ] && continue
+        parsed+=("${lower}")
+        case "${lower}" in
+            .*) dotted+=("${lower#.}") ;;
+        esac
+    done
+    # In nginx `map ... hostnames`, `.example.com` covers both `example.com`
+    # and `*.example.com` and conflicts with them if both appear. Drop any
+    # entry already covered by a `.domain` entry.
+    for entry in "${parsed[@]}"; do
+        local covered=false
+        for domain in "${dotted[@]}"; do
+            if [ "${entry}" = "${domain}" ] || [ "${entry}" = "*.${domain}" ]; then
+                covered=true
+                break
+            fi
+        done
+        [ "${covered}" = "true" ] && continue
+        ALLOWED_HOST_ENTRIES+=("${entry}")
+    done
+}
+
 # ALLOWED_HOSTS: $agentene_host_allowed is 1 for a listed host name (a
 # leading dot or *. = its subdomains too), an IP address or localhost.
 # Nothing when the list is empty (or *): every Host is answered.
 nginx_host_map() {
-    # Comma- or whitespace-separated, as before, but read into an array: a
-    # `for x in $(...)` split would also pathname-expand its words — a lone
-    # * listed the entries of / instead of meaning "any host".
-    local entry entries="" hosts=()
-    IFS=' ' read -r -a hosts <<<"${ALLOWED_HOSTS//[$' \t\n,']/ }"
-    for entry in "${hosts[@]}"; do
-        [ "${entry}" = "*" ] && return 0
+    # Support callers (tests) that invoke nginx_host_map without nginx_prepare.
+    if [ -n "${ALLOWED_HOSTS}" ] && [ "${ALLOWED_HOST_GUARD:-unset}" = "unset" ]; then
+        nginx_parse_allowed_hosts
+    fi
+    [ "${ALLOWED_HOST_GUARD:-false}" = "true" ] || return 0
+    local entry entries="" localhost_line="        localhost 1;"
+    [ "${ALLOWED_HOST_HAS_DOT_LOCALHOST:-false}" = "true" ] && localhost_line=""
+    for entry in "${ALLOWED_HOST_ENTRIES[@]}"; do
         entries="${entries}
-        $(printf '%s' "${entry}" | tr '[:upper:]' '[:lower:]') 1;"
+        ${entry} 1;"
     done
-    [ -n "${entries}" ] || return 0
     cat <<EOF
 
     # ALLOWED_HOSTS (DNS rebinding: a site pointing its own name here)
     map \$host \$agentene_host_allowed {
         hostnames;
         default 0;
-        localhost 1;
-        ~^[0-9.]+\$ 1;
+${localhost_line:+${localhost_line}
+}        ~^[0-9.]+\$ 1;
         # IPv6, colon required (nginx hands the host over in lower case):
         # without the colon every all-hex name — cafe.de — passed as an
         # address, though it is a name a DNS rebinder can be pointed at.
@@ -537,7 +597,7 @@ nginx_forward_server() {
         # container DNS (docker's embedded 127.0.0.11 on compose networks);
         # per-request resolution keeps this listener (and the whole nginx)
         # up while the peer container is down
-        resolver $3 valid=10s ipv6=off;
+        resolver $3 valid=10s;
         location / {
             # variable target => resolved at request time via the resolver
             # above, NOT at config-parse time (nginx -t never needs the peer)

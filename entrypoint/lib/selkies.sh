@@ -29,17 +29,23 @@ selkies_start() {
         --audio-on-start=true \
         --enable-basic-auth=false \
         --master-token=
+    SELKIES_PID="${SERVICE_PID}"
 }
 
 # Hold nginx back until Selkies answers on its socket: it binds only after
 # attaching to the display (~0.5 s after its start on X11 and Wayland alike,
 # by which time chromium is up and nginx would already be serving), so the
 # first web UI requests got 502s and the "ready" line came early. Any HTTP
-# answer counts. A wall-clock 30s (wait_within): an attempt that hangs
-# counts against the budget instead of adding to it.
+# answer counts. A wall-clock 30s (wait_service_within): an attempt that hangs
+# counts against the budget, and a crash aborts startup immediately.
 selkies_wait_ready() {
-    wait_within 30 0.2 curl -sS -o /dev/null --max-time 2 --unix-socket "${SELKIES_SOCKET}" http://selkies/ >/dev/null 2>&1 \
-        || log "WARNING: selkies is not answering on ${SELKIES_SOCKET} after 30s; nginx serves 502 until it does"
+    local rc=0
+    wait_service_within "${SELKIES_PID}" 30 0.2 curl -sS -o /dev/null --max-time 2 --unix-socket "${SELKIES_SOCKET}" http://selkies/ >/dev/null 2>&1 || rc=$?
+    if [ "${rc}" -eq 2 ]; then
+        die "selkies exited early while starting"
+    elif [ "${rc}" -ne 0 ]; then
+        log "WARNING: selkies is not answering on ${SELKIES_SOCKET} after 30s; nginx serves 502 until it does"
+    fi
     # Bound already: opened right here. Not yet: the supervisor's wait loop
     # keeps calling for it until it is (TICK_HOOKS, supervisor.sh).
     selkies_open_socket || TICK_HOOKS+=(selkies_open_socket)

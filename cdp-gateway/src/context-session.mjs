@@ -64,7 +64,16 @@ export class ContextSession extends EventEmitter {
     this.upstream = upstream;
     upstream.on('message', (data) => { if (this.upstream === upstream) this.receive(JSON.parse(data)); });
     upstream.on('close', () => {
-      if (this.upstream === upstream && this.mode === 'running') this.close();
+      if (this.upstream !== upstream) return;
+      if (this.mode === 'restoring') {
+        for (const [id, p] of this.pending) {
+          if (!p.resolve) continue;
+          this.pending.delete(id);
+          p.reject(new Error('context connection closed during restoration'));
+        }
+        return;
+      }
+      if (this.mode === 'running') this.close();
     });
   }
 
@@ -204,7 +213,9 @@ export class ContextSession extends EventEmitter {
 
   // Private restoration commands address the physical connection directly.
   rpc(method, params = {}, sessionId) {
-    if (this.readyState !== 1 || !this.upstream) return Promise.reject(new Error('context connection closed during restoration'));
+    if (this.readyState !== 1 || !this.upstream || (this.upstream.readyState !== undefined && this.upstream.readyState !== 1)) {
+      return Promise.reject(new Error('context connection closed during restoration'));
+    }
     const id = ++this.wireId;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -215,7 +226,13 @@ export class ContextSession extends EventEmitter {
         resolve: (r) => { clearTimeout(timer); resolve(r); },
         reject: (e) => { clearTimeout(timer); reject(e); },
       });
-      this.upstream.send({ id, method, params, sessionId });
+      this.upstream.send({ id, method, params, sessionId }, {}, (err) => {
+        if (!err) return;
+        const p = this.pending.get(id);
+        if (!p) return;
+        this.pending.delete(id);
+        p.reject(err);
+      });
     });
   }
 
@@ -236,7 +253,7 @@ export class ContextSession extends EventEmitter {
         const s = this.sessions.get(session);
         s?.journal.record(msg, result ?? {});
         if (msg.method === 'Runtime.releaseObject') this.ids.releaseObject(msg.params?.objectId, session);
-        if (msg.method === 'Page.getFrameTree' && result?.frameTree) s.frameId = result.frameTree.frame.id;
+        if (s && msg.method === 'Page.getFrameTree' && result?.frameTree) s.frameId = result.frameTree.frame.id;
         if (msg.method === 'Browser.getWindowForTarget' && result?.windowId) {
           s?.windows.add(result.windowId);
           const target = msg.params?.targetId ?? s?.targetId;

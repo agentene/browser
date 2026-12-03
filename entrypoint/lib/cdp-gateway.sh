@@ -75,10 +75,10 @@ cdp_gateway_start() {
     # Each probe is bounded (--max-time 2) and so is the wait (wait_within:
     # 20s of wall clock): a service that listens but hangs neither holds the
     # startup for good nor stretches its tries into minutes.
-    wait_within 20 0.2 curl -fsS --max-time 2 --unix-socket "${CONSOLE_SOCKET}" http://gateway/console/api/settings >/dev/null 2>&1 \
+    wait_service_within "${CDP_GATEWAY_PID}" 20 0.2 curl -fsS --max-time 2 --unix-socket "${CONSOLE_SOCKET}" http://gateway/console/api/settings >/dev/null 2>&1 \
         || die "the settings service did not become ready"
     if [ "${ENABLE_CDP}" = "true" ]; then
-        wait_within 20 0.2 curl -fsS --max-time 2 --unix-socket "${CDP_GATEWAY_SOCKET}" http://gateway/json/list >/dev/null 2>&1 \
+        wait_service_within "${CDP_GATEWAY_PID}" 20 0.2 curl -fsS --max-time 2 --unix-socket "${CDP_GATEWAY_SOCKET}" http://gateway/json/list >/dev/null 2>&1 \
             || die "the CDP service did not become ready"
     fi
 

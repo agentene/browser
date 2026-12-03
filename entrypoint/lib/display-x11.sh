@@ -54,7 +54,7 @@ x11_start_xvfb() {
         "${DROP[@]}" Xvfb "${DISPLAY}" -screen 0 "${XVFB_SCREEN}" \
         -nolisten local -ac -noreset
     local xsocket="/tmp/.X11-unix/X${DISPLAY#*:}"
-    wait_until 50 0.2 test -S "${xsocket}" \
+    wait_service_until "${SERVICE_PID}" 50 0.2 test -S "${xsocket}" \
         || die "Xvfb did not create ${xsocket}; see /tmp/xvfb.log"
 }
 

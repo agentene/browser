@@ -314,7 +314,7 @@ chromium_start_follower() {
     log "starting chromium screen follower on display ${DISPLAY}"
     start_service /tmp/chromium-follow-screen.log \
         "${DROP[@]}" python3 -u "${ENTRYPOINT_HELPERS}/chromium-follow-screen.py"
-    wait_until 50 0.1 grep -qx ready /tmp/chromium-follow-screen.log \
+    wait_service_until "${SERVICE_PID}" 50 0.1 grep -qx ready /tmp/chromium-follow-screen.log \
         || die "the chromium screen follower did not come up within 5s; see /tmp/chromium-follow-screen.log"
 }
 

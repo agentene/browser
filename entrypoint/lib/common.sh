@@ -38,6 +38,33 @@ wait_within() {
     done
 }
 
+# wait_service_until <pid> <tries> <interval> <command...>: like wait_until,
+# returning 2 immediately if <pid> exits instead of waiting out the tries.
+wait_service_until() {
+    local pid="$1" tries="$2" interval="$3" _
+    shift 3
+    for _ in $(seq 1 "${tries}"); do
+        "$@" && return 0
+        kill -0 "${pid}" 2>/dev/null || return 2
+        sleep "${interval}"
+    done
+    "$@"
+}
+
+# wait_service_within <pid> <seconds> <interval> <command...>: like
+# wait_within, returning 2 immediately if <pid> exits.
+wait_service_within() {
+    local pid="$1" seconds="$2" interval="$3" deadline
+    deadline=$((SECONDS + seconds))
+    shift 3
+    while :; do
+        "$@" && return 0
+        kill -0 "${pid}" 2>/dev/null || return 2
+        [ "${SECONDS}" -lt "${deadline}" ] || return 1
+        sleep "${interval}"
+    done
+}
+
 # give_to_run_user [-R] <path...>: chown to the RUN_USER (privileges.sh);
 # a no-op in root mode (RUN_USER=0). Always passes -h so a symlink planted
 # by the run user can never transfer ownership of its root-owned target.

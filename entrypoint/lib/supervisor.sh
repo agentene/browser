@@ -19,6 +19,21 @@ supervisor_init() {
     trap 'supervisor_cleanup' EXIT
 }
 
+# supervisor_any_live: whether any supervised pid is still running (not a
+# zombie waiting to be reaped by `wait` once the cleanup trap finishes).
+supervisor_any_live() {
+    local pid state
+    for pid in "${pids[@]}"; do
+        kill -0 "${pid}" 2>/dev/null || continue
+        if [ -r "/proc/${pid}/stat" ]; then
+            state="$(awk '{ sub(/^.*\) /, ""); print $1 }' "/proc/${pid}/stat" 2>/dev/null)"
+            [ "${state}" = "Z" ] && continue
+        fi
+        return 0
+    done
+    return 1
+}
+
 supervisor_cleanup() {
     trap - TERM INT EXIT
     local hook
@@ -28,7 +43,7 @@ supervisor_cleanup() {
     [ ${#pids[@]} -gt 0 ] && kill "${pids[@]}" 2>/dev/null
     # give services a moment to exit, then force-kill the survivors
     for _ in $(seq 1 20); do
-        kill -0 "${pids[@]}" 2>/dev/null || break
+        supervisor_any_live || break
         sleep 0.1
     done
     kill -KILL "${pids[@]}" 2>/dev/null
@@ -97,13 +112,12 @@ supervisor_wait() {
                 exit 1
             fi
         done
-        # returns as soon as one child exits, whatever its status — or,
-        # with a tick hook pending, after 0.2s, for its next pass
+        # With tick hooks pending, poll every 0.2s; otherwise block in
+        # `wait -n` until any child exits (GNU bash's wait has no -t flag).
         if [ ${#TICK_HOOKS[@]} -gt 0 ]; then
-            wait -n -t 0.2 2>/dev/null || true
+            sleep 0.2
         else
             wait -n 2>/dev/null || true
         fi
-        sleep 0.2
     done
 }

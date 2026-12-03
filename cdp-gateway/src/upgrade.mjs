@@ -111,6 +111,11 @@ async function upgrade(req, socket, head, resolveTarget) {
     target.upstream?.close(); // the client gave up while we waited
     return;
   }
+  if (target.upstream && target.upstream.readyState !== 1) {
+    target.upstream.close();
+    refuseUpgrade(socket, 502);
+    return;
+  }
   socket.removeListener('error', onError); // ws has its own from here on
   // ws answers a malformed handshake itself and never calls back: the
   // upstream would be left open
