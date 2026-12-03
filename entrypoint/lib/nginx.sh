@@ -204,13 +204,22 @@ EOF
 }
 
 nginx_write_config() {
+    # Recreate afresh so a run-user symlink left across `docker restart`
+    # cannot redirect root's write of nginx.conf. Keep /tmp/nginx itself
+    # root-owned and hand only the worker temp subdirectories to the worker
+    # user (RUN_USER, or nobody in RUN_USER=0 mode).
+    rm -rf /tmp/nginx
     mkdir -p /tmp/nginx/client_body /tmp/nginx/proxy /tmp/nginx/fastcgi \
-             /tmp/nginx/uwsgi /tmp/nginx/scgi
-    # Workers buffer large request bodies through these temp dirs as their own
-    # uid — hand them over when privileges are dropped (nobody, the compiled
-    # default, cannot write into root-owned 0755 dirs either, but RUN_USER
-    # should not inherit that wart).
-    give_to_run_user -R /tmp/nginx
+             /tmp/nginx/uwsgi /tmp/nginx/scgi \
+        || die "cannot create /tmp/nginx"
+    if [ -n "${RUN_UID}" ]; then
+        give_to_run_user /tmp/nginx/client_body /tmp/nginx/proxy /tmp/nginx/fastcgi \
+                         /tmp/nginx/uwsgi /tmp/nginx/scgi \
+            || die "cannot own /tmp/nginx temp dirs"
+    else
+        chown nobody /tmp/nginx/client_body /tmp/nginx/proxy /tmp/nginx/fastcgi \
+                     /tmp/nginx/uwsgi /tmp/nginx/scgi 2>/dev/null || true
+    fi
 
     # nginx workers as the RUN_USER (the `user` directive takes a NAME, which
     # is why numeric ids get a synthesized passwd entry in privileges.sh);
@@ -441,6 +450,7 @@ $(nginx_host_guard)
         location / {
             auth_request /.agentene-auth/cdp;
             error_page 401 = @agentene_cdp_denied;
+            error_page 403 = @agentene_cdp_throttled;
             proxy_pass http://unix:${CDP_GATEWAY_SOCKET};
         }
 $(nginx_auth_check_location cdp)
@@ -448,6 +458,10 @@ $(nginx_auth_check_location cdp)
             default_type application/json;
             add_header WWW-Authenticate 'Bearer realm="CDP"' always;
             return 401 '{"error":"CDP API key missing or wrong: send it as Authorization: Bearer <key> or X-API-Key: <key>"}\n';
+        }
+        location @agentene_cdp_throttled {
+            default_type application/json;
+            return 429 '{"error":"too many failed CDP API key attempts, try again later"}\n';
         }
     }
 EOF
@@ -467,8 +481,12 @@ EOF
 # Public account pages and APIs belong exclusively to the web listeners.
 nginx_auth_ui_locations() {
     cat <<EOF
-        # Stream owners register over the auth service's Unix socket.
+        # Internal-only auth routes: stream watches use auth.sock directly,
+        # /check/* is for internal auth_request subrequests, and /page is
+        # served only by @agentene_login on 401.
         location = ${AUTH_SUBPATH}/api/watch { return 404; }
+        location ^~ ${AUTH_SUBPATH}/check/ { return 404; }
+        location = ${AUTH_SUBPATH}/page { return 404; }
         location ${AUTH_SUBPATH}/ {
             auth_request off;
             absolute_redirect off;

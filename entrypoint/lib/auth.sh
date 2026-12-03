@@ -25,6 +25,7 @@ auth_service_needed() {
 auth_start() {
     # the service saves AUTH_FILE as the run user (write + rename in the
     # directory settings_init created and handed over)
+    refuse_symlink "${AUTH_FILE}"
     if [ -e "${AUTH_FILE}" ]; then
         give_to_run_user "${AUTH_FILE}"
     fi

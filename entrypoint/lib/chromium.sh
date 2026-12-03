@@ -117,6 +117,7 @@ chromium_write_policy() {
         log "chromium: CDP clients may name local files anywhere (CDP_FILE_DIRS=*)"
     else
         local download_dir="${CDP_FILE_DIRS%%:*}"
+        refuse_symlink "${download_dir}"
         { mkdir -p "${download_dir}" && give_to_run_user "${download_dir}"; } \
             || die "cannot create the download directory ${download_dir} (the first CDP_FILE_DIRS entry)"
         # config.sh allows no character that would need escaping in JSON
@@ -260,7 +261,10 @@ chromium_build_env() {
     # loop next to labwc (display-wayland.sh) undoes what it does.
     CHROMIUM_ENV=()
     if [ "${DISPLAY_BACKEND}" = "wayland" ]; then
-        mkdir -p /tmp/chromium-config/glib-2.0/settings
+        # Recreate afresh so a run-user symlink left across `docker restart`
+        # cannot redirect root's write of keyfile.
+        rm -rf /tmp/chromium-config
+        mkdir -p /tmp/chromium-config/glib-2.0/settings || die "cannot create /tmp/chromium-config"
         cat >/tmp/chromium-config/glib-2.0/settings/keyfile <<'GSKEYFILE'
 [org/gnome/desktop/wm/preferences]
 button-layout=':close'
@@ -270,7 +274,7 @@ GSKEYFILE
         # XDG_CONFIG_HOME is also where chromium keeps its crashpad
         # database: a dropped chromium that cannot write there dies at
         # startup ("chrome_crashpad_handler: --database is required").
-        give_to_run_user -R /tmp/chromium-config
+        give_to_run_user -R /tmp/chromium-config || die "cannot own /tmp/chromium-config"
         CHROMIUM_ENV=(GSETTINGS_BACKEND=keyfile XDG_CONFIG_HOME=/tmp/chromium-config)
     fi
     CHROMIUM_ENV=(LANG="${CHROMIUM_LOCALE_POSIX}" LC_ALL="${CHROMIUM_LOCALE_POSIX}" "${CHROMIUM_ENV[@]}")

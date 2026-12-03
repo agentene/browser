@@ -40,6 +40,7 @@ before(() => {
   fs.symlinkSync(path.join(secret, 'deep'), path.join(allowed, 'deep-link'));
   fs.symlinkSync(path.join(allowed, 'sub'), path.join(allowed, 'in-link'));
   fs.symlinkSync(allowed, path.join(root, 'link-to-allowed'));
+  fs.symlinkSync(path.join(secret, 'not-yet.json'), path.join(allowed, 'dangling-out'));
   dirs = [allowed];
 });
 
@@ -89,6 +90,13 @@ test('a `..` behind a directory symlink cannot leave CDP_FILE_DIRS: neither a re
     assert.equal(r.msg.params.downloadPath, allowed, method);
     assert.match(r.note, /redirected/, method);
   }
+  // a dangling symlink inside an allowed dir is refused rather than treated as a plain missing file
+  const dangling = path.join(allowed, 'dangling-out');
+  assert.throws(() => realLocation(dangling), /dangling symbolic link/);
+  assert.equal(allowedPath(dangling, dirs), false, 'dangling symlink refused');
+  assert.equal(allowedPath(raw(allowed, 'dangling-out', 'child'), dirs), false, 'path beneath dangling symlink refused');
+  assert.match(checkFiles({ id: 3, method: 'DOM.setFileInputFiles', params: { files: [dangling], nodeId: 1 } }, dirs).error, /outside CDP_FILE_DIRS/);
+  assert.equal(checkFiles({ id: 4, method: 'Browser.setDownloadBehavior', params: { behavior: 'allow', downloadPath: dangling } }, dirs).msg.params.downloadPath, allowed);
 });
 
 test('a plain `..` inside an allowed dir, and a symlink that stays inside it, are still allowed', () => {

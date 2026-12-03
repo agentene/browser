@@ -182,7 +182,7 @@ test('a save whose flush fails leaves the previous file as it was, no temporary 
 });
 
 test('limiter: blocks after too many failures, per address, for a window', () => {
-  const limiter = new Limiter(3, 1000);
+  const limiter = new Limiter(3, 1000, 4);
   for (let i = 0; i < 3; i++) limiter.fail('a', 0);
   assert.equal(limiter.blockedFor('a', 10), 1);
   assert.equal(limiter.blockedFor('b', 10), 0);
@@ -190,4 +190,22 @@ test('limiter: blocks after too many failures, per address, for a window', () =>
   limiter.fail('b', 0);
   limiter.succeed('b');
   assert.equal(limiter.failures.has('b'), false);
+
+  // in-flight slots count against both the per-address failure cap and global concurrency cap
+  const s1 = limiter.acquire('c', 2000);
+  const s2 = limiter.acquire('c', 2000);
+  const s3 = limiter.acquire('c', 2000);
+  assert.equal(s1.wait, 0);
+  assert.equal(s2.wait, 0);
+  assert.equal(s3.wait, 0);
+  assert.ok(limiter.acquire('c', 2000).wait > 0, '4th concurrent attempt from same IP blocked');
+  const s4 = limiter.acquire('d', 2000);
+  assert.equal(s4.wait, 0);
+  assert.equal(limiter.acquire('e', 2000).busy, true, 'global concurrency cap enforced');
+  s1.release(false, 2000);
+  s2.release(null, 2000);
+  s3.release(true, 2000);
+  s4.release(null, 2000);
+  assert.equal(limiter.totalInFlight, 0);
+  assert.equal(limiter.blockedFor('c', 2000), 0);
 });

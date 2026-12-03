@@ -50,7 +50,10 @@ wayland_write_config() {
         labwc_mouse+="<mousebind button=\"${button}\" action=\"Press\"><action name=\"Focus\"/><action name=\"Raise\"/></mousebind>"
     done
     labwc_mouse+='</context></mouse>'
-    mkdir -p /tmp/labwc
+    # Recreate afresh so a run-user symlink left across `docker restart`
+    # cannot redirect root's writes of the rc-*.xml variants or cursor theme.
+    rm -rf /tmp/labwc
+    mkdir -p /tmp/labwc || die "cannot create /tmp/labwc"
     for raise in true false; do
         focus="" rule=""
         if [ "${raise}" = "false" ]; then

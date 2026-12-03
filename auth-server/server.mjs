@@ -75,6 +75,7 @@ const store = new AuthStore(FILE, log);
 // by design.
 const revocations = new Revocations();
 const limiter = new Limiter();
+const cdpLimiter = new Limiter();
 const PAGE = fs.readFileSync(path.join(ROOT, 'page.html'), 'utf8');
 const UI = fs.readFileSync(path.join(ROOT, 'ui.js'));
 const CLIENT = fs.readFileSync(path.join(ROOT, 'client.js'));
@@ -101,12 +102,22 @@ function fail(res, status, message, code) {
 const clientAddress = (req) => req.headers['x-real-ip'] || req.socket.remoteAddress || '?';
 const isSecure = (req) => req.headers['x-forwarded-proto'] === 'https';
 
-// A browser page of this host:port, or no browser at all (no Origin).
+// A browser page of this origin (scheme + normalized host:port), or no
+// browser at all (no Origin header).
 function sameOrigin(req) {
   const origin = req.headers.origin;
-  if (!origin) return true;
+  if (origin === undefined) return true;
+  if (!origin) return false;
+  const host = req.headers.host;
+  if (!host || /[\s/@\\]/.test(host)) return false;
   try {
-    return new URL(origin).host === req.headers.host;
+    const u = new URL(origin);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const forwarded = req.headers['x-forwarded-proto'];
+    if ((forwarded === 'http' || forwarded === 'https') && u.protocol !== `${forwarded}:`) return false;
+    const expected = new URL(`${u.protocol}//${host}`);
+    if (expected.pathname !== '/' || expected.username || expected.password || expected.search || expected.hash) return false;
+    return u.origin === expected.origin;
   } catch {
     return false;
   }
@@ -185,14 +196,20 @@ function page(req, res, mode, status) {
 // login; throws `message` (403, `code`) when it is wrong.
 async function requireSecret(req, ok, message, code = '') {
   const address = clientAddress(req);
-  const wait = limiter.blockedFor(address);
-  if (wait) throw new InputError(`too many failed attempts, try again in ${Math.ceil(wait / 60)} min`, 429, 'tooManyAttempts');
-  if (!(await ok())) {
-    limiter.fail(address);
+  const slot = limiter.acquire(address);
+  if (slot.wait) throw new InputError(`too many failed attempts, try again in ${Math.ceil(slot.wait / 60)} min`, 429, 'tooManyAttempts');
+  let passed = false;
+  try {
+    passed = Boolean(await ok());
+  } catch (err) {
+    slot.release(null);
+    throw err;
+  }
+  slot.release(passed);
+  if (!passed) {
     log(`${message} (from ${address})`);
     throw new InputError(message, 403, code);
   }
-  limiter.succeed(address);
 }
 
 // Checks the current password for a change; throws when it is wrong.
@@ -227,14 +244,20 @@ async function api(req, res, name) {
   if (name === 'login' && req.method === 'POST') {
     if (!store.hasLogin) return fail(res, 409, store.broken || 'not set up yet');
     const address = clientAddress(req);
-    const wait = limiter.blockedFor(address);
-    if (wait) return fail(res, 429, `too many failed attempts, try again in ${Math.ceil(wait / 60)} min`, 'tooManyAttempts');
-    if (!(await store.checkLogin(body.username, body.password))) {
-      limiter.fail(address);
+    const slot = limiter.acquire(address);
+    if (slot.wait) return fail(res, 429, `too many failed attempts, try again in ${Math.ceil(slot.wait / 60)} min`, 'tooManyAttempts');
+    let ok = false;
+    try {
+      ok = Boolean(await store.checkLogin(body.username, body.password));
+    } catch (err) {
+      slot.release(null);
+      throw err;
+    }
+    slot.release(ok);
+    if (!ok) {
       log(`failed login for "${String(body.username).slice(0, 64)}" from ${address}`);
       return fail(res, 401, 'wrong user name or password', 'wrongCredentials');
     }
-    limiter.succeed(address);
     log(`"${store.username}" signed in from ${address}`);
     return send(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie(req, store.newSession()) });
   }
@@ -301,7 +324,22 @@ async function route(req, res) {
     if (unsafe && WEB_LOGIN && !sameOrigin(req)) return send(res, 403);
     return send(res, 204);
   }
-  if (p === '/check/cdp') return send(res, store.cdpAllowed(apiKeyFrom(req.headers)) ? 204 : 401);
+  if (p === '/check/cdp') {
+    if (store.broken) return send(res, 401);
+    if (!store.apiKeySet) return send(res, 204);
+    const address = clientAddress(req);
+    if (cdpLimiter.blockedFor(address)) return send(res, 403);
+    if (store.cdpAllowed(apiKeyFrom(req.headers))) {
+      cdpLimiter.succeed(address);
+      return send(res, 204);
+    }
+    cdpLimiter.fail(address);
+    const blocked = cdpLimiter.blockedFor(address);
+    log(blocked
+      ? `CDP API key rate-limited for ${Math.ceil(blocked / 60)} min (from ${address})`
+      : `failed CDP API key attempt (from ${address})`);
+    return send(res, 401);
+  }
 
   const account = p === '/' && req.method === 'GET';
   if (account && authorized(req)) return page(req, res, 'account', 200);

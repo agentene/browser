@@ -39,16 +39,23 @@ wait_within() {
 }
 
 # give_to_run_user [-R] <path...>: chown to the RUN_USER (privileges.sh);
-# a no-op in root mode (RUN_USER=0).
+# a no-op in root mode (RUN_USER=0). Always passes -h so a symlink planted
+# by the run user can never transfer ownership of its root-owned target.
 give_to_run_user() {
     [ -n "${RUN_UID}" ] || return 0
-    local opts=()
+    local opts=(-h)
     if [ "${1:-}" = "-R" ]; then
-        opts=(-R)
+        opts=(-R -h)
         shift
     fi
     # shellcheck disable=SC2153 # RUN_GID is set by privileges.sh
     chown "${opts[@]}" "${RUN_UID}:${RUN_GID}" "$@"
+}
+
+# refuse_symlink <path>: fail fast if <path> is a symbolic link (so PID 1
+# never follows an attacker-planted link across a container restart).
+refuse_symlink() {
+    [ ! -L "$1" ] || die "$1 must not be a symbolic link"
 }
 
 # ipv4_literal_ok <text>: whether <text> is a dotted-quad IPv4 address
@@ -94,9 +101,16 @@ ipv6_literal_ok() {
 # sockets_init: SOCKET_DIR (config.sh) afresh — the unix sockets nginx
 # reaches Selkies, the console, CDP and the auth service on. /tmp survives
 # `docker restart`, and a socket left from an earlier start would make its
-# service fail to bind. The run user's: its services create the sockets.
+# service fail to bind. Restricted to the run user (0700) in non-root mode,
+# or root:nogroup (0750) in root mode so nginx's nobody workers can connect
+# while other local accounts cannot.
 sockets_init() {
     rm -rf "${SOCKET_DIR}"
-    mkdir -m 0755 "${SOCKET_DIR}" || die "cannot create ${SOCKET_DIR}"
-    give_to_run_user "${SOCKET_DIR}"
+    if [ -n "${RUN_UID}" ]; then
+        mkdir -m 0700 "${SOCKET_DIR}" || die "cannot create ${SOCKET_DIR}"
+        give_to_run_user "${SOCKET_DIR}" || die "cannot own ${SOCKET_DIR}"
+    else
+        mkdir -m 0750 "${SOCKET_DIR}" || die "cannot create ${SOCKET_DIR}"
+        chown 0:nogroup "${SOCKET_DIR}" 2>/dev/null || chmod 0755 "${SOCKET_DIR}"
+    fi
 }

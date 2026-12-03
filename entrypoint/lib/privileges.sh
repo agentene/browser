@@ -92,7 +92,7 @@ privileges_prepare_home() {
 #     (Vulkan/ANGLE) or a hardware Selkies encoder needs their gids (the gids
 #     come from the nodes, which belong to the HOST, not from /etc/group).
 privileges_build_drop() {
-    local dev dev_gid gid group_list base_groups=()
+    local dev dev_gid dev_mode gid group_list base_groups=()
     RUN_GROUPS=""
     group_list="$(id -G "${RUN_NAME}")" \
         || die "RUN_USER=${RUN_USER}: cannot list the groups of ${RUN_NAME}"
@@ -104,9 +104,12 @@ privileges_build_drop() {
         esac
     done
     for dev in /dev/dri/* /dev/nvidiactl /dev/nvidia[0-9]*; do
-        [ -e "${dev}" ] || continue
+        [ -c "${dev}" ] || continue
         dev_gid="$(stat -c %g "${dev}" 2>/dev/null || true)"
-        [ -n "${dev_gid}" ] || continue
+        [ -n "${dev_gid}" ] && [ "${dev_gid}" != "0" ] || continue
+        # World-rw device nodes (0666) need no extra supplementary group.
+        dev_mode="$(stat -c %a "${dev}" 2>/dev/null || true)"
+        case "${dev_mode}" in *6|*7) continue ;; esac
         case ",${RUN_GROUPS}," in
             *",${dev_gid},"*) : ;;
             *) RUN_GROUPS="${RUN_GROUPS:+${RUN_GROUPS},}${dev_gid}" ;;

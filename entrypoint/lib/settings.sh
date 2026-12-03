@@ -43,6 +43,8 @@ settings_load() {
 
 settings_init() {
     SETTINGS_FILE=/browser/settings/settings.json
+    refuse_symlink "${SETTINGS_FILE%/*}"
+    refuse_symlink "${SETTINGS_FILE}"
     mkdir -p "${SETTINGS_FILE%/*}" || die "cannot create ${SETTINGS_FILE%/*}"
     # the gateway saves it as the run user (write + rename in the directory)
     give_to_run_user "${SETTINGS_FILE%/*}"

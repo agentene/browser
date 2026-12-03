@@ -81,10 +81,15 @@ test('cdpOriginDenied: CDP_ALLOW_ORIGINS lists origins, * allows any', () => {
   assert.equal(normalizeOrigin('http://a.example:80'), 'http://a.example');
 });
 
-test('consoleOriginDenied: same host:port or no Origin only', () => {
+test('consoleOriginDenied: same origin (scheme + normalized host:port) or no Origin only', () => {
   assert.equal(consoleOriginDenied(req({ host: 'h:8080' })), null);
   assert.equal(consoleOriginDenied(req({ host: 'h:8080', origin: 'http://h:8080' })), null);
   assert.equal(consoleOriginDenied(req({ host: 'h:8080', origin: 'https://h:8080' })), null);
+  assert.equal(consoleOriginDenied(req({ host: 'EXAMPLE.COM:443', origin: 'https://example.com', 'x-forwarded-proto': 'https' })), null);
+  assert.equal(consoleOriginDenied(req({ host: 'example.com:80', origin: 'http://example.com', 'x-forwarded-proto': 'http' })), null);
+  assert.deepEqual(consoleOriginDenied(req({ host: 'example.com', origin: 'http://example.com', 'x-forwarded-proto': 'https' })), [403, 'cross-origin console connection']);
+  assert.deepEqual(consoleOriginDenied(req({ host: 'h:8080', origin: '' })), [403, 'cross-origin console connection']);
+  assert.deepEqual(consoleOriginDenied(req({ host: 'h:8080', origin: 'ftp://h:8080' })), [403, 'cross-origin console connection']);
   assert.deepEqual(consoleOriginDenied(req({ host: 'h:8080', origin: 'http://h:9222' })), [403, 'cross-origin console connection']);
   assert.deepEqual(consoleOriginDenied(req({ host: 'h:8080', origin: 'http://evil.example' })), [403, 'cross-origin console connection']);
   assert.deepEqual(consoleOriginDenied(req({ host: 'h:8080', origin: 'null' })), [403, 'cross-origin console connection']);

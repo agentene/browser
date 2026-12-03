@@ -420,3 +420,40 @@ test('the locked page names the configured credentials file, escaped, and shows 
   assert.match(plain.text, /<script src="\/tools\/__auth\/ui\.js"><\/script>/);
   assert.match(plain.text, /data-base="\/tools\/__auth\/"/);
 });
+
+test('/check/cdp rate-limits repeated bad keys per IP and logs; concurrent login burst cannot bypass MAX_FAILURES', { timeout: 8000 }, async (t) => {
+  const { get, api, logs } = await service(t, {
+    capture: true,
+    async seed(file) {
+      const store = new AuthStore(file);
+      await store.setup({ username: 'admin', password: 'password1' });
+      store.setApiKey('secret-cdp-key');
+    },
+  });
+  for (let i = 0; i < 10; i++) {
+    assert.equal((await get('/check/cdp', { 'X-Real-IP': '10.0.0.1', 'X-API-Key': 'wrong-key' })).status, 401);
+  }
+  // 11th attempt from the same IP is throttled (403 -> nginx returns 429 JSON), while another IP still works
+  assert.equal((await get('/check/cdp', { 'X-Real-IP': '10.0.0.1', 'X-API-Key': 'secret-cdp-key' })).status, 403);
+  assert.equal((await get('/check/cdp', { 'X-Real-IP': '10.0.0.2', 'X-API-Key': 'secret-cdp-key' })).status, 204);
+  assert.match(logs(), /CDP API key rate-limited/);
+
+  // 14 concurrent bad logins from one IP: at most 10 reach scrypt (401), the rest are rejected immediately with 429
+  const burst = await Promise.all(Array.from({ length: 14 }, () =>
+    api('POST', 'login', { username: 'admin', password: 'wrong' }, { 'X-Real-IP': '10.0.0.3' })));
+  const codes = burst.map((r) => r.status);
+  assert.equal(codes.filter((c) => c === 401).length, 10);
+  assert.equal(codes.filter((c) => c === 429).length, 4);
+});
+
+test('sameOrigin enforces scheme via X-Forwarded-Proto and normalizes Host casing / default ports', async (t) => {
+  const { api } = await service(t, {
+    async seed(file) { await new AuthStore(file).setup({ username: 'admin', password: 'password1' }); },
+  });
+  const login = { username: 'admin', password: 'password1' };
+  // cross-scheme (HTTP origin against HTTPS request) and empty Origin are refused
+  assert.equal((await api('POST', 'login', login, { Host: 'example.com', 'X-Forwarded-Proto': 'https', Origin: 'http://example.com' })).status, 403);
+  assert.equal((await api('POST', 'login', login, { Host: 'example.com', 'X-Forwarded-Proto': 'https', Origin: '' })).status, 403);
+  // uppercase Host and explicit default port :443 are accepted
+  assert.equal((await api('POST', 'login', login, { Host: 'EXAMPLE.COM:443', 'X-Forwarded-Proto': 'https', Origin: 'https://example.com' })).status, 200);
+});

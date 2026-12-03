@@ -74,6 +74,14 @@ export function realLocation(p) {
       real = resolved;
     } catch (err) {
       if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
+      // A dangling symlink (e.g. pointing outside CDP_FILE_DIRS to a file
+      // that does not exist yet) makes realpathSync throw ENOENT; refuse it
+      // instead of treating it as a plain non-existent path inside the dir.
+      let stat;
+      try {
+        stat = fs.lstatSync(next);
+      } catch { /* absent */ }
+      if (stat?.isSymbolicLink()) throw new Error(`${p}: dangling symbolic link`);
       real = next;
       missing = 1;
     }
