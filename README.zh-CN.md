@@ -283,13 +283,14 @@ CONSOLE_SUBPATH=/tools/console
 
 `CONSOLE_SUBPATH` 默认是 `/console`;显式设置为空或 `/` 表示站点根目录。`BROWSER_SUBPATH` 默认是 `/browser`;显式设置为空或 `/` 表示把桌面放在站点根目录。启用 Selkies 时,两个前缀必须不同。允许一个位于另一个之下,但不能覆盖外层应用的 API 或资源路径。一个应用在根目录时,它提供 `/`;否则 `/` 在串流开启时打开桌面,关闭时打开控制台。
 
-外层反向代理必须**原样**转发这两组路径,包含控制台下的 `__auth/`,并保留 WebSocket 头。上面的配置可以共用一个代理位置:
+外层反向代理必须**原样**转发这两组路径,包含控制台下的 `__auth/`,保留 WebSocket 头,并在终止 TLS 时透传 `X-Forwarded-Proto`。上面的配置可以共用一个代理位置:
 
 ```nginx
 location /tools/ {
     proxy_pass http://docker-host:8080;   # 不带 URI 部分 -> 路径原样转发
     proxy_http_version 1.1;
     proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
     proxy_read_timeout 86400s;

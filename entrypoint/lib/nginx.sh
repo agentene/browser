@@ -328,6 +328,14 @@ http {
         default upgrade;
         ''      close;
     }
+    # Preserve an outer HTTPS reverse proxy's X-Forwarded-Proto on the plain
+    # HTTP listener (and never let a header downgrade the HTTPS listener), so
+    # same-origin checks and Secure cookies work behind TLS-terminating proxies.
+    map "\$scheme:\$http_x_forwarded_proto" \$agentene_forwarded_proto {
+        ~*^https:                 https;
+        ~*^http:https(?:\s*,.*)?\$ https;
+        default                   \$scheme;
+    }
     # Desktop HTTP goes directly to Selkies. With web login enabled its
     # WebSockets go through the gateway so a revoked session can be closed.
     map \$http_upgrade \$agentene_desktop_upstream {
@@ -341,7 +349,7 @@ ${host_map}
     proxy_set_header Host \$http_host;
     proxy_set_header X-Real-IP \$remote_addr;
     proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto \$scheme;
+    proxy_set_header X-Forwarded-Proto \$agentene_forwarded_proto;
     proxy_set_header Upgrade \$http_upgrade;
     proxy_set_header Connection \$connection_upgrade;
     # idle DevTools/Selkies WebSocket sessions can outlive the 60s default
@@ -434,7 +442,7 @@ nginx_fwd_headers() {
             proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_set_header X-Forwarded-Proto $agentene_forwarded_proto;
 EOF
 }
 
@@ -554,7 +562,7 @@ nginx_auth_headers() {
     cat <<'EOF'
             proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
-            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_set_header X-Forwarded-Proto $agentene_forwarded_proto;
             proxy_set_header Upgrade "";
             proxy_set_header Connection "";
 EOF

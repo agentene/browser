@@ -54,7 +54,7 @@ def request(opener, url, status=200, method="GET", body=None, headers=None):
         return response.headers, raw
 
 
-def websocket(url, status, cookie="", origin=None):
+def websocket(url, status, cookie="", origin=None, extra_headers=None):
     parsed = urllib.parse.urlsplit(url)
     connection = (http.client.HTTPSConnection(parsed.netloc, context=TLS, timeout=3)
                   if parsed.scheme == "https" else http.client.HTTPConnection(parsed.netloc, timeout=3))
@@ -63,6 +63,8 @@ def websocket(url, status, cookie="", origin=None):
                    "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", "Cookie": cookie}
         if origin is not None:
             headers["Origin"] = origin
+        if extra_headers:
+            headers.update(extra_headers)
         connection.request("GET", parsed.path, headers=headers)
         response = connection.getresponse()
         assert response.status == status, (url, response.status)
@@ -185,6 +187,24 @@ def smoke(label, stream, cdp, prefix, user, https, auth, backend="wayland", host
                 if auth:
                     request(anonymous, origin + desktop_path + "/", 401)
                     websocket(origin + desktop_path + "/api/websockets", 401)
+                    if origin.startswith("http:"):
+                        # Simulate an outer TLS-terminating reverse proxy sending X-Forwarded-Proto: https.
+                        https_origin = "https:" + origin[5:]
+                        fwd = {"X-Forwarded-Proto": "https"}
+                        headers, _ = request(viewer, origin + auth_path + "api/renew", method="POST", body={},
+                                             headers={**fwd, "Origin": https_origin})
+                        assert "Secure" in (headers.get("Set-Cookie") or "") or headers.get("Set-Cookie") is None
+                        request(viewer, origin + auth_path + "api/renew", 403, method="POST", body={},
+                                headers={**fwd, "Origin": origin})
+                        websocket(origin + desktop_path + "/api/websockets", 101, cookie, https_origin, fwd)
+                        websocket(origin + desktop_path + "/api/websockets", 403, cookie, origin, fwd)
+                        websocket(origin + console_path + "/ws", 101, cookie, https_origin, fwd)
+                        websocket(origin + console_path + "/ws", 403, cookie, origin, fwd)
+                    else:
+                        # An incoming X-Forwarded-Proto: http must never downgrade the container's own HTTPS listener.
+                        http_origin = "http:" + origin[6:]
+                        websocket(origin + desktop_path + "/api/websockets", 403, cookie, http_origin, {"X-Forwarded-Proto": "http"})
+                        websocket(origin + console_path + "/ws", 403, cookie, http_origin, {"X-Forwarded-Proto": "http"})
             else:
                 request(viewer, origin + desktop_path + "/", 404)
         docker("exec", name, "test", "-S", "/tmp/agentene/console.sock")

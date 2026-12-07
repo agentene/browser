@@ -283,13 +283,14 @@ The desktop's page, assets, API and WebSockets live under `/tools/browser/`. The
 
 `CONSOLE_SUBPATH` defaults to `/console`; an explicitly empty value or `/` puts it at the site root. `BROWSER_SUBPATH` defaults to `/browser`; an explicitly empty value or `/` puts the desktop at the site root. With Selkies enabled, the two prefixes must differ. One may be nested inside the other, provided it does not shadow the containing application's API or resources. If one application is at the root, it supplies `/`; otherwise `/` opens the desktop when enabled, or the console when streaming is disabled.
 
-An outer reverse proxy must forward both namespaces **unchanged**, including the console's `__auth/` routes, and preserve WebSocket headers. The example above can share one proxy location:
+An outer reverse proxy must forward both namespaces **unchanged**, including the console's `__auth/` routes, preserve WebSocket headers, and pass `X-Forwarded-Proto` when terminating TLS. The example above can share one proxy location:
 
 ```nginx
 location /tools/ {
     proxy_pass http://docker-host:8080;   # no URI part -> path kept as-is
     proxy_http_version 1.1;
     proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
     proxy_read_timeout 86400s;
