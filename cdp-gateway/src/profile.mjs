@@ -26,39 +26,79 @@ const SKIP_NAMES = new Set([
 const SKIP_PREFIXES = ['Singleton', 'BrowserMetrics', 'Sessions', '.org.chromium.'];
 
 // Whether a profile entry (file or directory) goes into the clone.
+// Skip SQLite `-shm` shared-memory index files: copying a live `-shm` next
+// to a `-wal` from a slightly different instant can corrupt the clone, while
+// omitting `-shm` lets SQLite rebuild it cleanly from `-wal`.
 export function cloned(source) {
   const base = path.basename(source);
   if (SKIP_NAMES.has(base)) return false;
+  if (base.endsWith('-shm')) return false;
   return !SKIP_PREFIXES.some((p) => base.startsWith(p));
 }
+
+const CLONE_CONCURRENCY = 24;
 
 // The main browser keeps writing while it is copied (most right after a CDP
 // client restarted it), so an entry listed may be gone (renamed, deleted) by
 // the time it is copied: it is left out, as if listed a moment later —
-// fs.cp would fail the whole clone on it (ENOENT).
+// fs.cp would fail the whole clone on it (ENOENT). Bounded concurrency avoids
+// EMFILE on large profiles, and draining in-flight ops before rejecting
+// prevents sibling copies from racing with destroy()'s fs.rm().
 export async function cloneProfile(src, dst) {
-  await fs.mkdir(dst, { recursive: true });
-  let entries;
-  try {
-    entries = await fs.readdir(src, { withFileTypes: true });
-  } catch (err) {
-    if (err.code === 'ENOENT') return;
-    throw err;
-  }
-  await Promise.all(entries.map(async (entry) => {
-    const from = path.join(src, entry.name);
-    const to = path.join(dst, entry.name);
-    if (!cloned(from)) return;
+  let firstError = null;
+  const tasks = [];
+  let active = 0;
+  const waiters = [];
+  const acquire = () => (active < CLONE_CONCURRENCY
+    ? (active++, Promise.resolve())
+    : new Promise((resolve) => waiters.push(resolve)));
+  const release = () => {
+    if (waiters.length) waiters.shift()();
+    else active--;
+  };
+  async function walk(fromDir, toDir) {
+    if (firstError) return;
+    await fs.mkdir(toDir, { recursive: true });
+    let entries;
+    await acquire();
     try {
-      if (entry.isDirectory()) await cloneProfile(from, to);
-      else if (entry.isSymbolicLink()) await fs.symlink(await fs.readlink(from), to);
-      // COPYFILE_FICLONE = reflink (copy-on-write) where the filesystem
-      // supports it, a plain copy otherwise
-      else if (entry.isFile()) await fs.copyFile(from, to, fsConstants.COPYFILE_FICLONE);
+      if (firstError) return;
+      entries = await fs.readdir(fromDir, { withFileTypes: true });
     } catch (err) {
-      if (err.code !== 'ENOENT') throw err;
+      if (err.code === 'ENOENT') return;
+      firstError ??= err;
+      return;
+    } finally {
+      release();
     }
-  }));
+    const subdirs = [];
+    for (const entry of entries) {
+      if (firstError) break;
+      const from = path.join(fromDir, entry.name);
+      const to = path.join(toDir, entry.name);
+      if (!cloned(from)) continue;
+      if (entry.isDirectory()) {
+        subdirs.push(walk(from, to));
+      } else if (entry.isSymbolicLink() || entry.isFile()) {
+        tasks.push((async () => {
+          await acquire();
+          try {
+            if (firstError) return;
+            if (entry.isSymbolicLink()) await fs.symlink(await fs.readlink(from), to);
+            else await fs.copyFile(from, to, fsConstants.COPYFILE_FICLONE);
+          } catch (err) {
+            if (err.code !== 'ENOENT') firstError ??= err;
+          } finally {
+            release();
+          }
+        })());
+      }
+    }
+    await Promise.allSettled(subdirs);
+  }
+  await walk(src, dst);
+  await Promise.allSettled(tasks);
+  if (firstError) throw firstError;
 }
 
 // Whether cloneProfile gets reflinks: FICLONE needs source and destination

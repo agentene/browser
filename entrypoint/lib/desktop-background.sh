@@ -17,6 +17,7 @@
 # service (its exit later stops the container).
 
 desktop_background_start() {
+    [ "${ENABLE_SELKIES}" = "true" ] || return 0
     local image="${ENTRYPOINT_HOME}/assets/desktop-background.png"
     log "starting the desktop background (${image##*/})"
     case "${DISPLAY_BACKEND}" in
@@ -32,8 +33,5 @@ desktop_background_start() {
             ;;
     esac
     sleep 0.5
-    if ! kill -0 "${SERVICE_PID}" 2>/dev/null; then
-        log "WARNING: the desktop background exited early; the desktop stays black (see /tmp/desktop-background.log)"
-        unset 'pids[-1]'
-    fi
+    drop_if_dead "${SERVICE_PID}" "the desktop background exited early; the desktop stays black (see /tmp/desktop-background.log)"
 }

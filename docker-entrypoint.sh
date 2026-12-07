@@ -19,8 +19,7 @@
 #                       endpoint, settings-only without it, on separate console and CDP sockets); the
 #                       supervised service — the browser may exit and be
 #                       started again without the container
-#      auth service    the built-in login + CDP API key nginx checks every
-#                       request with (ENABLE_AUTH=true)
+#      auth service    web sessions when ENABLE_AUTH=true and API keys for CDP
 #   5. nginx           the public front door (web UI over HTTP/HTTPS, the CDP
 #                       endpoint, PORT_FORWARDS). HTTP_PORT, HTTPS_PORT and
 #                       CDP_PORT are the service ports inside the container.
@@ -46,7 +45,7 @@
 #   selkies.sh          Selkies
 #   chromium.sh         chromium flags, profile, launch
 #   cdp-gateway.sh      CDP gateway
-#   auth.sh             built-in login + CDP API key (ENABLE_AUTH)
+#   auth.sh             built-in web login and independent CDP API key
 #   tls.sh              HTTPS certificate reuse / self-signing
 #   nginx.sh            nginx config generation + start
 #
@@ -119,7 +118,7 @@ main() {
     fi
     cdp_gateway_start
 
-    if [ "${ENABLE_AUTH}" = "true" ]; then
+    if auth_service_needed; then
         auth_start
     fi
 

@@ -9,13 +9,19 @@ import { SCREEN_SIZE, VIEWER_SOCKET, WAYLAND } from './config.mjs';
 import { connectionsTo, log, output, run } from './util.mjs';
 
 // The desktop's size now: { current: 'WxH' (undefined when unreadable),
-// output: the Wayland output's name }.
+// output: the Wayland output's name, scale: Wayland output scale (default 1) }.
 export async function readScreen() {
   if (WAYLAND) {
     const text = await output('wlr-randr', []);
-    return { current: /(\d+x\d+) px[^\n]*\(current\)/.exec(text)?.[1], output: text.split(' ')[0] };
+    const scaleMatch = /Scale:\s*([0-9]+(?:\.[0-9]+)?)/.exec(text);
+    const scale = scaleMatch ? Number(scaleMatch[1]) : 1;
+    return {
+      current: /(\d+x\d+) px[^\n]*\(current\)/.exec(text)?.[1],
+      output: text.split(' ')[0],
+      scale: Number.isFinite(scale) && scale > 0 ? scale : 1,
+    };
   }
-  return { current: /current (\d+) x (\d+)/.exec(await output('xrandr', ['--current']))?.slice(1).join('x') };
+  return { current: /current (\d+) x (\d+)/.exec(await output('xrandr', ['--current']))?.slice(1).join('x'), scale: 1 };
 }
 
 export async function restoreScreen() {

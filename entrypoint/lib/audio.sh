@@ -14,6 +14,15 @@ audio_start() {
     fi
     start_service /tmp/pulseaudio.log \
         "${DROP[@]}" pulseaudio --daemonize=no --exit-idle-time=-1 --disallow-exit
-    wait_until 50 0.2 test -S "${PULSE_SERVER#unix:}" \
+    # The wait ends as soon as PulseAudio is gone (nothing would create the
+    # socket then) instead of running its full 10s.
+    wait_until 50 0.2 pulseaudio_socket_or_dead "${SERVICE_PID}" \
         || log "WARNING: PulseAudio socket missing; streaming continues without audio (see /tmp/pulseaudio.log)"
+    # Audio is no reason to restart the container for good (supervisor.sh).
+    drop_if_dead "${SERVICE_PID}" "PulseAudio exited early; streaming continues without audio (see /tmp/pulseaudio.log)"
+}
+
+# pulseaudio_socket_or_dead <pid>: the socket exists, or the daemon is gone.
+pulseaudio_socket_or_dead() {
+    [ -S "${PULSE_SERVER#unix:}" ] || ! kill -0 "$1" 2>/dev/null
 }

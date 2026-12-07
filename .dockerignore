@@ -1,5 +1,11 @@
 # Keep the build context small — docker sends everything not listed here to
 # the daemon on every build, and browser/ alone can be hundreds of MB.
+#
+# What stays out mirrors .gitignore's untracked state (runtime data, scratch)
+# plus what the Dockerfile never reads. Its COPY list, for comparison:
+# patches/, entrypoint/, cdp-gateway/ (package.json, package-lock.json, the
+# gateway sources — not test/ or node_modules), auth-server/ (not test/) and
+# docker-entrypoint.sh.
 
 # VCS + CI
 .git
@@ -10,17 +16,33 @@
 browser
 tls
 .env
+
+# Scratch directories (git-ignored): local build and probe output, hundreds of
+# MB in a working checkout
 .docker-tmp
+detect
+.playwright-cli
+memos
 
 # Docs (not referenced by the Dockerfile)
 *.md
 LICENSE
+docs
+
+# Tests and examples are not shipped: the Dockerfile copies sources only
+cdp-gateway/test
+auth-server/test
+examples
 
 # lint config
 .shellcheckrc
+.hadolint.yaml
 
 # Python bytecode (the py_compile lint step writes entrypoint/helpers/__pycache__)
 **/__pycache__
+
+# Logs at any depth
+**/*.log
 
 # OS/editor noise
 .DS_Store

@@ -2,8 +2,7 @@
 // (cdp-gateway/dashboard.html), its sidebar on the Selkies page
 // (cdp-gateway/panel.js) and the account page (page.html).
 //
-// Served by the auth service next to its API (…/__auth/ui.js), so it only
-// loads where the built-in login is on (ENABLE_AUTH=true). The shared client
+// Served by the auth service next to its API (…/__auth/ui.js). The shared client
 // loads it for both console views; the account page also calls
 //   AgenteneAuth.mount({ menu, root, onError })
 // menu    the element its rows go into (the console's settings page): the
@@ -11,6 +10,9 @@
 // root    where its dialogs go: document.body, or the panel's shadow root
 // onError shows an error (null clears it)
 // and AgenteneAuth.setLang('en-US' | 'zh-CN') whenever the page's language changes.
+// AgenteneAuth.errorText({error, code}) is an API error reply's text in the
+// set language (the English text when the code has no translation); the
+// account page (page.html) loads this file for it too.
 // The rows use the page's .setting / .setting-hint / button styles; the
 // dialogs bring their own, on the page's color variables.
 (() => {
@@ -24,26 +26,23 @@
       access: 'Access',
       login: 'Login',
       loginOn: (user) => `Signed in as ${user}`,
-      loginOff: 'Off: anyone who can reach this page can use it',
       apiKey: 'CDP API key',
       apiKeyOn: 'Set: CDP clients must send it',
       apiKeyOff: 'Not set: CDP clients connect without one',
+      apiKeyLocked: 'Repair auth.json to manage the CDP API key.',
       change: 'Change…',
       logout: 'Log out',
       logoutHint: 'End this browser\'s session',
       loginTitle: 'Change login',
-      loginLead: 'The administrator login of the remote desktop and the CDP console. Saving signs every other session out.',
-      loginLeadOff: 'The web UI has no login. Set one up to protect the remote desktop and the CDP console.',
+      loginLead: 'Use 1–32 characters for the user name and 4–32 for the new password. Saving disconnects other sessions from the desktop and console and returns them to the login form.',
       currentPassword: 'Current password',
       currentPasswordKeyHint: 'Changing the API key needs your current password.',
       currentApiKey: 'Current CDP API key',
-      currentApiKeyHint: 'Without a login, the API key is what shows that the browser is yours: changing the key or the login needs it.',
+      currentApiKeyHint: 'Enter the current key to replace or remove it.',
       username: 'User name',
       newPassword: 'New password',
       confirm: 'Repeat the new password',
-      loginEmptyHint: 'Leave the user name and both password fields empty to turn the login off.',
       mismatch: 'The two passwords do not match.',
-      turnOffConfirm: 'Turn the login off? Anyone who can reach the web UI or the console can then use them.',
       apiKeyTitle: 'CDP API key',
       apiKeyLeadOn: 'An API key is set. It is stored hashed and cannot be shown again; saving replaces it.',
       apiKeyLeadOff: 'No API key is set: CDP clients connect without one.',
@@ -54,6 +53,7 @@
       apiKeyUsage: 'CDP clients send it as a header, either Authorization: Bearer <key> or X-API-Key: <key>. Playwright: chromium.connectOverCDP(url, { headers: { Authorization: \'Bearer <key>\' } }).',
       apiKeyEmptyHint: 'Leave it empty to let CDP clients connect without a key.',
       removeConfirm: 'Remove the API key? CDP clients can then connect without one.',
+      remove: 'Remove',
       cancel: 'Cancel',
       save: 'Save',
       saved: 'Saved',
@@ -62,26 +62,23 @@
       access: '访问控制',
       login: '登录',
       loginOn: (user) => `已登录：${user}`,
-      loginOff: '未启用：任何能访问此页面的人都可以使用',
       apiKey: 'CDP API Key',
       apiKeyOn: '已设置：CDP 客户端必须携带',
       apiKeyOff: '未设置：CDP 客户端无需携带即可连接',
+      apiKeyLocked: '请先修复 auth.json，再管理 CDP API Key。',
       change: '修改…',
       logout: '退出登录',
       logoutHint: '结束此浏览器的登录会话',
       loginTitle: '修改登录账号',
-      loginLead: '远程桌面和 CDP 控制台的管理员账号。保存后，其他所有会话都需要重新登录。',
-      loginLeadOff: 'Web 界面当前未启用登录。设置账号以保护远程桌面和 CDP 控制台。',
+      loginLead: '用户名为 1–32 个字符，新密码为 4–32 个字符。保存后，其他会话的桌面串流和控制台连接会断开，页面会返回登录界面。',
       currentPassword: '当前密码',
       currentPasswordKeyHint: '修改 API Key 需要输入当前密码。',
       currentApiKey: '当前 CDP API Key',
-      currentApiKeyHint: '未启用登录时，API Key 是证明浏览器归属的凭据：修改 API Key 或登录都需要它。',
+      currentApiKeyHint: '更换或移除 API Key 需要输入当前的 Key。',
       username: '用户名',
       newPassword: '新密码',
       confirm: '再次输入新密码',
-      loginEmptyHint: '用户名和两个密码框都留空即关闭登录。',
       mismatch: '两次输入的密码不一致。',
-      turnOffConfirm: '关闭登录？之后任何能访问 Web 界面或控制台的人都可以使用它们。',
       apiKeyTitle: 'CDP API Key',
       apiKeyLeadOn: '已设置 API Key。它以哈希形式保存，无法再次查看；保存会替换它。',
       apiKeyLeadOff: '未设置 API Key：CDP 客户端无需携带即可连接。',
@@ -92,6 +89,7 @@
       apiKeyUsage: 'CDP 客户端通过请求头携带：Authorization: Bearer <key> 或 X-API-Key: <key>。Playwright 示例：chromium.connectOverCDP(url, { headers: { Authorization: \'Bearer <key>\' } })。',
       apiKeyEmptyHint: '留空则 CDP 客户端无需 API Key 即可连接。',
       removeConfirm: '移除 API Key？之后 CDP 客户端无需携带即可连接。',
+      remove: '移除',
       cancel: '取消',
       save: '保存',
       saved: '已保存',
@@ -103,21 +101,36 @@
     return typeof s === 'function' ? s(...args) : s;
   }
 
-  // the auth service's error messages, in Chinese (prefix match)
-  const ZH_ERRORS = [
-    ['wrong user name or password', '用户名或密码错误'],
-    ['the current password is wrong', '当前密码错误'],
-    ['too many failed attempts', '失败次数过多，请稍后再试'],
-    ['the password needs at least 8 characters', '密码至少需要 8 个字符'],
-    ['the user name is empty', '用户名不能为空'],
-    ['the user name may not contain', '用户名不能包含空格、冒号或控制字符'],
-    ['the API key needs at least 8 characters', 'API Key 至少需要 8 个字符'],
-    ['the API key may only contain', 'API Key 只能包含可见 ASCII 字符（不含空格）'],
-    ['already set up', '已经设置过了，请刷新页面'],
-    ['the current API key is wrong', '当前 API Key 错误'],
-    ['sign in first', '请先登录'],
-  ];
-  const localize = (msg) => (lang === 'zh' ? ZH_ERRORS.find(([en]) => String(msg).startsWith(en))?.[1] : null) || msg;
+  // The auth service's error messages, in Chinese, by the stable code the
+  // API sends with each (server.mjs, store.mjs: PROBLEMS). A code that is
+  // not here shows the English text the reply came with. The account page
+  // (page.html) reads the same table: errorText.
+  const ZH_ERRORS = {
+    wrongCredentials: '用户名或密码错误',
+    currentPasswordWrong: '当前密码错误',
+    currentApiKeyWrong: '当前 API Key 错误',
+    setupCodeWrong: '设置码错误（见容器日志）',
+    tooManyAttempts: '失败次数过多，请稍后再试',
+    signInFirst: '请先登录',
+    usernameEmpty: '用户名不能为空',
+    usernameCharacters: '用户名不能包含空格、冒号或控制字符',
+    usernameTooLong: '用户名最多 32 个字符',
+    passwordLength: '密码长度须为 4–32 个字符',
+    apiKeyMissing: '缺少 API Key 字段：填写新的 Key，或填空字符串以移除当前的 Key',
+    apiKeyString: 'API Key 必须是字符串',
+    apiKeyTooShort: 'API Key 至少需要 8 个字符',
+    apiKeyTooLong: 'API Key 不能超过 512 个字符',
+    apiKeyCharacters: 'API Key 只能包含可见 ASCII 字符（不含空格）',
+    alreadySetUp: '已经设置过了，请刷新页面',
+    loginChanged: '登录配置已更改，请刷新页面',
+    internal: '服务内部错误，请查看容器日志',
+  };
+  // The text of an API error reply ({error, code}) in the page's language.
+  // (typeof: an inherited property name is no entry.)
+  const errorText = ({ code, error } = {}) => {
+    const zh = ZH_ERRORS[code];
+    return (lang === 'zh' && typeof zh === 'string' ? zh : undefined) || error;
+  };
 
   async function call(method, name, body) {
     const res = await fetch(`${BASE}api/${name}`, {
@@ -128,7 +141,7 @@
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(localize(data.error || `HTTP ${res.status}`));
+    if (!res.ok) throw new Error(errorText(data) || `HTTP ${res.status}`);
     return data;
   }
 
@@ -171,6 +184,8 @@
     .aa-dialog button:hover { border-color:var(--accent, #2f6fde); color:var(--accent, #2f6fde); }
     .aa-dialog button.aa-primary { background:var(--accent, #2f6fde); border-color:var(--accent, #2f6fde); color:#fff; }
     .aa-dialog button.aa-primary:hover { color:#fff; filter:brightness(1.1); }
+    .aa-dialog button.aa-danger { background:var(--danger, #c43d3d); border-color:var(--danger, #c43d3d); color:#fff; }
+    .aa-dialog button.aa-danger:hover { color:#fff; filter:brightness(1.1); }
     .aa-dialog button:disabled { opacity:.6; cursor:default; }
     .aa-title { margin:0; font-weight:600; font-size:12px; color:var(--muted, #667085); text-transform:uppercase; letter-spacing:.04em; }
     .aa-setting button { flex:none; }
@@ -182,16 +197,16 @@
   function render() {
     if (!mounted || !state) return;
     const m = mounted;
-    const on = !!(state.authorized && state.setUp);
-    for (const row of [m.title, m.loginRow, m.keyRow, m.logoutRow]) row.hidden = !on;
-    if (!on) return;
+    m.title.hidden = !state.authorized;
+    m.loginRow.hidden = m.logoutRow.hidden = !state.authorized || !state.login;
+    m.keyRow.hidden = !state.authorized || !state.cdp;
+    if (!state.authorized) return;
     m.title.textContent = t('access');
     m.loginLabel.textContent = t('login');
-    m.loginHint.textContent = state.login ? t('loginOn', state.username) : t('loginOff');
-    m.keyRow.hidden = !state.cdp;
+    if (state.login) m.loginHint.textContent = t('loginOn', state.username);
     m.keyLabel.textContent = t('apiKey');
-    m.keyHint.textContent = state.apiKey ? t('apiKeyOn') : t('apiKeyOff');
-    m.logoutRow.hidden = !state.login;
+    m.keyHint.textContent = t(state.broken ? 'apiKeyLocked' : state.apiKey ? 'apiKeyOn' : 'apiKeyOff');
+    m.keyBtn.disabled = !!state.broken;
     m.logoutLabel.textContent = t('logout');
     m.logoutHint.textContent = t('logoutHint');
     for (const b of [m.loginBtn, m.keyBtn]) b.textContent = t('change');
@@ -246,45 +261,51 @@
     dialog.querySelector('input')?.focus();
   }
 
+  // Non-blocking modal confirmation (never window.confirm(), which blocks the
+  // main thread and freezes the Selkies stream and console thumbnails).
+  function confirmDialog(message, okLabel) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const dialog = el('dialog', { class: 'aa-dialog', role: 'alertdialog' });
+      const done = (yes) => {
+        if (settled) return;
+        settled = true;
+        dialog.close();
+        dialog.remove();
+        resolve(yes);
+      };
+      const cancel = el('button', { type: 'button', onclick: () => done(false) }, t('cancel'));
+      const ok = el('button', { type: 'button', class: 'aa-danger', onclick: () => done(true) }, okLabel);
+      dialog.append(el('form', { method: 'dialog' },
+        el('p', {}, message),
+        el('div', { class: 'aa-buttons' }, cancel, ok)));
+      dialog.addEventListener('keydown', (e) => { if (e.key === 'Escape') e.stopPropagation(); });
+      dialog.addEventListener('cancel', (e) => { e.preventDefault(); done(false); });
+      mounted.root.append(dialog);
+      dialog.showModal();
+      cancel.focus();
+    });
+  }
+
   function field(label, attrs) {
     return el('label', {}, el('span', {}, label), el('input', attrs));
   }
 
-  // With the login off and an API key set, a change needs the current key
-  // (the auth service's api/credentials and api/apikey); with the login on,
-  // the current password.
-  const needsCurrentKey = () => !state?.login && !!state?.apiKey;
-
-  function currentKeyFields() {
-    if (!needsCurrentKey()) return [];
-    return [
-      field(t('currentApiKey'), { name: 'currentApiKey', class: 'aa-key', autocomplete: 'off', spellcheck: 'false', required: true }),
-      el('p', {}, t('currentApiKeyHint')),
-    ];
-  }
-
-  const currentKey = (form) => String(new FormData(form).get('currentApiKey') || '').trim();
-
   function openLogin() {
-    const loginOn = !!state?.login;
+    if (!state) return;
     openDialog(() => [
       el('h3', {}, t('loginTitle')),
-      el('p', {}, loginOn ? t('loginLead') : t('loginLeadOff')),
-      loginOn ? field(t('currentPassword'), { name: 'current', type: 'password', autocomplete: 'current-password', required: true }) : '',
-      ...currentKeyFields(),
-      field(t('username'), { name: 'username', autocomplete: 'username', maxlength: '64', value: state?.username || '' }),
-      field(t('newPassword'), { name: 'password', type: 'password', autocomplete: 'new-password' }),
-      field(t('confirm'), { name: 'confirm', type: 'password', autocomplete: 'new-password' }),
-      loginOn ? el('p', {}, t('loginEmptyHint')) : '',
+      el('p', {}, t('loginLead')),
+      field(t('currentPassword'), { name: 'current', type: 'password', autocomplete: 'current-password', required: true }),
+      field(t('username'), { name: 'username', autocomplete: 'username', pattern: '[\\s\\S]{1,32}', value: state.username, required: true }),
+      field(t('newPassword'), { name: 'password', type: 'password', autocomplete: 'new-password', minlength: '4', pattern: '[\\s\\S]{4,32}', required: true }),
+      field(t('confirm'), { name: 'confirm', type: 'password', autocomplete: 'new-password', minlength: '4', pattern: '[\\s\\S]{4,32}', required: true }),
     ], async (form) => {
       const f = new FormData(form);
       const username = String(f.get('username') || '').trim();
       const password = String(f.get('password') || '');
       if (password !== String(f.get('confirm') || '')) throw new Error(t('mismatch'));
-      const off = !username && !password;
-      if (off && !loginOn) return true; // nothing to turn off
-      if (off && !confirm(t('turnOffConfirm'))) return false;
-      await call('PUT', 'credentials', { currentPassword: String(f.get('current') || ''), currentApiKey: currentKey(form), username, password });
+      await call('PUT', 'credentials', { currentPassword: f.get('current'), username, password });
       return true;
     });
   }
@@ -304,7 +325,8 @@
   }
 
   function openApiKey() {
-    const isSet = !!state?.apiKey;
+    if (!state) return;
+    const isSet = !!state.apiKey;
     let input;
     openDialog(() => {
       input = el('input', { name: 'apiKey', class: 'aa-key', autocomplete: 'off', spellcheck: 'false', placeholder: t('apiKeyPlaceholder') });
@@ -315,14 +337,18 @@
           setTimeout(() => { copy.textContent = t('copy'); }, 1500);
         }
       } }, t('copy'));
+      const proof = [];
+      if (state.login) {
+        proof.push(field(t('currentPassword'), { name: 'current', type: 'password', autocomplete: 'current-password', required: true }),
+          el('p', {}, t('currentPasswordKeyHint')));
+      } else if (isSet) {
+        proof.push(field(t('currentApiKey'), { name: 'currentApiKey', class: 'aa-key', autocomplete: 'off', spellcheck: 'false', required: true }),
+          el('p', {}, t('currentApiKeyHint')));
+      }
       return [
         el('h3', {}, t('apiKeyTitle')),
         el('p', {}, isSet ? t('apiKeyLeadOn') : t('apiKeyLeadOff')),
-        ...(state?.login ? [
-          field(t('currentPassword'), { name: 'current', type: 'password', autocomplete: 'current-password', required: true }),
-          el('p', {}, t('currentPasswordKeyHint')),
-        ] : []),
-        ...currentKeyFields(),
+        ...proof,
         el('div', { class: 'aa-keyrow' }, input,
           el('button', { type: 'button', onclick: () => { input.value = randomKey(); input.select(); } }, t('generate')),
           copy),
@@ -332,8 +358,9 @@
     }, async (form) => {
       const apiKey = input.value.trim();
       if (!apiKey && !isSet) return true;
-      if (!apiKey && !confirm(t('removeConfirm'))) return false;
-      await call('PUT', 'apikey', { apiKey, currentPassword: String(new FormData(form).get('current') || ''), currentApiKey: currentKey(form) });
+      if (!apiKey && !(await confirmDialog(t('removeConfirm'), t('remove')))) return false;
+      const fields = new FormData(form);
+      await call('PUT', 'apikey', { apiKey, currentPassword: fields.get('current'), currentApiKey: fields.get('currentApiKey')?.trim() });
       return true;
     });
   }
@@ -370,9 +397,9 @@
   }
 
   function setLang(next) {
-    lang = next === 'zh-CN' ? 'zh' : 'en';
+    lang = /^zh\b/i.test(String(next || '')) ? 'zh' : 'en';
     render();
   }
 
-  window.AgenteneAuth = { mount, setLang, refresh };
+  window.AgenteneAuth = { mount, setLang, refresh, errorText };
 })();

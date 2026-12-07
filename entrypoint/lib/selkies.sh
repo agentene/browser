@@ -29,21 +29,40 @@ selkies_start() {
         --audio-on-start=true \
         --enable-basic-auth=false \
         --master-token=
+    SELKIES_PID="${SERVICE_PID}"
 }
 
 # Hold nginx back until Selkies answers on its socket: it binds only after
 # attaching to the display (~0.5 s after its start on X11 and Wayland alike,
 # by which time chromium is up and nginx would already be serving), so the
 # first web UI requests got 502s and the "ready" line came early. Any HTTP
-# answer counts. The socket is then
-# opened to the nginx workers, who are nobody with RUN_USER=0 (Selkies:
-# root); otherwise they are Selkies' own user anyway.
+# answer counts. A wall-clock 30s (wait_service_within): an attempt that hangs
+# counts against the budget, and a crash aborts startup immediately.
 selkies_wait_ready() {
-    if wait_until 150 0.2 curl -sS -o /dev/null --unix-socket "${SELKIES_SOCKET}" http://selkies/ >/dev/null 2>&1; then
-        chmod 0666 "${SELKIES_SOCKET}"
-    else
+    local rc=0
+    wait_service_within "${SELKIES_PID}" 30 0.2 curl -sS -o /dev/null --max-time 2 --unix-socket "${SELKIES_SOCKET}" http://selkies/ >/dev/null 2>&1 || rc=$?
+    if [ "${rc}" -eq 2 ]; then
+        die "selkies exited early while starting"
+    elif [ "${rc}" -ne 0 ]; then
         log "WARNING: selkies is not answering on ${SELKIES_SOCKET} after 30s; nginx serves 502 until it does"
     fi
+    # Bound already: opened right here. Not yet: the supervisor's wait loop
+    # keeps calling for it until it is (TICK_HOOKS, supervisor.sh).
+    selkies_open_socket || TICK_HOOKS+=(selkies_open_socket)
+}
+
+# selkies_open_socket: once the socket exists, it is opened to the nginx
+# workers (success); while Selkies has not bound it yet, failure.
+# Selkies creates the socket with its own user — root with RUN_USER=0, when
+# the workers are nobody — and mode 0755, so as it is they cannot connect to
+# it. Decoupled from the readiness probe on purpose. The chmod used to be
+# the success branch of the probe, and Selkies binds its socket only once it
+# is up: slower than the probe's 30s, there was no socket to chmod when the
+# probe gave up, and the one bound afterwards stayed root-only for good —
+# every desktop request a 502, on every restart alike.
+selkies_open_socket() {
+    [ -S "${SELKIES_SOCKET}" ] || return 1
+    chmod 0666 "${SELKIES_SOCKET}"
 }
 
 # Audio starts on via the fixed CLI default above; viewers can toggle it.

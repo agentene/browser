@@ -13,6 +13,7 @@ import { listEntry, targetInfos, versionEntry } from './targets.mjs';
 import { knownVersion } from './version.mjs';
 
 const TEXT = 'text/plain; charset=UTF-8';
+let protocolCache = null;
 
 // chromium's /json/new?<url>: the query is the URL, percent-decoded
 function newTabUrl(search) {
@@ -44,9 +45,11 @@ export async function jsonRoute(req, res, url) {
     }
     // a tab in the default context: a stopped main browser starts for it
     await mainBrowser.ensure();
-    const { targetId } = await mainBrowser.pipe.call('Target.createTarget', { url: newTabUrl(url.search) });
-    const { targetInfo } = await mainBrowser.pipe.call('Target.getTargetInfo', { targetId });
-    send(res, 200, listEntry(targetInfo, host, mainBrowser.pipe.version?.revision));
+    const pipe = mainBrowser.pipe;
+    if (!pipe) throw new HttpError(502, 'the main browser exited before creating the tab');
+    const { targetId } = await pipe.call('Target.createTarget', { url: newTabUrl(url.search) });
+    const { targetInfo } = await pipe.call('Target.getTargetInfo', { targetId });
+    send(res, 200, listEntry(targetInfo, host, pipe.version?.revision));
     return true;
   }
   if (p === '/json/version') {
@@ -75,13 +78,14 @@ export async function jsonRoute(req, res, url) {
     return true;
   }
   if (p === '/json/protocol') {
-    let protocol;
-    try {
-      protocol = await fs.readFile(PROTOCOL_FILE);
-    } catch (err) {
-      throw new HttpError(404, `no protocol description (${err.code})`);
+    if (!protocolCache) {
+      try {
+        protocolCache = await fs.readFile(PROTOCOL_FILE);
+      } catch (err) {
+        throw new HttpError(404, `no protocol description (${err.code})`);
+      }
     }
-    send(res, 200, protocol);
+    send(res, 200, protocolCache);
     return true;
   }
   const m = p.match(/^\/json\/(activate|close)\/([^/]+)$/);

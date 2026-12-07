@@ -1,0 +1,9 @@
+{
+  "name": "agentene-browser-ci-playwright",
+  "private": true,
+  "description": "Test-only Playwright CLIs for the CI smoke tests (.github/tests/context-*.mjs, webrtc-revocation.mjs): the current release and the previous one. The verify job installs them with `npm ci` from the lockfile (ci.yaml); none of this ships in the image.",
+  "dependencies": {
+    "cli-current": "npm:@playwright/cli@0.1.24",
+    "cli-previous": "npm:@playwright/cli@0.1.23"
+  }
+}

@@ -30,6 +30,7 @@ class MainBrowser {
     this.starting = null; // the launch in progress, shared by concurrent callers
     this.stopping = null; // the shutdown in progress, likewise
     this.closing = false; // gateway shutdown: no subsequent client may start it again
+    this.launchEpoch = 0; // incremented by stop() to cancel an in-flight pre-spawn launch
   }
 
   get running() {
@@ -55,10 +56,12 @@ class MainBrowser {
   }
 
   async launch() {
+    const epoch = ++this.launchEpoch;
     this.state = 'starting';
     notifyChange();
     const t0 = Date.now();
     let proc;
+    let logFile;
     try {
       // a crashed run leaves its lock files behind, which chromium refuses
       // to start on (chromium.sh clears them at container start likewise)
@@ -67,7 +70,8 @@ class MainBrowser {
       }
       const env = await prepareBrowserLaunch(MAIN_PROFILE);
       await restoreScreen();
-      const logFile = createWriteStream(MAIN_LOG, { flags: 'a' });
+      if (this.closing || this.launchEpoch !== epoch) throw new Error('main browser start cancelled');
+      logFile = createWriteStream(MAIN_LOG, { flags: 'a' });
       // for good, not just while it opens: a later error with no listener
       // would take the gateway down (chromium writes to the file itself)
       logFile.on('error', (err) => log(`main browser: ${MAIN_LOG}: ${err.message}`));
@@ -75,6 +79,7 @@ class MainBrowser {
         logFile.once('open', resolve);
         logFile.once('error', reject);
       });
+      if (this.closing || this.launchEpoch !== epoch) throw new Error('main browser start cancelled');
       logFile.write(`--- ${new Date().toISOString()} main browser started by the CDP gateway ---\n`);
       let pipe;
       // Chrome's own startup preferences decide which pages to open.
@@ -87,6 +92,8 @@ class MainBrowser {
         log(`main browser: ${err.message}`);
         if (!proc.pid && this.proc === proc) {
           this.proc = null;
+          this.pipe = null;
+          pipe.close();
           logFile.end();
         }
       });
@@ -102,6 +109,7 @@ class MainBrowser {
         }
       });
       this.version = await browserReady(proc, pipe, STARTUP_TIMEOUT_MS, MAIN_LOG);
+      if (this.closing || this.launchEpoch !== epoch) throw new Error('main browser start cancelled');
       this.browserId = randomUUID();
       this.state = 'running';
       notifyChange();
@@ -109,6 +117,7 @@ class MainBrowser {
     } catch (err) {
       log(`main browser start failed: ${err.message}`);
       if (proc) await this.stop();
+      else logFile?.end();
       this.state = 'stopped';
       notifyChange();
       throw err;
@@ -123,6 +132,7 @@ class MainBrowser {
   // One shutdown at a time: concurrent Stop requests and a failed launch wait for
   // the same one instead of each sending signals and arming timers of its own.
   stop() {
+    this.launchEpoch++;
     this.stopping ??= this.#shutdown().finally(() => { this.stopping = null; });
     return this.stopping;
   }

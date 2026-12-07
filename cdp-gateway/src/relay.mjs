@@ -55,4 +55,5 @@ export function relay(client, upstream) {
   upstream.on('close', closeBoth);
   client.on('close', closeBoth);
   client.on('error', closeBoth);
+  if (upstream.readyState === WebSocket.CLOSED || client.readyState === WebSocket.CLOSED) closeBoth();
 }

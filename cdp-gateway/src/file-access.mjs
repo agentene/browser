@@ -37,20 +37,56 @@ const DOWNLOADS = new Set(['Browser.setDownloadBehavior', 'Page.setDownloadBehav
 
 // The real location of an absolute path that may not exist (yet): its
 // nearest existing ancestor with symlinks resolved, plus the rest.
+//
+// Resolved the way the kernel reaches it: one component at a time, a
+// symbolic link expanded where it is met. `..` must never be folded before
+// the links ahead of it are. For /allowed/link/../auth.json with link ->
+// /secret/deep the kernel opens /secret/auth.json, while path.resolve() —
+// and with it fs.realpathSync(), which normalizes its input the same way —
+// reads /allowed/auth.json, inside the allowed dir.
+// Once a link was followed, what remains of the path may only be plain
+// names: a `..` or `.` there throws, wherever it would end up, so what is
+// compared never depends on how a link's target and a later `..` combine.
+// Before any link, `..` and `.` mean what they mean in a real directory.
 export function realLocation(p) {
-  let head = path.resolve(p);
-  const rest = [];
-  for (;;) {
+  let real = '/'; // resolved so far: nothing in it is a link any more
+  let linked = false; // a symbolic link was followed on the way here
+  let missing = 0; // components that do not exist (yet), appended as they are
+  for (const part of p.split('/')) {
+    if (part === '') continue;
+    if (part === '.' || part === '..') {
+      if (linked) throw new Error(`${p}: "${part}" after a symbolic link`);
+      if (part === '..') {
+        real = path.dirname(real);
+        if (missing) missing--;
+      }
+      continue;
+    }
+    const next = real === '/' ? `/${part}` : `${real}/${part}`;
+    if (missing) {
+      real = next;
+      missing++;
+      continue;
+    }
     try {
-      return path.join(fs.realpathSync(head), ...rest);
+      const resolved = fs.realpathSync(next);
+      linked ||= resolved !== next;
+      real = resolved;
     } catch (err) {
       if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
-      const parent = path.dirname(head);
-      if (parent === head) throw err;
-      rest.unshift(path.basename(head));
-      head = parent;
+      // A dangling symlink (e.g. pointing outside CDP_FILE_DIRS to a file
+      // that does not exist yet) makes realpathSync throw ENOENT; refuse it
+      // instead of treating it as a plain non-existent path inside the dir.
+      let stat;
+      try {
+        stat = fs.lstatSync(next);
+      } catch { /* absent */ }
+      if (stat?.isSymbolicLink()) throw new Error(`${p}: dangling symbolic link`);
+      real = next;
+      missing = 1;
     }
   }
+  return real;
 }
 
 function inside(real, dir) {

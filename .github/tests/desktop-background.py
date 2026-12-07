@@ -1,4 +1,10 @@
-"""Exercise background geometry, bounded buffers and X11 input/stacking inside a fresh desktop container. Feed this file to docker exec -i ... python3 -; use WAYLAND_DEBUG=client for the Wayland client and install grim in the disposable test container. The test is not shipped in the image."""
+"""Exercise background geometry, bounded buffers and X11 input/stacking inside a fresh desktop container.
+
+Feed this file to docker exec -i ... python3 - inside a container that mounts
+.github/tests read-only at /tests, with PYTHONPATH=/tests/lib (it shares
+wait_for with the other tests through lib.py); use WAYLAND_DEBUG=client for the
+Wayland client and install grim in the disposable test container. The test is
+not shipped in the image."""
 import os
 import math
 from pathlib import Path
@@ -7,6 +13,8 @@ import struct
 import subprocess
 import time
 import zlib
+
+import lib  # .github/tests/lib, reached through PYTHONPATH=/tests/lib
 
 
 def run(*args):
@@ -117,11 +125,8 @@ pid = run(*process)
 
 
 def wait_for(check, message):
-    deadline = time.monotonic() + 5
-    while not check():
-        if time.monotonic() >= deadline:
-            raise AssertionError(message)
-        time.sleep(0.05)
+    # A tight 5 s poll; an exception from the probe is a real error, not "not yet".
+    return lib.wait_for(check, timeout=5, interval=0.05, ignore=(), message=message)
 
 
 def check_x11(width, height):

@@ -12,13 +12,19 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+import lib  # noqa: E402
 
 IMAGE = sys.argv[1]
 TLS = ssl._create_unverified_context()  # disposable self-signed test certificates
+DESKTOP_LOGO = (Path(__file__).resolve().parents[2] / "entrypoint/assets/chrome-logo.png").read_bytes()
 
 
-def docker(*args):
-    return subprocess.check_output(["docker", *args], text=True, stderr=subprocess.STDOUT).strip()
+# docker() is the shared one (lib.docker): a failure raises DockerError, a
+# CalledProcessError whose message carries docker's stderr and stdout.
+docker = lib.docker
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -140,8 +146,8 @@ def smoke(label, stream, cdp, prefix, user, https, auth, backend="wayland", host
                 assert headers["Location"] == console_path + "/?view=settings"
             _, console_page = request(viewer, origin + console_path + "/")
             bootstrap = f'src="{auth_path}client.js"'.encode()
-            assert console_page.count(bootstrap) == (1 if auth else 0)
-            for asset in ["i18n.js", "settings-ui.js", "panel.js", "overlay.js"]:
+            assert console_page.count(bootstrap) == int(auth or cdp)
+            for asset in ["i18n.js", "settings-ui.js", "console-ui.js", "panel.js", "overlay.js"]:
                 request(viewer, origin + console_path + "/" + asset)
             _, raw = request(viewer, origin + console_path + "/api/settings")
             capabilities = json.loads(raw)["capabilities"]
@@ -164,9 +170,15 @@ def smoke(label, stream, cdp, prefix, user, https, auth, backend="wayland", host
                     headers, _ = request(viewer, origin + desktop_path, 301)
                     assert headers["Location"] == desktop_path + "/"
                 _, page = request(viewer, origin + desktop_path + "/")
+                assert b"<title>Browser</title>" in page
+                assert request(viewer, origin + desktop_path + "/icon.png")[1] == DESKTOP_LOGO
+                for filename, title in [("manifest.json", "Browser"), ("assets/manifest.zh-CN.json", "浏览器")]:
+                    _, raw = request(viewer, origin + desktop_path + "/" + filename)
+                    manifest = json.loads(raw)
+                    assert manifest["name"] == manifest["short_name"] == title
                 assert f'src="{console_path}/panel.js"'.encode() in page
                 assert (f'src="{console_path}/overlay.js"'.encode() in page) == cdp
-                assert page.count(bootstrap) == (1 if auth else 0)
+                assert page.count(bootstrap) == int(auth or cdp)
                 request(viewer, origin + desktop_path + "/api/sessions")
                 websocket(origin + desktop_path + "/api/websockets", 101, cookie, origin)
                 websocket(origin + desktop_path + "/api/websockets", 403, cookie, "https://evil.example")
@@ -176,15 +188,20 @@ def smoke(label, stream, cdp, prefix, user, https, auth, backend="wayland", host
             else:
                 request(viewer, origin + desktop_path + "/", 404)
         docker("exec", name, "test", "-S", "/tmp/agentene/console.sock")
+        if stream and auth:
+            docker("exec", name, "test", "-S", "/tmp/agentene/desktop-ws.sock")
+        else:
+            docker("exec", name, "test", "!", "-S", "/tmp/agentene/desktop-ws.sock")
         if cdp:
-            key = {"X-API-Key": "routing-api-key"} if auth else {}
+            key = {"X-API-Key": "routing-api-key"}
+            # Use HTTPS after a secure session cookie was issued.
+            origin = endpoint(https_port, "https") if https else web
+            body = {"apiKey": "routing-api-key"}
             if auth:
-                # Use HTTPS after a secure session cookie was issued.
-                origin = endpoint(https_port, "https") if https else web
-                request(viewer, origin + auth_path + "api/apikey", method="PUT", body={
-                    "currentPassword": "routing-password", "apiKey": "routing-api-key"})
-                request(viewer, browser + "/json/version", 401)
-                request(anonymous, origin + console_path + "/", 401, headers=key)
+                body["currentPassword"] = "routing-password"
+            request(viewer, origin + auth_path + "api/apikey", method="PUT", body=body)
+            request(viewer, browser + "/json/version", 401)
+            request(anonymous, origin + console_path + "/", 401 if auth else 200, headers=key)
             _, raw = request(anonymous, browser + "/json/version", headers=key)
             assert json.loads(raw)["webSocketDebuggerUrl"].startswith(browser.replace("http:", "ws:") + "/devtools/")
             for route in [console_path + "/", console_path + "/api/settings", auth_path, auth_path + "api/setup", "/__auth/"]:
@@ -209,21 +226,62 @@ def smoke(label, stream, cdp, prefix, user, https, auth, backend="wayland", host
         docker("rm", "-f", name)
 
 
-for console_prefix, desktop_prefix in [("/console", "/console"), ("/console", "/console/api"),
-                                       ("/desk/api/admin", "/desk"), ("", ""), ("", "/__auth"), ("", "/api"),
-                                       ("/index.html", ""), ("/api/admin", ""), ("/assets", ""),
-                                       ("/bad/../path", "/browser"), ("/bad//path", "/browser"), ("/bad path", "/browser")]:
-    result = subprocess.run(["docker", "run", "--rm", "-e", f"BROWSER_SUBPATH={desktop_prefix}",
-                             "-e", f"CONSOLE_SUBPATH={console_prefix}", IMAGE], capture_output=True, text=True, check=False)
-    assert result.returncode != 0 and "ERROR" in result.stdout + result.stderr, result.stdout + result.stderr
-result = subprocess.run(["docker", "run", "--rm", "-e", "ENABLE_SELKIES=false", "-e", "CDP_PORT=80", IMAGE], capture_output=True, text=True, check=False)
-assert result.returncode != 0 and "used more than once" in result.stdout + result.stderr, result.stdout + result.stderr
-result = subprocess.run(["docker", "run", "--rm", "-e", "ENABLE_SELKIES=false", "-e", "ENABLE_CDP=false", IMAGE], capture_output=True, text=True, check=False)
-assert result.returncode != 0 and "nothing to start" in result.stdout + result.stderr, result.stdout + result.stderr
+# Configurations the entrypoint must refuse, each with the error it must print
+# ([entrypoint] ERROR: <message>). One generic "ERROR" somewhere in the log
+# would also accept a container that fails for the wrong reason.
+INVALID_PREFIXES = [
+    # console prefix, desktop prefix, message
+    ("/console", "/console", "BROWSER_SUBPATH and CONSOLE_SUBPATH must use different paths"),
+    ("/console", "/console/api", "BROWSER_SUBPATH='/console/api' overlaps a console resource"),
+    ("/desk/api/admin", "/desk", "CONSOLE_SUBPATH='/desk/api/admin' overlaps a desktop resource"),
+    ("", "", "BROWSER_SUBPATH and CONSOLE_SUBPATH must use different paths"),
+    ("", "/__auth", "BROWSER_SUBPATH='/__auth' overlaps a console resource"),
+    ("", "/api", "BROWSER_SUBPATH='/api' overlaps a console resource"),
+    ("/index.html", "", "CONSOLE_SUBPATH='/index.html' overlaps a desktop resource"),
+    ("/api/admin", "", "CONSOLE_SUBPATH='/api/admin' overlaps a desktop resource"),
+    ("/assets", "", "CONSOLE_SUBPATH='/assets' overlaps a desktop resource"),
+    ("/bad/../path", "/browser", "CONSOLE_SUBPATH='bad/../path' must be a plain URL path like /desk or /a/b"),
+    ("/bad//path", "/browser", "CONSOLE_SUBPATH='bad//path' must be a plain URL path like /desk or /a/b"),
+    ("/bad path", "/browser", "CONSOLE_SUBPATH='bad path' must be a plain URL path like /desk or /a/b"),
+]
+INVALID_OTHER = [
+    ("CDP_PORT=80 with ENABLE_SELKIES=false", {"ENABLE_SELKIES": "false", "CDP_PORT": "80"}, "port 80 is used more than once"),
+    ("ENABLE_SELKIES=false with ENABLE_CDP=false", {"ENABLE_SELKIES": "false", "ENABLE_CDP": "false"},
+     "nothing to start (ENABLE_SELKIES and ENABLE_CDP both false?)"),
+]
+# The container has this long to exit with its refusal. Without it a validation
+# regression — the entrypoint accepting the configuration and the container
+# starting normally — would hold the step until the job's own timeout.
+REFUSAL_TIMEOUT = 60
+
+
+def refused(label, environment, message):
+    """The image must refuse this configuration: exit non-zero and say exactly why."""
+    name = f"console-routing-invalid-{os.getpid()}"
+    command = ["docker", "run", "--rm", "--name", name]
+    for key, value in environment.items():
+        command += ["-e", f"{key}={value}"]
+    try:
+        result = subprocess.run(command + [IMAGE], capture_output=True, text=True, timeout=REFUSAL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        subprocess.run(["docker", "rm", "-f", name], check=False, capture_output=True)
+        raise AssertionError(f"{label}: still running after {REFUSAL_TIMEOUT}s — the entrypoint accepted an invalid configuration") from None
+    output = result.stdout + result.stderr
+    assert result.returncode != 0 and f"[entrypoint] ERROR: {message}" in output, (
+        f"{label}: expected the entrypoint to refuse it with '{message}', got exit {result.returncode}: {output.strip()}")
+
+
+for console_prefix, desktop_prefix, message in INVALID_PREFIXES:
+    refused(f"BROWSER_SUBPATH={desktop_prefix!r} CONSOLE_SUBPATH={console_prefix!r}",
+            {"BROWSER_SUBPATH": desktop_prefix, "CONSOLE_SUBPATH": console_prefix}, message)
+for label, environment, message in INVALID_OTHER:
+    refused(label, environment, message)
+print(f"Invalid configurations refused with their own message: {len(INVALID_PREFIXES) + len(INVALID_OTHER)} cases", flush=True)
 
 smoke("defaults", True, True, None, "browser", False, True)
 smoke("root", True, True, "", "browser", False, True)
 smoke("settings-x11", True, False, "/browser", "1002:1002", False, True, backend="x11")
+smoke("open-desktop", True, False, "/browser", "browser", False, False)
 smoke("nested-tls", True, True, "tools/desk///", "browser", True, True, console_prefix="tools/admin///")
 smoke("console-tls", False, True, "/browser", "0", True, True, console_prefix="/admin")
 smoke("host", False, True, "/browser", "browser", False, False, host=True, console_prefix="/control")

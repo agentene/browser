@@ -1,14 +1,13 @@
 # shellcheck shell=bash
-# auth.sh — the built-in login and the CDP API key (ENABLE_AUTH=true).
+# auth.sh — the built-in web login and the independent CDP API key.
 #
 # A small Node service on a unix socket (/usr/local/lib/auth-server/server.mjs)
 # that nginx asks about every request (auth_request, nginx.sh):
-#   * the desktop and console on the web listeners need a session cookie;
-#     until the first visitor sets up the administrator login (or skips it)
-#     every page shows the setup form, then the login form in place;
+#   * with ENABLE_AUTH=true, the desktop and console require a session
+#     cookie and show the setup form until an administrator account exists;
 #   * the CDP API needs the API key once one is set (Authorization: Bearer
 #     <key> or X-API-Key: <key>); without one it stays open, as before.
-# Login, the skip choice and the key are changed in the CDP console's
+# The credentials and key are changed in the CDP console's
 # settings (the service's ui.js) and persisted in AUTH_FILE on the /browser
 # mount — no env knobs for them on purpose, like the console settings
 # (settings.sh); AUTH_SETUP_CODE below only guards the first setup.
@@ -19,28 +18,34 @@
 # first visitor of a freshly started container cannot claim it unless they
 # can also read its log.
 
+auth_service_needed() {
+    [ "${ENABLE_AUTH}" = "true" ] || [ "${ENABLE_CDP}" = "true" ]
+}
+
 auth_start() {
     # the service saves AUTH_FILE as the run user (write + rename in the
     # directory settings_init created and handed over)
+    refuse_symlink "${AUTH_FILE}"
+    refuse_symlink "${AUTH_FILE}.revocations"
     if [ -e "${AUTH_FILE}" ]; then
         give_to_run_user "${AUTH_FILE}"
     fi
+    if [ -e "${AUTH_FILE}.revocations" ]; then
+        give_to_run_user "${AUTH_FILE}.revocations"
+    fi
     local setup_code="${AUTH_SETUP_CODE}"
-    if [ -z "${setup_code}" ]; then
+    if [ "${ENABLE_AUTH}" = "true" ] && [ -z "${setup_code}" ]; then
         setup_code="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
         [ "${#setup_code}" -eq 16 ] || die "could not make a setup code from /dev/urandom"
+        # Deleting AUTH_FILE can prompt for this code later in the same run.
+        log "built-in login setup code: ${setup_code} (a new one on every start)"
     fi
     log "starting auth service on ${AUTH_SOCKET} (${AUTH_FILE})"
     start_service /tmp/auth-server.log \
         env AUTH_SOCKET="${AUTH_SOCKET}" AUTH_FILE="${AUTH_FILE}" \
-        AUTH_SETUP_CODE="${setup_code}" ENABLE_CDP="${ENABLE_CDP}" \
+        AUTH_SETUP_CODE="${setup_code}" ENABLE_AUTH="${ENABLE_AUTH}" ENABLE_CDP="${ENABLE_CDP}" \
         "${DROP[@]}" node /usr/local/lib/auth-server/server.mjs
     # nginx answers 500 to every protected request until the service is up
-    wait_until 50 0.1 curl -sf -o /dev/null --unix-socket "${AUTH_SOCKET}" http://auth/api/state \
+    wait_service_within "${SERVICE_PID}" 5 0.1 curl -sf --max-time 2 -o /dev/null --unix-socket "${AUTH_SOCKET}" http://auth/api/state \
         || die "the auth service did not come up on ${AUTH_SOCKET} (see /tmp/auth-server.log)"
-    # printed on every start: the login may be reset later (by deleting
-    # AUTH_FILE) without a restart, and the form then asks for this code
-    if [ -z "${AUTH_SETUP_CODE}" ]; then
-        log "built-in login setup code: ${setup_code} (the setup form asks for it until the login is set up or skipped; a new one on every start)"
-    fi
 }

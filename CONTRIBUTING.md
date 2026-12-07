@@ -11,27 +11,45 @@ cp .env.example .env        # optional; defaults work
 docker compose up -d --build
 ```
 
-Verify your change before opening a PR — CI runs exactly these checks:
+Verify your change before opening a PR. CI's `lint` job runs exactly the static checks below, on the Node major the image pins — the same list as [AGENTS.md](AGENTS.md#commands) (*Commands*), so change both when one of them changes:
 
 ```bash
-# static checks
 docker run --rm -i -e HADOLINT_CONFIG=/.hadolint.yaml \
   -v "$PWD/.hadolint.yaml:/.hadolint.yaml" hadolint/hadolint:v2.12.0 < Dockerfile
 docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.10.0 \
-  docker-entrypoint.sh entrypoint/lib/*.sh entrypoint/helpers/*.sh
+  docker-entrypoint.sh entrypoint/lib/*.sh entrypoint/helpers/*.sh .github/tests/lib/*.sh
+grep -qxE '[0-9]+\.[0-9]+\.[0-9]+' VERSION                   # X.Y.Z, one line
 node --check update-chrome-node.mjs
-for f in cdp-gateway/gateway.mjs cdp-gateway/src/*.mjs cdp-gateway/panel.js cdp-gateway/overlay.js cdp-gateway/settings-ui.js cdp-gateway/i18n.js; do node --check "$f"; done
+node --test update-chrome-node.test.mjs                     # version-sync script unit tests
+for f in cdp-gateway/gateway.mjs cdp-gateway/src/*.mjs cdp-gateway/panel.js cdp-gateway/overlay.js cdp-gateway/settings-ui.js cdp-gateway/console-ui.js cdp-gateway/i18n.js; do node --check "$f"; done
 npm ci --prefix cdp-gateway && npm test --prefix cdp-gateway   # gateway unit tests
-python3 -m py_compile entrypoint/helpers/*.py .github/tests/*.py
-python3 .github/tests/compose-ports.py          # bridge publishing and host listeners
-python3 .github/tests/listen-address.py         # default, empty, IPv4 and IPv6 addresses
-docker build --check .                        # Dockerfile lint (BuildKit)
+for f in auth-server/server.mjs auth-server/src/*.mjs auth-server/ui.js auth-server/client.js; do node --check "$f"; done
+npm test --prefix auth-server                                  # auth server unit tests (no deps)
+for f in .github/tests/*.mjs .github/tests/lib/*.mjs; do node --check "$f"; done   # CI test scripts
+python3 -m py_compile entrypoint/helpers/*.py patches/*.py
+python3 -m py_compile .github/tests/*.py .github/tests/lib/*.py
+python3 .github/tests/compose-paths.py                         # unset/empty/override forwarding
+python3 .github/tests/compose-ports.py                         # bridge publishing and host listeners
+python3 .github/tests/listen-address.py                        # default, empty, IPv4 and IPv6 addresses
+docker build --check .
+```
 
-# full build + runtime smoke tests
+Build and smoke-test:
+
+```bash
 docker compose build
+
+# CDP path (Selkies off)
 docker run -d --name cdp-smoke -e LISTEN_ADDR=0.0.0.0 -p 127.0.0.1:9222:9222 -e ENABLE_SELKIES=false \
   agentene/browser:latest
-curl -sf http://127.0.0.1:9222/json/version   # then: docker rm -f cdp-smoke
+curl -sf http://127.0.0.1:9222/json/version | jq -e '.Browser and .webSocketDebuggerUrl'
+docker rm -f cdp-smoke
+
+# Web-UI path (CDP off, login off)
+docker run -d --name web-smoke -e LISTEN_ADDR=0.0.0.0 -p 127.0.0.1:8080:80 -e ENABLE_CDP=false -e ENABLE_AUTH=false \
+  agentene/browser:latest
+curl -sf http://127.0.0.1:8080/browser/ | grep -qi '<html'
+docker rm -f web-smoke
 ```
 
 CI's `verify` job additionally smoke-tests the web UI, the CDP gateway and the Wayland (default) and X11 desktops, including bounded background buffers, repeated 4K resizes, fractional Wayland scales and X11 input/stacking with 64 MiB `/dev/shm` (see `.github/workflows/ci.yaml` and `.github/tests/desktop-background.py`). The Wayland pixel check installs `grim` only in its disposable test container; the production image does not include it.
@@ -44,16 +62,19 @@ CI's `verify` job additionally smoke-tests the web UI, the CDP gateway and the W
 | `docker-entrypoint.sh` | PID-1 supervisor: Xvfb + picom (or labwc), PulseAudio, Selkies, Chromium (+ CDP gateway), nginx — a thin `main()` over the modules below |
 | `entrypoint/lib/` | supervisor modules, one per concern (`config.sh` holds the env knob reference + defaults, `nginx.sh` generates the nginx config) |
 | `entrypoint/helpers/` | service helpers (labwc helpers, window lock, screen follower, profile seeding); `x11-desktop-background.c` is compiled with warnings as errors in the Dockerfile |
-| `patches/` | Build-time swaybg fixes (`swaybg-memfd.patch`: checked anonymous buffers; `swaybg-center-surfaces.patch`: a solid color and image-sized subsurface instead of a full-screen bitmap; upstream archive + checksum pinned in `Dockerfile`) |
-| `entrypoint/assets/` | static files the services use (`desktop-background.png`, the desktop background picture) |
+| `patches/` | Build-time swaybg fixes (`swaybg-memfd.patch`: checked anonymous buffers; `swaybg-center-surfaces.patch`: a solid color and image-sized subsurface instead of a full-screen bitmap; upstream archive + checksum pinned in `Dockerfile`), plus `brand-selkies.py` (titles, icons and manifests for the bundled Selkies web client) |
+| `entrypoint/assets/` | static files the services use (`desktop-background.png` for the desktop background; `chrome-logo.png` for the Selkies web icons) |
 | `compose.yaml` | base compose file |
 | `compose.https.yaml`, `compose.gpu.yaml`, `compose.gpu-nvidia.yaml`, `compose.host.yaml` | opt-in overlays: HTTPS, Intel/AMD GPU, NVIDIA GPU, host networking |
 | `cdp-gateway/` | CDP gateway (always in front of the CDP port): Node service (`gateway.mjs` entry, modules in `src/`, unit tests in `test/`) + web `/console/` dashboard on a separate Unix socket |
+| `auth-server/` | built-in web login (`ENABLE_AUTH=true`) and optional CDP API key: dependency-free Node service (`server.mjs`, modules in `src/`, unit tests in `test/`) + setup/login/account page and shared auth client scripts |
 | `.env.example` | documented deployment configuration template (runtime preferences live in web Settings) |
 | `update-chrome-node.mjs` | version-sync helper (Chrome for Testing ↔ Node) |
 | `VERSION` | the project version `X.Y.Z` (semver, bumped by hand); code releases are git-tagged `v<VERSION>` (e.g. `v0.1.0`), daily Chrome bumps publish image tag `<VERSION>-<chrome-version>` (e.g. `0.1.0-150.0.7871.100`) without a git tag |
-| `.github/workflows/ci.yaml` | lint → build → smoke tests → release-tag (code: git tag `v<VERSION>`; Chrome bump: tagless) → publish |
+| `.github/workflows/ci.yaml` | lint → verify (read-only build + smoke tests; writes GHA cache) → release-tag (code: git tag `v<VERSION>`; Chrome bump: tagless) → publish (pushes from the warm GHA cache to GHCR + optional Docker Hub) |
 | `.github/workflows/chrome-update.yaml` | daily Chrome for Testing (Stable) watch → bump PR → auto-merge → release → `chore/chrome-update` branch cleanup (in `ci.yaml`) |
+| `.github/tests/` | the smoke tests CI runs against the built image; `lib/` holds their shared helpers (`smoke-lib.sh`, `lib.py`, `lib.mjs`, `cdp.mjs`, `hibernation-smoke.sh`) and the pinned, test-only Playwright CLIs |
+| `.github/dependabot.yaml` | keeps the commit-SHA-pinned GitHub Actions current (weekly PRs to `dev`) |
 | `examples/` | CDP client examples |
 
 ## Guidelines

@@ -188,7 +188,7 @@ test('restoration accepts current interception replies and rejects old ones even
       assert.notEqual(requestId, 'reused-request');
       const count = sent.length;
       session.send({ id, method: `Fetch.${method}`, sessionId: 'page-session', params: { requestId: 'reused-request' } });
-      assert.match(messages.at(-1).error.message, /stale or unknown fetch id/);
+      assert.match(messages.at(-1).error.message, /stale or unknown request id/, 'a fetch id is a request id (one kind)');
       assert.equal(sent.length, count);
       session.send({ id, method: `Fetch.${method}`, sessionId: 'page-session', params: { requestId } });
       assert.equal(sent.length, count + 1);
@@ -242,4 +242,292 @@ test('journal replays setters and registrations, never business actions or arbit
   j.record({ method: 'Runtime.evaluate', params: { expression: 'return new UtilityScript(); submitPayment()' } }, { result: { objectId: 'x', className: 'UtilityScript' } });
   assert.equal(j.helpers.size, 0);
   assert.ok(j.blockers.has('helper'));
+});
+
+// --- ids kept only while they can be named again (context-protocol.mjs) ---------
+// The events the session reads for its bookkeeping, with the fields that
+// carry the ids each kind stands for.
+const wide = { domains: [
+  ...schema.domains,
+  { domain: 'Network', events: [
+    { name: 'loadingFinished', parameters: [{ name: 'requestId', $ref: 'RequestId' }] },
+    { name: 'webSocketFrameReceived', parameters: [{ name: 'requestId', $ref: 'RequestId' }] },
+  ], commands: [{ name: 'getResponseBody', parameters: [{ name: 'requestId', $ref: 'RequestId' }], returns: [] }] },
+  { domain: 'Target', events: [
+    { name: 'detachedFromTarget', parameters: [{ name: 'sessionId', $ref: 'SessionID' }, { name: 'targetId', $ref: 'TargetID' }] },
+    { name: 'targetDestroyed', parameters: [{ name: 'targetId', $ref: 'TargetID' }] },
+  ] },
+  { domain: 'Page', events: [
+    { name: 'frameAttached', parameters: [{ name: 'frameId', $ref: 'FrameId' }, { name: 'parentFrameId', $ref: 'FrameId' }] },
+    { name: 'frameDetached', parameters: [{ name: 'frameId', $ref: 'FrameId' }] },
+  ] },
+  { domain: 'Runtime', events: [
+    { name: 'executionContextDestroyed', parameters: [{ name: 'executionContextId', $ref: 'ExecutionContextId' }, { name: 'executionContextUniqueId', type: 'string' }] },
+  ], commands: [{ name: 'releaseObject', parameters: [{ name: 'objectId', $ref: 'RemoteObjectId' }], returns: [] }] },
+  { domain: 'Browser', types: [{ id: 'WindowID', type: 'integer' }], commands: [
+    { name: 'setWindowBounds', parameters: [{ name: 'windowId', $ref: 'WindowID' }] },
+  ] },
+  { domain: 'IO', types: [{ id: 'StreamHandle', type: 'string' }], commands: [
+    { name: 'read', parameters: [{ name: 'handle', $ref: 'StreamHandle' }], returns: [{ name: 'stream', $ref: 'StreamHandle' }, { name: 'data', type: 'string' }] },
+    { name: 'close', parameters: [{ name: 'handle', $ref: 'StreamHandle' }], returns: [] },
+  ] },
+] };
+
+// Every pair the tables hold.
+const pairs = (ids) => [...ids.maps.values()].reduce((n, t) => n + t.from.size, 0);
+
+test('before the first wake nothing is recorded: chromium\'s ids are the client\'s own', () => {
+  const ids = new ProtocolIds(wide);
+  const seen = new Set();
+  for (let i = 0; i < 10_000; i++) {
+    const { requestId, loaderId } = ids.translate('Network.requestWillBeSent', { requestId: `${i}.1`, loaderId: `${i}.1` }, 'event', 'out', 'page');
+    assert.equal(requestId, `${i}.1`);
+    seen.add(requestId);
+    assert.equal(ids.id('object', `o${i}`, 'out', 'page'), `o${i}`);
+  }
+  assert.equal(seen.size, 10_000);
+  assert.equal(ids.maps.size, 0, '10,000 requests leave no pair behind');
+  // a client command with an id chromium has not told us about passes as it is
+  assert.equal(ids.id('request', 'never.1', 'in', 'page'), 'never.1');
+});
+
+// A session past its wake: what restore() hands over, bound the way it does.
+function wokenSession() {
+  const upstream = new EventEmitter();
+  upstream.close = () => upstream.emit('close');
+  upstream.sent = [];
+  upstream.send = (msg, options, cb) => { upstream.sent.push(msg); cb?.(); };
+  const session = new ContextSession({ snapshot: { tabs: [{ id: 'tab', title: 'T', url: 'about:blank' }] } }, upstream, wide);
+  session.ids.restart();
+  session.ids.bind('target', 'phys-tab', 'tab');
+  session.entry('page', 'tab', 'page', '');
+  session.ids.bind('session', 'phys-page', 'page');
+  const event = (method, params) => session.receive({ method, sessionId: 'phys-page', params });
+  return { session, event, baseline: pairs(session.ids) };
+}
+
+test('after a wake, ids are let go on the events that end them, and the tables return to their baseline', () => {
+  const { session, event, baseline } = wokenSession();
+  assert.equal(baseline, 2, 'its target and its session');
+  const client = [];
+  session.on('message', (data) => client.push(JSON.parse(data)));
+  const N = 500;
+  for (let i = 0; i < N; i++) {
+    event('Page.frameAttached', { frameId: `frame-${i}`, parentFrameId: 'main-frame' });
+    event('Network.requestWillBeSent', { requestId: `${i}.1`, loaderId: `${i}.1` });
+  }
+  const grown = pairs(session.ids);
+  assert.ok(grown > baseline + 2 * N, `${grown} pairs with ${N} frames and requests in flight`);
+  // each frame id became a logical one of its own
+  assert.equal(new Set(client.filter((m) => m.method === 'Page.frameAttached').map((m) => m.params.frameId)).size, N);
+
+  for (let i = 0; i < N; i++) event('Page.frameDetached', { frameId: `frame-${i}`, reason: 'remove' });
+  assert.equal(pairs(session.ids), grown - N, 'a removed frame is never named again');
+  for (let i = 0; i < N; i++) event('Page.frameDetached', { frameId: `frame-${i}`, reason: 'remove' });
+  assert.equal(pairs(session.ids), grown - N, 'and there was nothing left to let go');
+
+  // a frame swapped out for another process keeps its id: the document that
+  // takes its place names it again (the new tab page does this to its iframes)
+  event('Page.frameAttached', { frameId: 'frame-swapped', parentFrameId: 'main-frame' });
+  const swapped = client.at(-1).params.frameId;
+  assert.notEqual(swapped, 'frame-swapped', 'the client has its own id for the frame');
+  const attached = pairs(session.ids);
+  event('Page.frameDetached', { frameId: 'frame-swapped', reason: 'swap' });
+  assert.equal(pairs(session.ids), attached, 'a swapped frame is still named');
+  event('Page.frameDetached', { frameId: 'frame-swapped' }); // no reason given: nothing is assumed
+  assert.equal(pairs(session.ids), attached);
+  event('Runtime.executionContextCreated', { context: { id: 99, origin: 'chrome-untrusted://new-tab-page', name: '__playwright_utility_world__', auxData: { frameId: 'frame-swapped', isDefault: false } } });
+  assert.equal(client.at(-1).params.context.auxData.frameId, swapped, "the new document's world reaches the client in the frame it knows");
+
+  // a finished request may well be named again (its body, a websocket's frames, a
+  // lifecycle loaderId): its id stays what the client saw
+  const first = client.find((m) => m.method === 'Network.requestWillBeSent' && m.params.loaderId).params.requestId;
+  event('Network.loadingFinished', { requestId: '0.1' });
+  event('Network.webSocketFrameReceived', { requestId: '0.1' });
+  assert.deepEqual(client.slice(-2).map((m) => m.params.requestId), [first, first]);
+  session.send({ id: 1, method: 'Network.getResponseBody', sessionId: 'page', params: { requestId: first } });
+  assert.equal(session.upstream.sent.at(-1).params.requestId, '0.1', 'the body can still be asked for');
+
+  // worlds, objects and streams end with their own events and commands
+  session.ids.id('world', 7, 'out', 'page');
+  session.ids.id('uniqueWorld', 'u7', 'out', 'page');
+  const obj = session.ids.id('object', 'phys-obj-1', 'out', 'page');
+  const stream = session.ids.translate('IO.read', { stream: 's1', data: 'AA==' }, 'result', 'out', 'page').stream;
+  const worlds = pairs(session.ids);
+  event('Runtime.executionContextDestroyed', { executionContextId: 7, executionContextUniqueId: 'u7' });
+  assert.equal(pairs(session.ids), worlds - 2);
+  session.send({ id: 2, method: 'IO.close', sessionId: 'page', params: { handle: stream } });
+  assert.equal(pairs(session.ids), worlds - 3);
+  session.send({ id: 3, method: 'Runtime.releaseObject', sessionId: 'page', params: { objectId: obj } });
+  const releaseWire = session.upstream.sent.at(-1);
+  assert.equal(releaseWire.params.objectId, 'phys-obj-1');
+  session.receive({ id: releaseWire.id, result: {} });
+  assert.equal(pairs(session.ids), worlds - 4);
+  assert.equal(session.ids.known('object', obj, 'page'), false);
+
+  const beforeRemoval = pairs(session.ids);
+  event('Page.frameDetached', { frameId: 'frame-swapped', reason: 'remove' });
+  assert.equal(pairs(session.ids), beforeRemoval - 1, 'removed at last: let go');
+
+  // the page session detaches: everything it scoped goes, and its own id
+  event('Target.detachedFromTarget', { sessionId: 'phys-page', targetId: 'phys-tab' });
+  // what is left is global and still alive: the tab and its main frame
+  assert.equal(pairs(session.ids), baseline, 'the session, and every id it scoped, is gone');
+  assert.equal(session.ids.known('session', 'page'), false);
+  session.receive({ method: 'Page.frameDetached', params: { frameId: 'main-frame', reason: 'remove' } });
+  session.receive({ method: 'Target.targetDestroyed', params: { targetId: 'phys-tab' } });
+  assert.equal(pairs(session.ids), 0);
+  assert.equal(session.ids.maps.size, 0, 'no empty table is left behind either');
+  session.close();
+});
+
+// A browser past its wake for restore(): answers the restoration's commands
+// and, if asked to, opens a dialog on a page as soon as its Page domain is
+// enabled — a page that alerts on load. While the dialog is open nothing
+// can run in the page: Runtime.evaluate is refused, as chromium would block.
+function restoringBrowser({ alertOnLoad = false } = {}) {
+  const upstream = new EventEmitter();
+  upstream.close = () => {};
+  const sent = [];
+  let dialog = false;
+  const reply = (msg, result, error) => queueMicrotask(() => upstream.emit('message', JSON.stringify({ id: msg.id, result, error })));
+  upstream.send = (msg, options, cb) => {
+    sent.push(msg);
+    cb?.();
+    switch (msg.method) {
+      case 'Target.attachToTarget':
+        return reply(msg, { sessionId: 'page-1' });
+      case 'Browser.getWindowForTarget':
+        return reply(msg, { windowId: 60 });
+      case 'Page.enable':
+        if (alertOnLoad && !dialog) {
+          dialog = true;
+          queueMicrotask(() => upstream.emit('message', JSON.stringify({ method: 'Page.javascriptDialogOpening', sessionId: msg.sessionId,
+            params: { url: 'https://page.test/', type: 'alert', message: 'on load', defaultPrompt: '' } })));
+          queueMicrotask(() => upstream.emit('message', JSON.stringify({ method: 'Page.loadEventFired', sessionId: msg.sessionId, params: { timestamp: 1 } })));
+        }
+        return reply(msg, {});
+      case 'Page.handleJavaScriptDialog':
+        dialog = false;
+        return reply(msg, {});
+      case 'Page.getFrameTree':
+        return reply(msg, { frameTree: { frame: { id: 'frame-phys', loaderId: 'loader-1', url: 'about:blank' } } });
+      case 'Runtime.evaluate':
+        return dialog ? reply(msg, undefined, { code: -32000, message: 'Execution was blocked by a dialog' })
+          : reply(msg, { result: { value: { state: 'complete', url: 'about:blank' } } });
+      default:
+        return reply(msg, {});
+    }
+  };
+  return { upstream, sent, dialogOpen: () => dialog };
+}
+
+async function restoreWith(browser, prepare) {
+  const session = new ContextSession({}, new EventEmitter(), wide);
+  const client = [];
+  session.on('message', (data) => client.push(JSON.parse(data)));
+  const page = session.entry('page', 'tab', 'page', '');
+  prepare?.(session, page);
+  const pipe = { connect: async () => browser.upstream };
+  await session.restore(pipe, [{ id: 'tab', physical: 'phys-tab', url: 'about:blank', navigate: false }]);
+  return { session, client, page };
+}
+
+test('a page that opens a dialog while it is restored reaches its client, and the answer goes straight to the browser', async () => {
+  const browser = restoringBrowser({ alertOnLoad: true });
+  const { session, client } = await restoreWith(browser, (session, page) => {
+    page.journal.record({ method: 'Page.enable', params: {} }, {});
+    // the client dismisses what it is told (Playwright does, by default)
+    session.on('message', (data) => {
+      const msg = JSON.parse(data);
+      if (msg.method === 'Page.javascriptDialogOpening') session.send({ id: 1, sessionId: msg.sessionId, method: 'Page.handleJavaScriptDialog', params: { accept: false } });
+    });
+  });
+  assert.equal(session.mode, 'running', 'the restore finished: the page did not stay blocked on its dialog');
+  const opening = client.filter((m) => m.method === 'Page.javascriptDialogOpening');
+  assert.equal(opening.length, 1);
+  assert.equal(opening[0].sessionId, 'page', 'on the client\'s own session');
+  assert.equal(opening[0].params.message, 'on load');
+  const answer = browser.sent.find((m) => m.method === 'Page.handleJavaScriptDialog');
+  assert.equal(answer.sessionId, 'page-1', 'forwarded at once, on the physical session');
+  assert.deepEqual(answer.params, { accept: false });
+  assert.equal(browser.dialogOpen(), false);
+  assert.deepEqual(client.find((m) => m.id === 1), { id: 1, sessionId: 'page', result: {} });
+  assert.equal(session.queue.length, 0, 'nothing waited for a wake');
+  // everything else the browser said meanwhile was still held back
+  assert.equal(client.filter((m) => m.method === 'Page.loadEventFired').length, 0);
+  session.close();
+});
+
+test('without the dialog event the same restore is stuck: that is what the client never saw', async () => {
+  const browser = restoringBrowser({ alertOnLoad: true });
+  // a client that is not told (the restoring phase used to drop the event)
+  await assert.rejects(restoreWith(browser, (session, page) => page.journal.record({ method: 'Page.enable', params: {} }, {})),
+    /Execution was blocked by a dialog/);
+  assert.equal(browser.sent.filter((m) => m.method === 'Page.handleJavaScriptDialog').length, 0);
+});
+
+test('the bounds of a window whose page closed before hibernation are not replayed into nothing', async () => {
+  const browser = restoringBrowser();
+  const { session } = await restoreWith(browser, (session, page) => {
+    session.windowTargets.set(5, 'closed-tab');
+    session.windowTargets.set(6, 'tab');
+    session.root.journal.record({ method: 'Browser.setWindowBounds', params: { windowId: 5, bounds: { left: 0 } } }, {});
+    session.root.journal.record({ method: 'Browser.setWindowBounds', params: { windowId: 6, bounds: { left: 10 } } }, {});
+    page.journal.record({ method: 'Page.enable', params: {} }, {});
+  });
+  assert.equal(session.mode, 'running');
+  assert.deepEqual([...session.windowTargets], [[6, 'tab']], 'the closed window is not one of the context\'s any more');
+  assert.equal(session.root.journal.states.has('Browser.setWindowBounds:5'), false);
+  assert.equal(session.root.journal.states.has('Browser.setWindowBounds:6'), true);
+  const replayed = browser.sent.filter((m) => m.method === 'Browser.setWindowBounds').map((m) => m.params.windowId);
+  assert.deepEqual(replayed, [60], 'the live window\'s bounds, under the id this browser knows');
+  session.close();
+});
+
+test('journal size is a running sum that stays what serializing the whole journal gives', () => {
+  const j = new ContextJournal();
+  const whole = () => JSON.stringify([...j.states]).length + JSON.stringify([...j.helpers]).length;
+  assert.equal(j.bytes, 4);
+  j.record({ method: 'Network.setExtraHTTPHeaders', params: { headers: { a: 'x'.repeat(300) } } }, {});
+  j.record({ method: 'Page.enable', params: {} }, {});
+  j.record({ method: 'Network.setExtraHTTPHeaders', params: { headers: { b: 'y' } } }, {}); // replaces the first
+  j.record({ method: 'Page.addScriptToEvaluateOnNewDocument', params: { source: 'f()'.repeat(1000) } }, { identifier: 'init' });
+  j.record({ method: 'Runtime.addBinding', params: { name: 'pw', executionContextName: 'utility' } }, {});
+  assert.equal(j.bytes, whole());
+  j.record({ method: 'Page.removeScriptToEvaluateOnNewDocument', params: { identifier: 'init' } }, {});
+  j.record({ method: 'Runtime.removeBinding', params: { name: 'pw' } }, {});
+  assert.equal(j.bytes, whole());
+  j.record({ method: 'Browser.setWindowBounds', params: { windowId: 5, bounds: { windowState: 'normal' } } }, {});
+  j.forget('Browser.setWindowBounds:5');
+  j.forget('Browser.setWindowBounds:5'); // twice: nothing to let go of
+  assert.equal(j.bytes, whole());
+  assert.equal(j.states.size, 2);
+  // an entry put in by hand is still counted
+  j.helpers.set('helper', { msg: { params: { objectGroup: 'g' } }, contextId: 1 });
+  assert.equal(j.bytes, whole());
+  j.clearWorld();
+  assert.equal(j.bytes, whole());
+});
+
+test('Target.detachFromTarget while closing an empty browser does not wake it', () => {
+  let wakes = 0;
+  const context = { state: 'closing', wake() { wakes++; return Promise.resolve(); } };
+  const upstream = new EventEmitter();
+  upstream.close = () => {};
+  upstream.send = () => {};
+  const session = new ContextSession(context, upstream, wide);
+  session.entry('page-1', 'tab-1', 'page', '');
+  session.mode = 'quiescing';
+  const replies = [];
+  session.on('message', (data) => replies.push(JSON.parse(data)));
+
+  // Detaching both a still-tracked session and an already-detached session stays local.
+  session.send({ id: 1, method: 'Target.detachFromTarget', params: { sessionId: 'page-1' } });
+  session.send({ id: 2, method: 'Target.detachFromTarget', params: { sessionId: 'already-gone' } });
+  assert.equal(wakes, 0);
+  assert.equal(session.queue.length, 0);
+  assert.equal(session.sessions.has('page-1'), false);
+  assert.deepEqual(replies.filter((m) => m.id).map((m) => [m.id, m.result]), [[1, {}], [2, {}]]);
+  session.close();
 });

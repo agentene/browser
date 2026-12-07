@@ -3,7 +3,7 @@
 //   password   scrypt$N$r$p$<salt b64url>$<hash b64url>  (slow on purpose)
 //   API key    sha256$<hex>  (keys are long and random, or at least chosen
 //              by the admin: a fast hash keeps every CDP request cheap)
-//   session    <payload b64url>.<HMAC-SHA256 b64url>, payload {u, exp};
+//   session    <payload b64url>.<HMAC-SHA256 b64url>, payload {u, exp, sid};
 //              signed with the store's session secret, which is replaced
 //              whenever the login changes, so every older session ends
 //              with it. A session in use is renewed (a fresh token, see
@@ -58,13 +58,13 @@ export function randomToken(bytes = 32) {
 
 const hmac = (secret, data) => crypto.createHmac('sha256', secret).update(data).digest('base64url');
 
-export function signSession(secret, username, ttlMs, now = Date.now()) {
-  const payload = Buffer.from(JSON.stringify({ u: username, exp: now + ttlMs })).toString('base64url');
+export function signSession(secret, username, ttlMs, now = Date.now(), sid = randomToken(16)) {
+  const payload = Buffer.from(JSON.stringify({ u: username, exp: now + ttlMs, sid })).toString('base64url');
   return `${payload}.${hmac(secret, payload)}`;
 }
 
-// The session's {u: user name, exp: expiry ms}, or null (malformed, forged,
-// expired).
+// Each login has its own id across cookie renewals and account edits. An
+// already issued cookie gets a stable id from its verified token on upgrade.
 export function readSession(secret, token, now = Date.now()) {
   if (!secret || typeof token !== 'string') return null;
   const dot = token.indexOf('.');
@@ -72,8 +72,9 @@ export function readSession(secret, token, now = Date.now()) {
   const payload = token.slice(0, dot);
   if (!safeEqual(token.slice(dot + 1), hmac(secret, payload))) return null;
   try {
-    const { u, exp } = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    return typeof u === 'string' && Number.isFinite(exp) && exp > now ? { u, exp } : null;
+    const { u, exp, sid = sha256(token).toString('base64url') } = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (typeof u !== 'string' || !Number.isFinite(exp) || exp <= now || typeof sid !== 'string' || !sid) return null;
+    return { u, exp, sid };
   } catch {
     return null;
   }

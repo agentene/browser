@@ -17,21 +17,26 @@ runtime smoke tests.
 
 | Path | Role |
 | --- | --- |
-| `Dockerfile` | ubuntu:26.04 runtime image (separate interposer and native background build stages): Node.js, pinned Chrome for Testing (Stable, downloaded straight from the CfT bucket — no Playwright involved), nginx, Xvfb/picom/labwc/PulseAudio, the CDP gateway's npm deps, pinned Selkies wheels. **Source of truth for pinned versions.** |
+| `Dockerfile` | ubuntu:26.04 runtime image (separate interposer and native background build stages): Node.js, pinned Chrome for Testing (Stable, downloaded straight from the CfT bucket — no Playwright involved; its layer sits last of the heavy ones so the daily bump rebuilds nothing else), nginx, Xvfb/picom/labwc/PulseAudio, the CDP gateway's npm deps, pinned Selkies release wheels (checked by sha256, installed with `--only-binary=:all:`). **Source of truth for pinned versions.** |
 | `docker-entrypoint.sh` | PID-1 supervisor, kept thin: passthrough mode, sources the modules below, runs the stages labwc (or Xvfb → picom) → PulseAudio → Selkies → Chromium (+ CDP gateway) → nginx, then supervises |
-| `entrypoint/lib/*.sh` | The supervisor's modules, one per concern (installed to `/usr/local/lib/docker-entrypoint/lib`): `common` (log/die/helpers), `config` (**the env knob reference + defaults/validation**; a few module-local knobs — `SELKIES_EXTRA_ARGS`, `RUN_USER`, `CHROME_BIN` — are defaulted in their own module; settings the image fixes on purpose (data/TLS paths, X11 tuning, …) are constants there, not knobs), `privileges` (RUN_USER → `DROP`), `settings` (the CDP console's persisted settings, `/browser/settings/settings.json` — shared schema, live application and pending restarts; no preference env knobs), `auth` (the built-in login + CDP API key service, `ENABLE_AUTH`), `supervisor` (`start_service`, traps, wait loop), `gpu`, `display-x11`, `display-wayland`, `desktop-background` (the fixed background picture, both backends), `selkies`, `chromium`, `cdp-gateway`, `tls`, `nginx` (**generates `/tmp/nginx/nginx.conf` at every container start**). Function definitions only — no side effects at source time |
+| `entrypoint/lib/*.sh` | The supervisor's modules, one per concern (installed to `/usr/local/lib/docker-entrypoint/lib`): `common` (log/die/helpers: `wait_until`, `wait_within` — a wall-clock budget for probes that may hang —, `give_to_run_user`, the address checks `ipv4_literal_ok`/`ipv6_literal_ok`, `sockets_init`), `config` (**the env knob reference + defaults/validation** — the `ENABLE_*` switches take strictly `true`/`false`, `LISTEN_ADDR` is a literal address without a port, anything else `die`s at start; a few module-local knobs — `SELKIES_EXTRA_ARGS`, `RUN_USER`, `CHROME_BIN` — are defaulted in their own module; settings the image fixes on purpose (data/TLS paths, X11 tuning, …) are constants there, not knobs), `privileges` (RUN_USER → `DROP`; the run user keeps its own supplementary groups plus the GPU device groups), `settings` (the CDP console's persisted settings, `/browser/settings/settings.json` — shared schema, live application and pending restarts; no preference env knobs), `auth` (web login controlled by `ENABLE_AUTH`, and independent CDP API key checks), `supervisor` (`start_service`, `drop_if_dead`, traps, the wait loop; `STOP_HOOKS` for orderly shutdowns, and `TICK_HOOKS` — a hook the wait loop runs on every pass until it succeeds, used by `selkies` to open its socket once it is bound), `gpu`, `display-x11`, `display-wayland`, `desktop-background` (the fixed background picture, both backends), `audio` (PulseAudio), `selkies`, `chromium`, `cdp-gateway`, `tls`, `nginx` (**generates `/tmp/nginx/nginx.conf` at every container start**; validates the `PORT_FORWARDS` entries right after `config_load`, before any service starts). Function definitions only — no side effects at source time |
 | `entrypoint/helpers/` | Standalone helpers the services run (labwc cursor theme + startup hook, window lock, X11 screen follower, the native X11 background in `x11-desktop-background.c`, the new-windows-to-the-front switch, chromium prefs seeding). The C helper is compiled with warnings as errors in the Dockerfile; scripts are installed directly |
-| `patches/` | Build-time swaybg fixes (`swaybg-memfd.patch`: checked anonymous buffers; `swaybg-center-surfaces.patch`: a solid color and image-sized subsurface instead of a full-screen bitmap; upstream archive + checksum pinned in `Dockerfile`) |
-| `entrypoint/assets/` | Static files the services use, installed with the modules (`desktop-background.png`: the desktop background picture — replace the file to change it) |
+| `patches/` | Build-time swaybg fixes (`swaybg-memfd.patch`: checked anonymous buffers; `swaybg-center-surfaces.patch`: a solid color and image-sized subsurface instead of a full-screen bitmap; upstream archive + checksum pinned in `Dockerfile`). `brand-selkies.py` sets the bundled web client's titles, icons and manifests during the image build. |
+| `entrypoint/assets/` | Static files installed with the modules. `desktop-background.png` supplies the desktop background and `chrome-logo.png` supplies the Selkies web icons. |
 | `.shellcheckrc` | Lets shellcheck follow the module `source` statements |
 | `compose.yaml` | Base stack; reads `.env` (`env_file` passes unlisted vars through, e.g. native `SELKIES_*`) |
 | `compose.https.yaml`, `compose.gpu.yaml`, `compose.gpu-nvidia.yaml`, `compose.host.yaml` | Opt-in overlays (HTTPS publishing + the `./tls` cert mount; Intel/AMD `/dev/dri`; NVIDIA CDI; host networking — keep it last in `COMPOSE_FILE`) |
 | `.env.example` | The commonly changed runtime knobs, documented (the full reference is the READMEs' Configuration section + `entrypoint/lib/config.sh`) |
-| `cdp-gateway/` | CDP gateway (always in front of the CDP port): `gateway.mjs` (Node entry point; the gateway itself is the ES modules in `src/`, one per concern — the module map is in `gateway.mjs`'s header; sole dep `ws` pinned via `package-lock.json`, installed with `npm ci` in the image; `test/` holds `node --test` unit tests, not shipped in the image), `dashboard.html` (`CONSOLE_SUBPATH`, default `/console/`, on the web port, served by the dedicated console socket), `panel.js` (the same console as a sidebar nginx injects into the Selkies page whenever Selkies is on (settings-only without CDP)), `overlay.js` (the CDP clients' input — pointer, clicks, keys, typed text — drawn over the Selkies stream, injected next to the sidebar; fed by `src/input-overlay.mjs`, `CDP_INPUT_OVERLAY`), `raise-window.py` (X restacking for the dashboard; `wlrctl` on Wayland), `front-window.py` (reports the PID of the topmost X browser window for the front marker. The console reads the selected tab from Chrome's tab targets in `targets.mjs`) |
-| `auth-server/` | Built-in login + CDP API key (`ENABLE_AUTH=true`, default): `server.mjs` (dependency-free Node service on a unix socket that nginx asks about every web UI / console request — `check/web`, a session cookie — and every CDP request — `check/cdp`, the API key once one is set — via `auth_request`; also serves the setup/login form nginx shows in place on 401, the account page and the auth API under `<console prefix>/__auth/` on the web listeners), `src/` (`store.mjs`: `/browser/settings/auth.json`, scrypt/SHA-256 hashes, sessions; `secrets.mjs`; `limiter.mjs`), `page.html` (setup/login/account page), `ui.js` (the shared *Access* rows + dialogs), `client.js` (nginx injects this shared authentication bootstrap into both entry pages; it mounts `ui.js`, synchronizes language and renews the session via `api/renew`, idle tabs included), `test/` (`node --test`, not shipped) |
+| `cdp-gateway/` | CDP gateway (always in front of the CDP port): `gateway.mjs` (Node entry point; the gateway itself is the ES modules in `src/`, one per concern — the module map is in `gateway.mjs`'s header; sole dep `ws` pinned via `package-lock.json`, installed with `npm ci` in the image; `test/` holds `node --test` unit tests, not shipped in the image), `dashboard.html` (`CONSOLE_SUBPATH`, default `/console/`, on the web port, served by the dedicated console socket), `panel.js` (the same console as a sidebar nginx injects into the Selkies page whenever Selkies is on (settings-only without CDP)), `console-ui.js` (the console logic itself — cards, tabs, actions, the settings page, restart — shared by `dashboard.html`, which loads it with a script tag, and by the sidebar `panel.js`, which loads it from beside itself; nginx injects nothing further), `settings-ui.js` (the settings form both surfaces mount), `overlay.js` (the CDP clients' input — pointer, clicks, keys, typed text — drawn over the Selkies stream, injected next to the sidebar; fed by `src/input-overlay.mjs`, controlled by the `overlay.mode` setting), `raise-window.py` (X restacking for the dashboard; `wlrctl` on Wayland), `front-window.py` (reports the PID of the topmost X browser window for the front marker. The console reads the selected tab from Chrome's tab targets in `targets.mjs`) |
+| `auth-server/` | Web login (`ENABLE_AUTH=true` by default) and independent CDP API key: `server.mjs` (dependency-free Node service on a unix socket that nginx asks about web UI / console requests when login is enabled — `check/web`, a session cookie — and every CDP request — `check/cdp`, the API key once one is set — via `auth_request`; also serves the setup/login form nginx shows in place on 401, the account page and the auth API under `<console prefix>/__auth/` on the web listeners), `src/` (`store.mjs`: `/browser/settings/auth.json`, scrypt/SHA-256 hashes, sessions; `secrets.mjs`; `limiter.mjs`; `revocations.mjs`: the sessions a logout ended, persisted beside `auth.json` across restarts and cleared on secret rotation; `session-watches.mjs`: the protected WebSockets a session's end tears down), `page.html` (setup/login/account page), `ui.js` (the shared *Access* rows + dialogs), `client.js` (nginx injects this shared authentication bootstrap into both entry pages; it mounts `ui.js`, synchronizes language and renews the session via `api/renew`, idle tabs included), `test/` (`node --test`, not shipped) |
 | `VERSION` | The project's own version, `X.Y.Z` (semver, hand-edited). Git release tags are `v<VERSION>` (code releases; a Chrome bump publishes only the `<VERSION>-<chrome-version>` image tag) — see [Releases](#releases) |
 | `update-chrome-node.mjs` | Version-sync script — resolves the Stable channel of the Chrome for Testing feed + the newest Node LTS, and rewrites the Chrome/Node pins in `Dockerfile` + `compose.yaml` + the README build-arg tables together |
-| `.github/workflows/ci.yaml` | lint → build → smoke tests (CDP, web UI, CDP gateway, Wayland, X11) → release-tag → publish (GHCR + Docker Hub, `linux/amd64` only) |
+| `update-chrome-node.test.mjs` | The version-sync script's unit tests (`node --test`): the command line it accepts, and that the pins of the four files are found and replaced — nothing else in them touched |
+| `.github/tests/` | The smoke tests CI's `verify` job runs against the built image; nothing of it ships in the image |
+| `.github/tests/lib/` | Their shared helpers — `smoke-lib.sh`, `lib.py`, `lib.mjs`, `cdp.mjs`, `hibernation-smoke.sh` — and the pinned, test-only Playwright CLIs (`package.json` + lockfile; current and previous release) |
+| `.github/dependabot.yaml` | Keeps the GitHub Actions current: every `uses:` is pinned to a commit SHA, Dependabot moves SHA and version comment together (weekly, PRs to `dev`, so each bump runs CI) |
+| `docs/` | Review reports, e.g. `code-audit-2026-11-26.md` (a dated snapshot — findings, not a living document) |
+| `.github/workflows/ci.yaml` | lint → verify (read-only build + smoke tests; writes GHA BuildKit cache) → release-tag → publish (builds from the warm GHA cache and pushes to GHCR always, Docker Hub when its login works; `linux/amd64` only; floating tags only while the commit is main's tip) |
 | `.github/workflows/chrome-update.yaml` | Daily cron: re-pin to the latest Stable Chrome for Testing → bump PR → auto-merge → release (ci.yaml's `cleanup-update-branch` then deletes `chore/chrome-update`) |
 | `examples/` | CDP client examples (`connect-playwright.mjs`, `webgl-renderer-probe.mjs`) |
 | `README.md` / `README.zh-CN.md` | Mirrored EN / zh-CN user docs |
@@ -41,20 +46,23 @@ Untracked local state — never commit: `.env`, `tls/`, `browser/`
 
 ## Commands
 
-Static checks — CI runs exactly these; all must pass before any commit:
+Static checks — CI's `lint` job runs exactly these (on the Node major the image pins); all must pass before any commit. [CONTRIBUTING.md](CONTRIBUTING.md) repeats the same list — change both together:
 
 ```bash
 docker run --rm -i -e HADOLINT_CONFIG=/.hadolint.yaml \
   -v "$PWD/.hadolint.yaml:/.hadolint.yaml" hadolint/hadolint:v2.12.0 < Dockerfile
 docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.10.0 \
-  docker-entrypoint.sh entrypoint/lib/*.sh entrypoint/helpers/*.sh
+  docker-entrypoint.sh entrypoint/lib/*.sh entrypoint/helpers/*.sh .github/tests/lib/*.sh
 grep -qxE '[0-9]+\.[0-9]+\.[0-9]+' VERSION                   # X.Y.Z, one line
 node --check update-chrome-node.mjs
-for f in cdp-gateway/gateway.mjs cdp-gateway/src/*.mjs cdp-gateway/panel.js cdp-gateway/overlay.js cdp-gateway/settings-ui.js cdp-gateway/i18n.js; do node --check "$f"; done
+node --test update-chrome-node.test.mjs                     # version-sync script unit tests
+for f in cdp-gateway/gateway.mjs cdp-gateway/src/*.mjs cdp-gateway/panel.js cdp-gateway/overlay.js cdp-gateway/settings-ui.js cdp-gateway/console-ui.js cdp-gateway/i18n.js; do node --check "$f"; done
 npm ci --prefix cdp-gateway && npm test --prefix cdp-gateway   # gateway unit tests
 for f in auth-server/server.mjs auth-server/src/*.mjs auth-server/ui.js auth-server/client.js; do node --check "$f"; done
 npm test --prefix auth-server                                  # auth server unit tests (no deps)
-python3 -m py_compile entrypoint/helpers/*.py .github/tests/*.py
+for f in .github/tests/*.mjs .github/tests/lib/*.mjs; do node --check "$f"; done   # CI test scripts
+python3 -m py_compile entrypoint/helpers/*.py patches/*.py
+python3 -m py_compile .github/tests/*.py .github/tests/lib/*.py
 python3 .github/tests/compose-paths.py                         # unset/empty/override forwarding
 python3 .github/tests/compose-ports.py                         # bridge publishing and host listeners
 python3 .github/tests/listen-address.py                        # default, empty, IPv4 and IPv6 addresses
@@ -72,8 +80,8 @@ docker run -d --name cdp-smoke -e LISTEN_ADDR=0.0.0.0 -p 127.0.0.1:9222:9222 -e 
 curl -sf http://127.0.0.1:9222/json/version | jq -e '.Browser and .webSocketDebuggerUrl'
 docker rm -f cdp-smoke
 
-# Web-UI path (CDP off)
-docker run -d --name web-smoke -e LISTEN_ADDR=0.0.0.0 -p 127.0.0.1:8080:80 -e ENABLE_CDP=false \
+# Web-UI path (CDP off, login off)
+docker run -d --name web-smoke -e LISTEN_ADDR=0.0.0.0 -p 127.0.0.1:8080:80 -e ENABLE_CDP=false -e ENABLE_AUTH=false \
   agentene/browser:latest
 curl -sf http://127.0.0.1:8080/browser/ | grep -qi '<html'
 docker rm -f web-smoke
@@ -109,6 +117,9 @@ node update-chrome-node.mjs --node 22        # force the Node major
    `PCMFLUX_VERSION` (the releases selkies pins) in the Dockerfile, and
    `SELKIES_PYTAG` if the base image's Python changes (ubuntu:26.04 →
    `cp314`). The build fails fast when a wheel does not exist (curl -f).
+   The three release wheels are pinned by sha256
+   (`SELKIES_WHEEL_SHA256`, `PIXELFLUX_SHA256`, `PCMFLUX_SHA256`): a bump
+   stops on its stale hash until the matching wheel hash args are re-pinned.
 3. **There is no static nginx config in the repo.** Listener/proxy/TLS
    changes go into the heredocs in `entrypoint/lib/nginx.sh` (certificates:
    `entrypoint/lib/tls.sh`) that generate `/tmp/nginx/nginx.conf`;
@@ -184,9 +195,17 @@ node update-chrome-node.mjs --node 22        # force the Node major
   (self-signed counts as valid); self-sign ONLY when no usable pair exists;
   a broken pair fails fast, never gets silently replaced.
 * **Built-in login (`ENABLE_AUTH`).** nginx stays the only enforcement
-  point: desktop and console requests on the web listeners go through
-  `auth_request` to the auth service's `check/web`, the CDP API through
-  `check/cdp`; on a web 401 nginx serves the auth service's page in place
+  point. With web login enabled, desktop and console requests go through
+  `auth_request` to the auth service's `check/web`. With both login and
+  Selkies enabled, nginx sends desktop upgrades to the gateway's
+  `desktop-ws.sock`. The gateway registers the viewer on `auth.sock` before
+  upgrading on `selkies.sock`. Revocation sends a WebSocket Close to both
+  peers so stock Selkies tears down the viewer's WebRTC media and input too.
+  Desktop HTTP and Selkies' internal signaling peer use `selkies.sock`
+  directly. Console WebSockets share the same session watch. The page's idle
+  `/console/ws/session` connection works with the sidebar closed and with CDP
+  disabled. The CDP listener always uses `check/cdp`. On a web 401 nginx
+  serves the auth service's page in place
   (no redirects); a CDP 401 is JSON. Public account routes live only at
   the web listener's `<CONSOLE_SUBPATH>/__auth/`. Its own
   locations are exempt (`auth_request off`). The CDP API stays open while no
@@ -194,8 +213,10 @@ node update-chrome-node.mjs --node 22        # force the Node major
   cookie never opens the CDP API. Its state is console-managed in
   `/browser/settings/auth.json` — no env knobs besides the on/off switch
   and `AUTH_SETUP_CODE` (the setup form's code, random and logged when
-  empty). With the login skipped, changing the key or the login needs the
-  current key. The gateway and the auth service refuse request targets that
+  empty). Enabling web login requires setup whenever credentials are missing,
+  including old `web.login=false` files. Disabling it ignores saved credentials.
+  Replacing or removing a configured key then requires the current key.
+  The gateway and the auth service refuse request targets that
   nginx and the WHATWG URL parser would read differently (backslashes,
   whitespace, a leading `//` — a host to the parser, merged slashes to
   nginx): nginx picks the auth check by its reading, the services route
@@ -260,7 +281,7 @@ supervised on `console.sock`, serves the console settings and restart action,
 and refuses browser operations. Neither the CDP socket nor its public listener
 is opened in that mode. The web HTTP listener (and HTTPS when enabled) always
 serves `CONSOLE_SUBPATH` (default `/console`), including with Selkies disabled. The gateway uses distinct
-HTTP and WebSocket handlers for its two sockets; never select a handler from a
+HTTP and WebSocket handlers for its sockets; never select a handler from a
 request header. nginx maps the public console prefix to the socket's fixed
 internal `/console/`; internal probes and stop hooks use that socket path.
 `BROWSER_SUBPATH` controls only the desktop (default `/browser`). Both prefixes share validation,
@@ -301,7 +322,9 @@ Chrome pinned at that commit), the floating `<VERSION>` and `latest` — no
 `sha-<short>` (only a tagless manual dispatch on main publishes that).
 
 A git tag is immutable: each `v<VERSION>` is released once (an existing tag
-is skipped with a warning) — to re-release a code change, bump `VERSION`.
+on another commit is skipped with a warning; one that already points at this
+commit — a re-run — is released again) — to re-release a code change, bump
+`VERSION`.
 A Chrome bump needs no released-once marker: the automatic bump only merges
 when the pin moves, and re-publishing an identical
 `<VERSION>-<chrome-version>` image is harmless.
@@ -312,8 +335,11 @@ changes neither `VERSION` nor the Chrome pin releases nothing). Routine
 releases are fully automated — do not hand-tag. In the main-push CI run, the
 `release-tag` job pushes the code-release tag (with `GITHUB_TOKEN`, so it
 triggers no second run) or just marks a tagless Chrome release, and the
-`publish` job builds the image right after it (GHCR
-always; Docker Hub when the `DOCKERHUB_*` secrets exist). `publish` refuses a
+`publish` job publishes right after it from `verify`'s warm BuildKit GHA
+cache (GHCR always; Docker Hub when the `DOCKERHUB_*` secrets exist and
+the login works).
+The floating `<VERSION>` / `latest` move only while the commit is main's tip.
+`publish` refuses a
 git tag that is neither `v<VERSION>` nor `v<VERSION>-<CHROME_VERSION>` of its
 own commit, or whose commit is not on `main`, so a manual tag must follow the
 same scheme. The daily

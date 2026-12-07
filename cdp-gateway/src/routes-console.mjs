@@ -5,6 +5,7 @@
 //   GET/POST /console/api/browsers          capabilities / create a console-owned browser
 //   DELETE /console/api/<name>/tabs/<id>    close one page in that browser
 //   POST   /console/api/main/start|stop     the main browser
+//   POST   /console/api/<context>/wake|hibernate  wake a saved browser / put one to sleep
 //   POST   /console/api/<name>/focus[/<id>] bring a browser (tab) to the front
 //   DELETE /console/api/<context>           destroy a context (and end the
 //                                           CDP connection that owns it)
@@ -12,6 +13,7 @@
 //   PATCH  /console/api/settings            change some: {section: {key: value}}
 //   GET/POST /console/api/restart             capability / restart the container
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { notifyChange } from './changes.mjs';
@@ -21,17 +23,40 @@ import { consoleDenied } from './console-auth.mjs';
 import { contexts } from './contexts.mjs';
 import { focus } from './desktop.mjs';
 import { mainBrowser } from './main-browser.mjs';
-import { HttpError, readJson, send } from './respond.mjs';
+import { HttpError, readJson, send, sendScript } from './respond.mjs';
 import { closeSettings, settingsView, updateSettings } from './settings.mjs';
 import { requestLanguage } from './language.mjs';
+import { log } from './util.mjs';
 
 const FILES = {
   '/console/i18n.js': ['i18n.js', 'text/javascript; charset=UTF-8'],
   '/console/settings-ui.js': ['settings-ui.js', 'text/javascript; charset=UTF-8'],
+  '/console/console-ui.js': ['console-ui.js', 'text/javascript; charset=UTF-8'],
   '/console/': ['dashboard.html', 'text/html; charset=UTF-8'],
   '/console/panel.js': ['panel.js', 'text/javascript; charset=UTF-8'],
   '/console/overlay.js': ['overlay.js', 'text/javascript; charset=UTF-8'],
 };
+const STATIC_CACHE = new Map(); // pathname -> { body, etag }
+
+async function loadStatic(pathname, file) {
+  let cached = STATIC_CACHE.get(pathname);
+  if (!cached) {
+    const body = await fs.readFile(path.join(ROOT, file));
+    cached = { body, etag: `"${createHash('sha256').update(body).digest('hex')}"` };
+    STATIC_CACHE.set(pathname, cached);
+  }
+  return cached;
+}
+
+// Why an action the console asked for did not happen — the capacity, a
+// browser that did not start, a tab that is gone — reaches the client as a
+// 409 with that reason, as wake's and hibernate's do. Only a plain Error is
+// such a reason; anything else (a TypeError, a thrown string) is a fault of
+// the gateway and stays what http.mjs makes of it: a 502, the details in
+// the log.
+function refused(err) {
+  return err instanceof HttpError || err?.constructor === Error ? new HttpError(409, err.message) : err;
+}
 
 // Answers the request and returns true if it is one of these routes.
 export async function consoleRoute(req, res, url, restart) {
@@ -49,7 +74,11 @@ export async function consoleRoute(req, res, url, restart) {
   }
   if (FILES[p]) {
     const [file, type] = FILES[p];
-    send(res, 200, await fs.readFile(path.join(ROOT, file)), type);
+    const { body, etag } = await loadStatic(p, file);
+    // the scripts never change within a run and are asked for on every page
+    // load: a reload that changed nothing is a 304 (respond.mjs)
+    if (type.startsWith('text/javascript')) sendScript(res, req, body, type, etag);
+    else send(res, 200, body, type);
     return true;
   }
   if (p === '/console/api/restart') {
@@ -59,7 +88,7 @@ export async function consoleRoute(req, res, url, restart) {
     else if (!restart) send(res, 503, { error: 'container restart is unavailable' });
     else {
       // Finish the response before shutdown closes the public connection.
-      res.once('finish', () => closeSettings().then(restart));
+      res.once('finish', () => closeSettings().then(restart).catch((err) => log(`console restart: ${err.message}`)));
       send(res, 202, { ok: true });
     }
     return true;
@@ -91,12 +120,15 @@ export async function consoleRoute(req, res, url, restart) {
     } else if (!CONSOLE_ACTIONS) {
       send(res, 403, { error: 'console browser actions are disabled' });
     } else {
-      const context = await contexts.create('console', {}, { hold: true });
+      let context;
+      try {
+        context = await contexts.create('console', {}, { hold: true });
+      } catch (err) { throw refused(err); }
       try {
         await context.pipe.call('Target.createTarget', { url: 'about:blank' });
       } catch (err) {
         await context.destroy('console creation failed');
-        throw err;
+        throw refused(err);
       } finally { context.holds--; }
       notifyChange();
       send(res, 201, { name: context.name });
@@ -111,7 +143,12 @@ export async function consoleRoute(req, res, url, restart) {
       const pipe = pipeOf(closing[1]);
       const context = contexts.get(closing[1]);
       if (context && context.state !== 'running') throw new HttpError(409, 'wake this browser before closing a saved tab');
-      const targetId = context?.physicalTarget(decodeURIComponent(closing[2])) ?? decodeURIComponent(closing[2]);
+      // An id that is not even URI text is a bad request; one the browser
+      // no longer knows (the tab closed, or it is from before a wake) is a tab not found.
+      let id;
+      try { id = decodeURIComponent(closing[2]); } catch { throw new HttpError(400, 'malformed tab id'); }
+      let targetId;
+      try { targetId = context?.physicalTarget(id) ?? id; } catch { throw new HttpError(404, 'tab not found in this browser'); }
       const info = await pipe?.call('Target.getTargetInfo', { targetId }).catch(() => null);
       if (info?.targetInfo?.type !== 'page') send(res, 404, { error: 'tab not found in this browser' });
       else {
@@ -130,23 +167,34 @@ export async function consoleRoute(req, res, url, restart) {
     if (!context) throw new HttpError(404, 'context not found');
     if (!CONSOLE_ACTIONS) throw new HttpError(403, 'console browser actions are disabled');
     try { await (action === 'wake' ? context.wake('console wake') : context.hibernate()); }
-    catch (err) { throw new HttpError(409, err.message); }
+    catch (err) { throw refused(err); }
     send(res, 200, { ok: true, state: context.state });
     return true;
   }
   if ((action === 'start' || action === 'stop') && req.method === 'POST' && !targetId) {
     if (name !== 'main') send(res, 404, { error: 'only the main browser can be started or stopped' });
     else {
-      if (action === 'start') await mainBrowser.ensure();
-      else await mainBrowser.stop();
+      try {
+        if (action === 'start') await mainBrowser.ensure();
+        else await mainBrowser.stop();
+      } catch (err) { throw refused(err); }
       send(res, 200, { ok: true, state: mainBrowser.state });
     }
     return true;
   }
   if (action === 'focus' && req.method === 'POST') {
+    let focused;
     if (name === 'main' && !mainBrowser.running) {
       send(res, 409, { error: `the main browser is ${mainBrowser.state}` });
-    } else if (!(await focus(name, targetId))) {
+      return true;
+    }
+    let decodedTarget;
+    if (targetId !== undefined) {
+      try { decodedTarget = decodeURIComponent(targetId); }
+      catch { throw new HttpError(400, 'malformed tab id'); }
+    }
+    try { focused = await focus(name, decodedTarget); } catch (err) { throw refused(err); }
+    if (!focused) {
       send(res, 404, { error: 'nothing to focus' });
     } else {
       notifyChange(); // the new current tab

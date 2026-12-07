@@ -8,6 +8,13 @@ import { ProtocolIds } from './context-protocol.mjs';
 import { MAX_BUFFERED, sleep } from './util.mjs';
 const debug = debuglog('cdp-context');
 
+// A reply to an event a page session is waiting on, which must not wait for a wake.
+const FETCH_REPLY = /^Fetch\.(continueRequest|continueResponse|fulfillRequest|failRequest|continueWithAuth)$/;
+// A modal dialog the page shows: the client's answer unblocks the page.
+const DIALOG_ANSWER = 'Page.handleJavaScriptDialog';
+const DIALOG_EVENTS = new Set(['Page.javascriptDialogOpening', 'Page.javascriptDialogClosed']);
+const WINDOW_BOUNDS = 'Browser.setWindowBounds:'; // the journal key of one window's bounds
+
 export class ContextSession extends EventEmitter {
   readyState = 1;
   constructor(context, upstream, protocol) {
@@ -21,13 +28,14 @@ export class ContextSession extends EventEmitter {
     this.pending = new Map();
     this.queue = [];
     this.queueBytes = 0;
+
     this.wireId = 0;
     this.mode = 'running';
     this.adopt(upstream);
   }
 
   entry(id, targetId, type, parent) {
-    const s = { id, targetId, type, parent, journal: new ContextJournal(), worlds: new Map(), windows: new Set() };
+    const s = { id, targetId, type, parent, frameId: type === 'page' && targetId ? targetId : undefined, journal: new ContextJournal(), worlds: new Map(), windows: new Set() };
     this.sessions.set(id, s);
     return s;
   }
@@ -56,7 +64,16 @@ export class ContextSession extends EventEmitter {
     this.upstream = upstream;
     upstream.on('message', (data) => { if (this.upstream === upstream) this.receive(JSON.parse(data)); });
     upstream.on('close', () => {
-      if (this.upstream === upstream && this.mode === 'running') this.close();
+      if (this.upstream !== upstream) return;
+      if (this.mode === 'restoring') {
+        for (const [id, p] of this.pending) {
+          if (!p.resolve) continue;
+          this.pending.delete(id);
+          p.reject(new Error('context connection closed during restoration'));
+        }
+        return;
+      }
+      if (this.mode === 'running') this.close();
     });
   }
 
@@ -69,8 +86,8 @@ export class ContextSession extends EventEmitter {
     const cb = typeof options === 'function' ? options : callback;
     const msg = typeof data === 'string' || Buffer.isBuffer(data) ? JSON.parse(data) : data;
     if (this.readyState !== 1) { cb?.(new Error('context connection closed')); return; }
-    // Late interception replies belong to the old process and must never request a wake. Restoration still needs replies for its new requests; id translation rejects previous-generation requests.
-    if (this.mode !== 'running' && /^Fetch\.(continueRequest|continueResponse|fulfillRequest|failRequest|continueWithAuth)$/.test(msg.method)) {
+    // Late interception replies belong to the old process and must never request a wake. Restoration still needs replies for its new requests; id translation rejects previous-generation requests. Restoration needs a dialog answer for the same reason and at once: a page that opens a dialog while it loads holds the readiness probe (Runtime.evaluate) until its client answers, which it only can once the event reached it (receive).
+    if (this.mode !== 'running' && (FETCH_REPLY.test(msg.method) || (this.mode === 'restoring' && msg.method === DIALOG_ANSWER))) {
       if (this.mode === 'restoring') {
         try { this.forward(msg, cb); } catch (err) { this.error(msg, err.message); cb?.(); }
       } else {
@@ -98,6 +115,14 @@ export class ContextSession extends EventEmitter {
   localResult(msg, session) {
     switch (msg.method) {
       case 'Target.detachFromTarget': {
+        // Keep physical and logical sessions in sync during restoration or
+        // hibernation capture when the target session still exists; while
+        // closing an empty browser (or when the session is already gone),
+        // detach locally so cleanup never wakes a just-stopped browser.
+        if (this.sessions.has(msg.params?.sessionId)
+          && (this.mode === 'restoring' || (this.mode === 'quiescing' && this.context.state === 'hibernating'))) {
+          return undefined;
+        }
         const detached = new Set([msg.params?.sessionId]);
         for (const s of this.sessions.values()) if (detached.has(s.parent)) detached.add(s.id);
         for (const id of detached) {
@@ -133,7 +158,7 @@ export class ContextSession extends EventEmitter {
         return undefined;
       case 'Runtime.runIfWaitingForDebugger':
       case 'Page.screencastFrameAck':
-        return this.mode === 'suspended' ? {} : undefined;
+        return this.mode === 'suspended' || (this.mode === 'quiescing' && this.context.state === 'closing') ? {} : undefined;
     }
   }
 
@@ -188,13 +213,17 @@ export class ContextSession extends EventEmitter {
       sessionId: session ? this.ids.id('session', session, 'in') : undefined,
     };
     out.id = ++this.wireId;
+    // the stream is closed for good with this command: its handle with it
+    if (msg.method === 'IO.close') this.ids.forget('stream', out.params?.handle, session);
     this.pending.set(out.id, { msg, session });
     this.upstream.send(out, {}, cb);
   }
 
   // Private restoration commands address the physical connection directly.
   rpc(method, params = {}, sessionId) {
-    if (this.readyState !== 1 || !this.upstream) return Promise.reject(new Error('context connection closed during restoration'));
+    if (this.readyState !== 1 || !this.upstream || (this.upstream.readyState !== undefined && this.upstream.readyState !== 1)) {
+      return Promise.reject(new Error('context connection closed during restoration'));
+    }
     const id = ++this.wireId;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -205,7 +234,13 @@ export class ContextSession extends EventEmitter {
         resolve: (r) => { clearTimeout(timer); resolve(r); },
         reject: (e) => { clearTimeout(timer); reject(e); },
       });
-      this.upstream.send({ id, method, params, sessionId });
+      this.upstream.send({ id, method, params, sessionId }, {}, (err) => {
+        if (!err) return;
+        const p = this.pending.get(id);
+        if (!p) return;
+        this.pending.delete(id);
+        p.reject(err);
+      });
     });
   }
 
@@ -226,7 +261,7 @@ export class ContextSession extends EventEmitter {
         const s = this.sessions.get(session);
         s?.journal.record(msg, result ?? {});
         if (msg.method === 'Runtime.releaseObject') this.ids.releaseObject(msg.params?.objectId, session);
-        if (msg.method === 'Page.getFrameTree' && result?.frameTree) s.frameId = result.frameTree.frame.id;
+        if (s && msg.method === 'Page.getFrameTree' && result?.frameTree) s.frameId = result.frameTree.frame.id;
         if (msg.method === 'Browser.getWindowForTarget' && result?.windowId) {
           s?.windows.add(result.windowId);
           const target = msg.params?.targetId ?? s?.targetId;
@@ -276,12 +311,30 @@ export class ContextSession extends EventEmitter {
     }
     if (this.mode !== 'restoring' && raw.method === 'Runtime.executionContextDestroyed') {
       for (const [key, c] of s?.worlds ?? []) if (c.id === params.executionContextId) s.worlds.delete(key);
-      s?.journal.clearWorld(params.executionContextId);
+      s?.journal.clearWorld(params.executionContextId, params.executionContextUniqueId);
+      this.ids.forget('world', p.executionContextId, parent);
+      if (p.executionContextUniqueId) this.ids.forget('uniqueWorld', p.executionContextUniqueId, parent);
+    }
+    if (raw.method === 'Page.frameNavigated' && s && !params.frame?.parentId && params.frame?.id) {
+      s.frameId = params.frame.id;
     }
     if (params.targetInfo) this.targets.set(params.targetInfo.targetId, params.targetInfo);
     if (this.mode === 'restoring') {
-      if (raw.method.startsWith('Fetch.') || (raw.method.startsWith('Network.')
-        && s?.journal.states.get('Fetch.enable')?.method === 'Fetch.enable')) {
+      if (raw.method === 'Target.detachedFromTarget') {
+        this.sessions.delete(params.sessionId);
+        this.ids.forgetSession(params.sessionId, p.sessionId);
+        // Cancel a matching deferred attach from the same restoration pass.
+        this.deferredEvents = this.deferredEvents.filter((ev) => !(ev.method === 'Target.attachedToTarget' && ev.params?.sessionId === params.sessionId));
+        return;
+      }
+      if (raw.method === 'Target.targetDestroyed') {
+        this.targets.delete(params.targetId);
+        this.ids.forget('target', p.targetId);
+        return;
+      }
+      // A dialog must reach its client even now, or the page (and with it the readiness probe of restore) waits for an answer that never comes.
+      if (raw.method.startsWith('Fetch.') || DIALOG_EVENTS.has(raw.method)
+        || (raw.method.startsWith('Network.') && s?.journal.states.get('Fetch.enable')?.method === 'Fetch.enable')) {
         this.deliver({ ...raw, sessionId: parent || undefined, params });
       }
       if ((raw.method === 'Page.frameAttached' && params.frameId !== s?.frameId)
@@ -293,8 +346,20 @@ export class ContextSession extends EventEmitter {
       }
       return; // physical reattachment is not a new logical Page
     }
-    if (raw.method === 'Target.detachedFromTarget') this.sessions.delete(params.sessionId);
-    if (raw.method === 'Target.targetDestroyed') this.targets.delete(params.targetId);
+    // Ids the protocol will not name again are let go here (context-protocol.mjs).
+    if (raw.method === 'Target.detachedFromTarget') {
+      this.sessions.delete(params.sessionId);
+      this.ids.forgetSession(params.sessionId, p.sessionId);
+    }
+    if (raw.method === 'Target.targetDestroyed') {
+      this.targets.delete(params.targetId);
+      this.ids.forget('target', p.targetId);
+    }
+    // A frame removed is never named again; one swapped out for another
+    // process keeps its id: the document that takes its place names it again
+    // (the new tab page does this to its iframes), and the contexts arriving
+    // for it must reach the client under the frame the client knows.
+    if (raw.method === 'Page.frameDetached' && params.reason === 'remove') this.ids.forget('target', p.frameId); // frames share the target ids
     this.deliver({ ...raw, sessionId: parent || undefined, params });
   }
 
@@ -310,8 +375,10 @@ export class ContextSession extends EventEmitter {
       else this.error(p.msg, `${interruption} while the command was in flight`);
       this.pending.delete(id);
     }
+    const savedTabs = this.context.snapshot?.tabs ? new Set(this.context.snapshot.tabs.map((t) => t.id)) : null;
     for (const [id, s] of this.sessions) {
-      if (s.type === 'browser' || (keepPages && s.type === 'page')) {
+      const keepPage = keepPages && s.type === 'page' && (!savedTabs || savedTabs.has(s.targetId));
+      if (s.type === 'browser' || keepPage) {
         if (s.type === 'page') {
           for (const [key, world] of s.worlds) {
             if (world.auxData?.frameId === s.frameId) continue;
@@ -319,7 +386,7 @@ export class ContextSession extends EventEmitter {
             s.worlds.delete(key);
           }
           for (const [key, state] of s.journal.states) {
-            if (state.method === 'Page.createIsolatedWorld' && state.params.frameId !== s.frameId) s.journal.states.delete(key);
+            if (state.method === 'Page.createIsolatedWorld' && state.params.frameId !== s.frameId) s.journal.forget(key);
           }
         }
         continue;
@@ -346,10 +413,19 @@ export class ContextSession extends EventEmitter {
     for (const s of this.sessions.values()) { s.bound = !s.id; s.physical = undefined; }
     this.adopt(await pipe.connect());
     const saved = [...this.sessions.values()];
+    // Rebind the windows that still exist. One whose page closed before
+    // hibernation is gone for good: it is not restored, and the bounds the
+    // client set on it (the journal) would translate to nothing and fail
+    // every wake from here on.
     for (const [windowId, targetId] of this.windowTargets) {
-      if (!pages.some((p) => p.id === targetId)) continue;
+      if (!pages.some((p) => p.id === targetId)) { this.windowTargets.delete(windowId); continue; }
       const r = await this.rpc('Browser.getWindowForTarget', { targetId: this.physicalTarget(targetId) });
       this.ids.bind('window', r.windowId, windowId);
+    }
+    for (const s of this.sessions.values()) {
+      for (const key of s.journal.states.keys()) {
+        if (key.startsWith(WINDOW_BOUNDS) && !this.ids.known('window', Number(key.slice(WINDOW_BOUNDS.length)))) s.journal.forget(key);
+      }
     }
     // Browser stand-ins first, then discovery / auto-attach. Auto-attached
     // pages are matched to their existing logical sessions in receive().
@@ -381,7 +457,7 @@ export class ContextSession extends EventEmitter {
     // Snapshot-created pages are blank until all their pre-navigation
     // settings and scripts have been reinstalled.
     for (const page of pages) {
-      if (!page.navigate) continue;
+      if (!page.navigate || !page.url || page.url === 'about:blank') continue;
       await pipe.call('Target.activateTarget', { targetId: page.physical });
       const primary = saved.find((s) => s.type === 'page' && s.targetId === page.id);
       const sessionId = primary?.physical ?? (await pipe.call('Target.attachToTarget', { targetId: page.physical, flatten: true })).sessionId;
@@ -395,7 +471,8 @@ export class ContextSession extends EventEmitter {
         const r = await this.rpc('Runtime.evaluate', { expression: '({state:document.readyState,url:location.href})', returnByValue: true }, s.physical);
         const expected = pages.find((p) => p.id === s.targetId);
         const v = r.result?.value;
-        if (v && ['interactive', 'complete'].includes(v.state) && (v.url !== 'about:blank' || expected?.url === 'about:blank')) break;
+        const expectBlank = !expected?.url || expected.url === 'about:blank' || expected.url.startsWith('about:blank');
+        if (v && ['interactive', 'complete'].includes(v.state) && (v.url !== 'about:blank' || expectBlank)) break;
         if (i === 149) throw new Error('restored page did not become ready');
         await sleep(100);
       }
@@ -411,6 +488,9 @@ export class ContextSession extends EventEmitter {
         const r = await this.rpc('Runtime.evaluate', params, s.physical);
         if (!r.result?.objectId) throw new Error('could not rebuild Playwright helper');
         this.ids.bind('object', r.result.objectId, logical, s.id);
+      }
+      if (s.journal.states.get('Runtime.enabled')?.method !== 'Runtime.enable') {
+        await this.rpc('Runtime.disable', {}, s.physical);
       }
       const { frameTree } = await this.rpc('Page.getFrameTree', {}, s.physical);
       const translated = this.ids.translate('Page.getFrameTree', { frameTree }, 'result', 'out', s.id);
@@ -437,7 +517,11 @@ export class ContextSession extends EventEmitter {
   }
 
   async replay(s) {
-    for (const state of s.journal.states.values()) await this.replayOne(s, state);
+    for (const state of s.journal.states.values()) {
+      // Isolated worlds are recreated once post-readiness in restore().
+      if (state.method === 'Page.createIsolatedWorld') continue;
+      await this.replayOne(s, state);
+    }
   }
 
   async replayOne(s, state) {

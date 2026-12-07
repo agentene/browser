@@ -4,9 +4,13 @@
 import { log } from './util.mjs';
 import { closeServers } from './listeners.mjs';
 
+// crash: the caller must not exit cleanly whatever the cleanup achieves
+// (server.mjs, after an uncaught exception).
 export function createShutdown({ servers, sockets, contexts, mainBrowser, exit = (code) => process.exit(code) }) {
   let pending;
-  return (reason) => {
+  let crashed = false;
+  return (reason, { crash = false } = {}) => {
+    crashed ||= crash;
     pending ??= (async () => {
       contexts.close();
       const stopping = contexts.values().map((context) => context.destroy('gateway shutdown'));
@@ -17,7 +21,8 @@ export function createShutdown({ servers, sockets, contexts, mainBrowser, exit =
       for (const result of results) {
         if (result.status === 'rejected') log(`shutdown: ${result.reason?.message || result.reason}`);
       }
-      exit(results.some((result) => result.status === 'rejected') ? 1 : 0);
+      // non-zero when a cleanup failed, or for a caller that must not exit cleanly
+      exit(crashed || results.some((result) => result.status === 'rejected') ? 1 : 0);
     })();
     return pending;
   };

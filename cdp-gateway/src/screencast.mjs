@@ -5,17 +5,26 @@
 // thumbnail width).
 
 import { CdpClient } from './cdp-client.mjs';
+import { log } from './util.mjs';
 
 // How long before a frame may go out the frame for it is asked for (one
 // ack): enough for chromium to repaint and encode it, so the thumbnail is
 // about this fresh rather than an interval old.
 export const ACK_LEAD_MS = 250;
 
+// Page.startScreencast failing is retried with a pause that doubles from
+// RETRY_MS up to RETRY_MAX_MS: a page that cannot be screencast at all
+// (or a tab that closed while it was attached) used to be asked again on
+// every console tick, for good, and silently.
+export const RETRY_MS = 1000;
+export const RETRY_MAX_MS = 30_000;
+
 export class Screencast {
   // interval(): how often a frame may go out at most (re-read on reschedule);
   // onFrame(jpeg): hands one out, false when it was not sent (unchanged);
   // onEnd(): the tab or its connection is gone.
   constructor(pipe, targetId, { interval, onFrame, onEnd }) {
+    this.pipe = pipe;
     this.id = targetId;
     this.interval = interval;
     this.onFrame = onFrame;
@@ -35,15 +44,17 @@ export class Screencast {
     this.castSession = null; // Page.screencastFrame's sessionId, echoed in acks
     this.ackedAt = Date.now(); // the first frames come without one
     this.ackTimer = null;
+    this.fails = 0; // startScreencast failures in a row
+    this.retryTimer = null;
     this.start(pipe);
   }
 
   async start(pipe) {
+    let cdp;
     try {
-      const cdp = await CdpClient.connect(pipe, { targetId: this.id });
+      cdp = await CdpClient.connect(pipe, { targetId: this.id });
       if (this.closed) return cdp.close();
       this.cdp = cdp;
-      cdp.ws.once('close', () => this.onEnd()); // the next tick retries
       cdp.on('Page.screencastFrame', ({ data, sessionId }) => {
         this.castSession = sessionId;
         this.unacked++;
@@ -52,9 +63,26 @@ export class Screencast {
         this.scheduleAck();
       });
       await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 60, maxWidth: 640, maxHeight: 400 });
-    } catch {
-      // the tab closed in between; the next tick retries if it is still current
-      this.onEnd();
+      if (this.closed) return;
+      // from here on its connection's end is the tab's: the next tick retries
+      cdp.ws.once('close', () => this.onEnd());
+      if (cdp.ws.readyState === 3) this.onEnd();
+      this.fails = 0;
+    } catch (err) {
+      cdp?.close();
+      if (this.closed) return;
+      if (pipe.closed) {
+        this.onEnd();
+        return;
+      }
+      // The tab may have closed in between, or cannot be screencast at all
+      // (the next tick drops the former). This object stays where it is and
+      // asks again later itself, backing off; one line says why.
+      if (!this.fails++) log(`screencast of ${this.id}: ${err.message}; retrying with backoff`);
+      this.retryTimer ??= setTimeout(() => {
+        this.retryTimer = null;
+        if (!this.closed) this.start(pipe);
+      }, Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** (this.fails - 1)));
     }
   }
 
@@ -107,6 +135,7 @@ export class Screencast {
     this.closed = true;
     clearTimeout(this.timer);
     clearTimeout(this.ackTimer);
+    clearTimeout(this.retryTimer);
     this.cdp?.close();
   }
 }

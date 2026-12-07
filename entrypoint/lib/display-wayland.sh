@@ -50,7 +50,10 @@ wayland_write_config() {
         labwc_mouse+="<mousebind button=\"${button}\" action=\"Press\"><action name=\"Focus\"/><action name=\"Raise\"/></mousebind>"
     done
     labwc_mouse+='</context></mouse>'
-    mkdir -p /tmp/labwc
+    # Recreate afresh so a run-user symlink left across `docker restart`
+    # cannot redirect root's writes of the rc-*.xml variants or cursor theme.
+    rm -rf /tmp/labwc
+    mkdir -p /tmp/labwc || die "cannot create /tmp/labwc"
     for raise in true false; do
         focus="" rule=""
         if [ "${raise}" = "false" ]; then
@@ -117,7 +120,8 @@ wayland_start_labwc() {
     start_service /tmp/labwc.log \
         env "${labwc_env[@]}" "${DROP[@]}" labwc -C /tmp/labwc \
         -s "${ENTRYPOINT_HELPERS}/labwc-report-display.sh"
-    wait_until 100 0.2 test -s /tmp/labwc-display \
+    printf '%s\n' "${SERVICE_PID}" >/tmp/labwc/pid || die "cannot record labwc pid"
+    wait_service_until "${SERVICE_PID}" 100 0.2 test -s /tmp/labwc-display \
         || die "labwc did not come up within 20s; see /tmp/labwc.log"
     WAYLAND_DISPLAY="$(cat /tmp/labwc-display)"
     export WAYLAND_DISPLAY

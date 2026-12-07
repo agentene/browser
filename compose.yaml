@@ -1,5 +1,9 @@
 # docker compose configuration for agentene/browser
 #
+# Requires Docker Compose v2.24 or newer: compose.host.yaml drops keys
+# inherited from this file and earlier overlays with the `!reset` tag, which
+# older versions cannot parse.
+#
 #   build & start:   docker compose up -d --build
 #   logs:            docker compose logs -f
 #   stop:            docker compose down
@@ -43,6 +47,18 @@ services:
         # Selkies upstream release; its wheels (and the pixelflux/pcmflux
         # dependency wheels) are fetched from the GitHub releases
         SELKIES_VERSION: "${SELKIES_VERSION:-2.2.1}"
+        # The Dockerfile verifies the release wheels by sha256 (its *_SHA256
+        # build args), so another SELKIES_VERSION builds only together with the
+        # matching wheel hash. They are not forwarded from .env, so pass them on
+        # the command line:
+        #   docker compose build --build-arg SELKIES_VERSION=<version> \
+        #     --build-arg SELKIES_WHEEL_SHA256=<sha256>
+        # (a SELKIES_VERSION in .env alone stops the build on that check)
+      # TZ is not a build arg on purpose. It is a runtime setting: a TZ in
+      # .env reaches the container through env_file below and overrides the
+      # image's TZ without a rebuild (the Dockerfile's build arg only bakes
+      # that default; forwarding it here would rebuild the image whenever
+      # .env's TZ changes).
     image: agentene/browser:latest
     container_name: agentene-browser
     hostname: agentene-browser
@@ -81,13 +97,9 @@ services:
       # Set either to "false" to skip that group of services
       ENABLE_SELKIES: "${ENABLE_SELKIES:-true}"
       ENABLE_CDP: "${ENABLE_CDP:-true}"
-      # Built-in login: the web UI and the CDP console (/console/) need a
-      # session — the first visit sets up the administrator login or skips
-      # it — and the CDP API needs the API key once one is set
-      # (Authorization: Bearer <key> or X-API-Key: <key>). Login, the skip
-      # choice and the key are changed in the console settings and kept in
-      # settings/auth.json under BROWSER_DATA_HOST_DIR (delete it to start
-      # over). false = no login, no API key (both open, as before).
+      # Require login for the desktop and console. The first visit sets up
+      # the administrator account. With false both web pages open directly.
+      # The CDP port requires its API key whenever one is set in auth.json.
       ENABLE_AUTH: "${ENABLE_AUTH:-true}"
       # The code the setup form asks for, so that reaching the page first is
       # not enough to claim the browser. Empty = a random one on every start,
@@ -102,8 +114,8 @@ services:
       LISTEN_ADDR: "0.0.0.0"
       # Host names the web UI and the CDP port answer to (comma-separated; a
       # leading dot = subdomains too), besides IP addresses and localhost;
-      # others get 421. Guards an open web UI / console (login skipped or
-      # ENABLE_AUTH=false) against DNS rebinding. Empty = any host name.
+      # others get 421. Guards an open web UI / console (ENABLE_AUTH=false)
+      # against DNS rebinding. Empty = any host name.
       ALLOWED_HOSTS: "${ALLOWED_HOSTS:-}"
       # true = also serve HTTPS. The HTTPS overlay publishes it in bridge
       # mode and mounts ./tls for certificates.
@@ -207,9 +219,13 @@ services:
       # Probe the console and every enabled public service without starting
       # Chromium. A protected endpoint's 401 counts as ready. Container-side
       # listen ports are independent of Docker's host-side published ports.
+      # The script makes up to six probes of 2 s each (curl --max-time 2,
+      # public listeners plus their internal unix sockets), so it can take
+      # over 12 s when answers are slow to time out: the timeout stays above
+      # that or the probe is killed before it can fail.
       test: ["CMD", "/usr/local/lib/docker-entrypoint/helpers/healthcheck.sh"]
       interval: 30s
-      timeout: 5s
+      timeout: 15s
       retries: 3
       start_period: 20s
 

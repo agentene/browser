@@ -7,14 +7,12 @@
 //     "session": "<secret>",        // signs the sessions; replaced on every
 //                                   // login change (= everyone signed out)
 //     "web": { "login": true, "username": "admin", "password": "scrypt$…" }
-//          | { "login": false },    // "skip login": the web UI stays open
 //     "cdp": { "apiKey": "sha256$…" }   // absent = no API key
 //   }
 //
-// No "web" entry = not set up yet: every web page shows the setup form.
-// Deleting the file resets everything (picked up within a second, no
-// restart). A file that exists but cannot be read or parsed locks the web
-// UI and the CDP endpoint (fail closed) until it is fixed or deleted.
+// Missing credentials (including legacy { "login": false }) need setup
+// when ENABLE_AUTH=true. Deleting the file resets both credentials and key.
+// An unreadable file prevents session and API key authorization.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -31,33 +29,52 @@ export const SESSION_RENEW_AFTER_MS = 24 * 3600 * 1000;
 const RELOAD_EVERY_MS = 1000;
 
 export class InputError extends Error {
-  constructor(message, status = 400) {
+  constructor(message, status = 400, code = '') {
     super(message);
     this.status = status;
+    this.code = code; // a stable name the UIs translate by (ui.js: errorText)
   }
 }
 
-// What a user name / password / API key may be; each returns the error
-// message, or '' when the value is fine.
-export function usernameProblem(v) {
-  if (typeof v !== 'string' || !v) return 'the user name is empty';
-  if (v.length > 64) return 'the user name is longer than 64 characters';
-  if (/[\s:]/.test(v) || /[\u0000-\u001f\u007f]/.test(v)) return 'the user name may not contain spaces, colons or control characters';
+// What a user name / password / API key may be. The validators below return
+// the code of the problem, or '' when the value is fine; PROBLEMS is the
+// message that goes with a code. The UIs translate by the code and fall
+// back to the message.
+export const PROBLEMS = {
+  usernameEmpty: 'the user name is empty',
+  usernameCharacters: 'the user name may not contain spaces, colons or control characters',
+  usernameTooLong: 'the user name is longer than 32 characters',
+  passwordLength: 'the password must be 4 to 32 characters long',
+  apiKeyString: 'the API key must be a string',
+  apiKeyTooShort: 'the API key needs at least 8 characters',
+  apiKeyTooLong: 'the API key is longer than 512 characters',
+  apiKeyCharacters: 'the API key may only contain visible ASCII characters (no spaces)',
+};
+
+const problem = (code) => new InputError(PROBLEMS[code], 400, code);
+
+function usernameFormatProblem(v) {
+  if (typeof v !== 'string' || !v) return 'usernameEmpty';
+  if (/[\s:]/.test(v) || /[\u0000-\u001f\u007f]/.test(v)) return 'usernameCharacters';
   return '';
+}
+
+export function usernameProblem(v) {
+  const code = usernameFormatProblem(v);
+  return code || (Array.from(v).length > 32 ? 'usernameTooLong' : '');
 }
 
 export function passwordProblem(v) {
-  if (typeof v !== 'string' || v.length < 8) return 'the password needs at least 8 characters';
-  if (v.length > 1024) return 'the password is longer than 1024 characters';
-  return '';
+  const length = typeof v === 'string' ? Array.from(v).length : 0;
+  return length < 4 || length > 32 ? 'passwordLength' : '';
 }
 
 export function apiKeyProblem(v) {
-  if (typeof v !== 'string') return 'the API key must be a string';
+  if (typeof v !== 'string') return 'apiKeyString';
   if (v === '') return '';
-  if (v.length < 8) return 'the API key needs at least 8 characters';
-  if (v.length > 512) return 'the API key is longer than 512 characters';
-  if (!/^[\x21-\x7e]+$/.test(v)) return 'the API key may only contain visible ASCII characters (no spaces)';
+  if (v.length < 8) return 'apiKeyTooShort';
+  if (v.length > 512) return 'apiKeyTooLong';
+  if (!/^[\x21-\x7e]+$/.test(v)) return 'apiKeyCharacters';
   return '';
 }
 
@@ -94,7 +111,6 @@ export class AuthStore {
     try {
       const data = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       if (!isObject(data)) throw new Error('not a JSON object');
-      if (data.web !== undefined && !this.validWeb(data.web)) throw new Error('"web" is not a valid login entry');
       this.data = data;
       this.broken = '';
     } catch (err) {
@@ -103,32 +119,62 @@ export class AuthStore {
   }
 
   fail(message) {
-    if (this.broken !== message) this.log(`${message} -> web UI and CDP endpoint locked until it is fixed or deleted`);
+    if (this.broken !== message) this.log(`${message} -> login and CDP API key checks locked until it is fixed or deleted`);
     this.broken = message;
     this.data = {};
   }
 
-  validWeb(web) {
-    if (!isObject(web) || typeof web.login !== 'boolean') return false;
-    return !web.login || (!usernameProblem(web.username) && typeof web.password === 'string');
-  }
-
-  // Picks up a file edited or deleted by hand, at most once a second.
+  // Picks up manual edits at most once a second. Report when the cookies
+  // used by live connections have lost their signing key, name or user.
   refresh(now = Date.now()) {
-    if (now - this.checked < RELOAD_EVERY_MS) return;
+    if (now - this.checked < RELOAD_EVERY_MS) return false;
     this.checked = now;
+    const { session, instance } = this.data;
+    const username = this.username;
     this.load();
+    return session !== this.data.session || instance !== this.data.instance || username !== this.username;
   }
 
+  // Written to last, like the console's settings file (cdp-gateway/src/
+  // settings-file.mjs): the new content goes to a temporary file, which is
+  // flushed to the disk before it replaces the credentials file by rename,
+  // and the rename is flushed too. A crash or a power loss in between
+  // leaves the old file or the new one, never a half-written one. The
+  // file is 0600 whatever mode a leftover temporary file still had.
   save(next) {
     const data = { version: 1, ...next };
     data.instance ??= randomToken(6).replace(/[^A-Za-z0-9]/g, 'x');
     data.session ??= randomToken();
-    fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    const tmp = path.join(path.dirname(this.file), `.${path.basename(this.file)}.tmp`);
-    fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-    fs.chmodSync(tmp, 0o600);
-    fs.renameSync(tmp, this.file);
+    const dir = path.dirname(this.file);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = path.join(dir, `.${path.basename(this.file)}.tmp`);
+    let fd;
+    try {
+      fd = fs.openSync(tmp, 'w', 0o600);
+      fs.chmodSync(tmp, 0o600); // before the content: a leftover keeps its mode
+      fs.writeFileSync(fd, `${JSON.stringify(data, null, 2)}\n`);
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = undefined;
+      fs.renameSync(tmp, this.file);
+    } finally {
+      if (fd !== undefined) {
+        try { fs.closeSync(fd); } catch { /* nothing left to close */ }
+      }
+      try { fs.unlinkSync(tmp); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+    }
+    // The rename itself has to reach the disk too, or a crash could bring
+    // the old file back. The new file is in place by now: a filesystem that
+    // will not flush its directory is reported, not held against the save.
+    let dirFd;
+    try {
+      dirFd = fs.openSync(dir, 'r');
+      fs.fsyncSync(dirFd);
+    } catch (err) {
+      this.log(`${this.file}: its directory could not be flushed to the disk (${err.message})`);
+    } finally {
+      if (dirFd !== undefined) fs.closeSync(dirFd);
+    }
     this.data = data;
     this.broken = '';
     const stat = fs.statSync(this.file);
@@ -137,17 +183,21 @@ export class AuthStore {
 
   // --- what it says ------------------------------------------------------------
 
-  get setUp() { return !this.broken && isObject(this.data.web); }
-  get loginOn() { return this.setUp && this.data.web.login === true; }
-  get username() { return this.loginOn ? this.data.web.username : null; }
-  get apiKeySet() { return !this.broken && typeof this.data.cdp?.apiKey === 'string'; }
+  get hasLogin() {
+    const web = this.data.web;
+    // The current length policy applies when saving credentials. An older,
+    // longer user name must still require its original password.
+    return !usernameFormatProblem(web?.username) && typeof web.password === 'string' && web.password.length > 0;
+  }
+  get username() { return this.hasLogin ? this.data.web.username : null; }
+  get apiKeySet() { return !this.broken && this.data.cdp?.apiKey !== undefined; }
   // per container, so two containers on one host (cookies ignore the port)
   // keep their sessions apart
   get cookieName() { return `agentene_session_${this.data.instance || 'new'}`; }
 
-  // A session token's {u: user, exp}, or null.
+  // A session token's {u: user, exp, sid}, or null.
   session(token, now = Date.now()) {
-    if (!this.loginOn) return null;
+    if (!this.hasLogin) return null;
     const s = readSession(this.data.session, token, now);
     return s?.u === this.data.web.username ? s : null;
   }
@@ -162,15 +212,16 @@ export class AuthStore {
     return session.exp - SESSION_TTL_MS + SESSION_RENEW_AFTER_MS - now;
   }
 
-  newSession() {
-    return signSession(this.data.session, this.data.web.username, SESSION_TTL_MS);
+  newSession(sid) {
+    return signSession(this.data.session, this.data.web.username, SESSION_TTL_MS, Date.now(), sid);
   }
 
   async checkLogin(username, password) {
-    if (!this.loginOn) return false;
+    if (!this.hasLogin) return false;
     // always hash, so a wrong user name takes as long as a wrong password
-    const ok = await verifyPassword(String(password ?? ''), this.data.web.password);
-    return ok && username === this.data.web.username;
+    const web = this.data.web;
+    const ok = await verifyPassword(String(password ?? ''), web.password);
+    return ok && this.data.web === web && username === web.username;
   }
 
   // Whether a CDP request may pass: no key set, or the right one.
@@ -182,35 +233,32 @@ export class AuthStore {
 
   // --- changes -----------------------------------------------------------------
 
-  // First start: an admin login, or { skip: true } for none.
-  async setup(body) {
+  async setup({ username, password }) {
     if (this.broken) throw new InputError(this.broken, 409);
-    if (this.setUp) throw new InputError('already set up', 409);
-    if (body?.skip === true) {
-      this.save({ ...this.data, web: { login: false } });
-      this.log('set up without a login (skipped)');
-      return;
-    }
-    await this.setLogin(body?.username, body?.password);
+    if (this.hasLogin) throw new InputError('already set up', 409, 'alreadySetUp');
+    await this.setLogin(username, password);
   }
 
-  // A new user name + password (also turns the login on), with a new session
-  // secret: every other session ends.
-  async setLogin(username, password) {
-    const problem = usernameProblem(username) || passwordProblem(password);
-    if (problem) throw new InputError(problem);
-    this.save({ ...this.data, session: randomToken(), web: { login: true, username, password: await hashPassword(password) } });
+  // Rotate the session secret with the credentials. While scrypt runs,
+  // another request may finish setup, log out the caller, or update the
+  // independent CDP key.
+  async setLogin(username, password, canCommit) {
+    const code = usernameProblem(username) || passwordProblem(password);
+    if (code) throw problem(code);
+    const previous = this.data.web;
+    const hash = await hashPassword(password);
+    if (canCommit && !canCommit()) throw new InputError('sign in first', 401, 'signInFirst');
+    if (this.broken || this.data.web !== previous) throw new InputError('login configuration changed, reload the page', 409, 'loginChanged');
+    this.save({ ...this.data, session: randomToken(), web: { login: true, username, password: hash } });
     this.log(`login set for user "${username}"`);
   }
 
-  disableLogin() {
-    this.save({ ...this.data, session: randomToken(), web: { login: false } });
-    this.log('login turned off: the web UI is open');
-  }
-
+  // '' (no key) removes a configured key: the caller decides whether the
+  // request said so on purpose (server.mjs: PUT api/apikey).
   setApiKey(key) {
-    const problem = apiKeyProblem(key);
-    if (problem) throw new InputError(problem);
+    if (this.broken) throw new InputError(this.broken, 409);
+    const code = apiKeyProblem(key);
+    if (code) throw problem(code);
     const { cdp, ...rest } = this.data;
     this.save(key ? { ...rest, cdp: { apiKey: hashApiKey(key) } } : rest);
     this.log(key ? 'CDP API key set' : 'CDP API key removed: the CDP endpoint is open');

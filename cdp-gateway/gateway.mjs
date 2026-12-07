@@ -44,12 +44,14 @@
 // nginx maps that public prefix to the internal /console/ routes below.
 //
 // The modules, in src/:
-//   server.mjs          startup, dedicated CDP and console HTTP servers
-//   listeners.mjs       bind both Unix sockets, roll back failures, close connections
+//   server.mjs          startup, dedicated CDP, console and desktop listeners
+//   listeners.mjs       bind Unix sockets, roll back failures, close connections
 //   shutdown.mjs        orderly exit for signals and console container restart
 //   http.mjs            HTTP dispatch -> routes-json.mjs (/json/*),
 //                       routes-console.mjs (/console/*), respond.mjs
 //   upgrade.mjs         WebSocket dispatch -> mux.mjs, relay.mjs, console-live.mjs
+//   desktop-stream.mjs  relay protected desktop WebSockets to stock Selkies
+//   web-session.mjs     register a live web connection with the auth service
 //   language.mjs        per-request/connection Accept-Language for Auto
 //   cdp-origin.mjs      who may use the CDP API from a web page (CDP_ALLOW_ORIGINS)
 //   mux.mjs             per-connection CDP multiplexer (main <-> context routing)
@@ -71,7 +73,10 @@
 //   browsers.mjs        main + contexts by name (pipe, pid, target owner)
 //   screen.mjs          the desktop back to SCREEN_GEOMETRY before a context window opens unwatched
 //   desktop.mjs         the foreground browser on the desktop, bringing a window to the front
-//   settings.mjs        the console's persisted settings (/browser/settings)
+//   settings.mjs        the console's persisted settings (/browser/settings): changes, conflicts, apply results
+//   settings-schema.mjs what a settings file may hold: fields, defaults, migration (shared with the startup read)
+//   settings-file.mjs   settings.json read and written to last; an unreadable file is kept aside
+//   settings-startup.mjs the entrypoint's read-only startup read of the settings (settings.sh)
 //   console-live.mjs    the console's live state over /console/ws
 //   input-overlay.mjs   the clients' input for the Selkies page's overlay (/console/overlay)
 //   screencast.mjs      console thumbnails
@@ -79,6 +84,7 @@
 //   changes.mjs         change notifications for the console
 //   cdp-client.mjs      minimal CDP client for the gateway's own commands
 //   targets.mjs         a browser's targets: /json/* entries, the console's tabs
+//   version.mjs         Browser.getVersion while the main browser is not running
 //   config.mjs          environment and constants
 //   util.mjs            log and small helpers
 

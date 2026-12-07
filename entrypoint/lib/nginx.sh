@@ -3,9 +3,9 @@
 #
 # One nginx instance serves the web HTTP/HTTPS listeners and the public CDP
 # port. CONSOLE_SUBPATH goes to CONSOLE_SOCKET; the desktop under
-# BROWSER_SUBPATH goes to SELKIES_SOCKET when enabled. The CDP listener
-# goes only to CDP_GATEWAY_SOCKET. The gateway shares browser state between
-# its two Unix listeners; neither exposes an internal TCP port.
+# BROWSER_SUBPATH goes to SELKIES_SOCKET, via DESKTOP_WS_SOCKET for protected
+# desktop upgrades. The CDP listener goes only to CDP_GATEWAY_SOCKET. The
+# gateway shares browser state between its CDP and console Unix listeners.
 # Web pages and console operations use the login session (check/web), while
 # CDP uses the API key (check/cdp). Account endpoints are under the console
 # prefix's /__auth/ on the web listeners.
@@ -15,12 +15,13 @@
 #
 # nginx_start generates the config and checks it with `nginx -t`.
 
-# Listener plan + PORT_FORWARDS validation, run right after config_load: a
-# port clash or a malformed forward stops the container before any service
-# starts.
+# Listener plan + PORT_FORWARDS / ALLOWED_HOSTS validation, run right after
+# config_load: a port clash or a malformed forward/host stops the container
+# before any service starts.
 nginx_prepare() {
     nginx_plan_ports
     nginx_parse_port_forwards
+    nginx_parse_allowed_hosts
     nginx_check_port_collisions
 }
 
@@ -71,7 +72,9 @@ nginx_plan_ports() {
 #     front door failing `nginx -t`;
 #   * HTTP reverse proxy, not a raw TCP pipe; an https:// upstream would need
 #     proxy_ssl on (not exposed as a knob — none of our peers speak TLS).
-# Sets FORWARD_LISTEN_PORTS / FORWARD_TARGETS and the FORWARD_SERVERS blocks.
+# Each target is validated as a whole (nginx_forward_target_ok) before it
+# goes into the config. Sets FORWARD_LISTEN_PORTS / FORWARD_TARGETS and the
+# FORWARD_SERVERS blocks.
 nginx_parse_port_forwards() {
     FORWARD_SERVERS=""
     FORWARD_LISTEN_PORTS=()
@@ -82,7 +85,7 @@ nginx_parse_port_forwards() {
     # (/etc/resolv.conf) — docker's embedded 127.0.0.11 on user-defined
     # networks, the host's resolver with network_mode: host or the default
     # bridge.
-    local resolver spec fwd_listen fwd_target
+    local resolver specs=() spec fwd_listen fwd_target
     resolver="$(awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf 2>/dev/null)"
     case "${resolver}" in
         '') resolver="127.0.0.11" ;;
@@ -90,7 +93,11 @@ nginx_parse_port_forwards() {
         *:*) resolver="[${resolver}]" ;;
     esac
 
-    for spec in $(printf '%s\n' "${PORT_FORWARDS}" | tr ',' ' '); do
+    # Comma- or whitespace-separated (runs and empty entries collapse, as
+    # before), but read into an array: a `for x in $(...)` split would also
+    # pathname-expand its words — a lone * listed the entries of /.
+    IFS=' ' read -r -a specs <<<"${PORT_FORWARDS//[$' \t\n,']/ }"
+    for spec in "${specs[@]}"; do
         [ -n "${spec}" ] || continue
         case "${spec}" in
             *=*) : ;;
@@ -98,18 +105,50 @@ nginx_parse_port_forwards() {
         esac
         fwd_listen="${spec%%=*}"
         fwd_target="${spec#*=}"
+        # A plain port number: leading zeros would read as another port to
+        # nginx than to the collision check below.
         case "${fwd_listen}" in
-            ''|*[!0-9]*) die "PORT_FORWARDS listen port '${fwd_listen}' is not a number (entry '${spec}')" ;;
+            ''|0[0-9]*|*[!0-9]*) die "PORT_FORWARDS listen port '${fwd_listen}' is not a port number (entry '${spec}')" ;;
         esac
-        case "${fwd_target}" in
-            *:*) : ;;
-            *) die "PORT_FORWARDS target '${fwd_target}' must be HOST:PORT (entry '${spec}')" ;;
-        esac
+        { [ "${fwd_listen}" -ge 1 ] && [ "${fwd_listen}" -le 65535 ]; } \
+            || die "PORT_FORWARDS listen port '${fwd_listen}' is outside 1-65535 (entry '${spec}')"
+        nginx_forward_target_ok "${fwd_target}" \
+            || die "PORT_FORWARDS target '${fwd_target}' must be HOST:PORT: a host name, IPv4 or [IPv6] address, then a port 1-65535 (entry '${spec}')"
         FORWARD_LISTEN_PORTS+=("${fwd_listen}")
         FORWARD_TARGETS+=("${fwd_target}")
         FORWARD_SERVERS="${FORWARD_SERVERS}
 $(nginx_forward_server "${fwd_listen}" "${fwd_target}" "${resolver}")"
     done
+}
+
+# nginx_forward_target_ok <target>: whether a PORT_FORWARDS target is
+# HOST:PORT and nothing else. It goes verbatim into the generated config
+# (`set $fwd_upstream <target>;`), so it is matched as a whole: testing only
+# for a colon let `peer:80;}` inject nginx syntax, which failed no earlier
+# than `nginx -t` — after every service was already up.
+#   HOST  a DNS host name (letters, digits, hyphens and the underscores of
+#         docker service and container names; a label 1-63 characters),
+#         an IPv4 address or an IPv6 address in brackets (common.sh)
+#   PORT  1-65535
+nginx_forward_target_ok() {
+    local label='[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?' name_re
+    local target="$1" host port
+    case "${target}" in
+        *:*) : ;;
+        *) return 1 ;;
+    esac
+    host="${target%:*}"
+    port="${target##*:}"
+    [[ "${port}" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
+    [ "${port}" -le 65535 ] || return 1
+    case "${host}" in
+        \[*\])
+            ipv6_literal_ok "${host:1:${#host}-2}" ;;
+        *)
+            name_re="^${label}(\.${label})*\$"
+            [[ "${host}" =~ ${name_re} ]] || return 1
+            [ "${#host}" -le 253 ] ;;
+    esac
 }
 
 # Two listeners on one port would make nginx fail at bind time with a
@@ -128,26 +167,88 @@ nginx_check_port_collisions() {
 
 # --- config rendering -----------------------------------------------------------
 
+# ALLOWED_HOSTS validation & normalization (called from nginx_prepare so bad
+# syntax fails fast before any service starts). Populates ALLOWED_HOST_ENTRIES,
+# ALLOWED_HOST_GUARD, and ALLOWED_HOST_HAS_DOT_LOCALHOST.
+nginx_parse_allowed_hosts() {
+    ALLOWED_HOST_ENTRIES=()
+    ALLOWED_HOST_GUARD=false
+    ALLOWED_HOST_HAS_DOT_LOCALHOST=false
+    [ -n "${ALLOWED_HOSTS}" ] || return 0
+
+    local label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?' host_re
+    host_re="^(\*\.|\.)?${label}(\.${label})*\$"
+    local raw=() parsed=() dotted=() entry lower seen existing domain
+    IFS=' ' read -r -a raw <<<"${ALLOWED_HOSTS//[$' \t\n,']/ }"
+    for entry in "${raw[@]}"; do
+        [ -n "${entry}" ] || continue
+        if [ "${entry}" = "*" ]; then
+            ALLOWED_HOST_ENTRIES=()
+            ALLOWED_HOST_GUARD=false
+            ALLOWED_HOST_HAS_DOT_LOCALHOST=false
+            return 0
+        fi
+        lower="$(printf '%s' "${entry}" | tr '[:upper:]' '[:lower:]')"
+        if [ "${lower}" = "default" ] || ! [[ "${lower}" =~ ${host_re} ]]; then
+            die "ALLOWED_HOSTS entry '${entry}' is not a valid host name or leading wildcard (*.example.com / .example.com)"
+        fi
+        ALLOWED_HOST_GUARD=true
+        # localhost is always allowed by the map; skip exact duplicates
+        [ "${lower}" = "localhost" ] && continue
+        [ "${lower}" = ".localhost" ] && ALLOWED_HOST_HAS_DOT_LOCALHOST=true
+        seen=false
+        for existing in "${parsed[@]}"; do
+            [ "${existing}" = "${lower}" ] && { seen=true; break; }
+        done
+        [ "${seen}" = "true" ] && continue
+        parsed+=("${lower}")
+        case "${lower}" in
+            .*) dotted+=("${lower#.}") ;;
+        esac
+    done
+    # In nginx `map ... hostnames`, `.example.com` covers both `example.com`
+    # and `*.example.com` and conflicts with them if both appear. Drop any
+    # entry already covered by a `.domain` entry.
+    for entry in "${parsed[@]}"; do
+        local covered=false
+        for domain in "${dotted[@]}"; do
+            if [ "${entry}" = "${domain}" ] || [ "${entry}" = "*.${domain}" ]; then
+                covered=true
+                break
+            fi
+        done
+        [ "${covered}" = "true" ] && continue
+        ALLOWED_HOST_ENTRIES+=("${entry}")
+    done
+}
+
 # ALLOWED_HOSTS: $agentene_host_allowed is 1 for a listed host name (a
 # leading dot or *. = its subdomains too), an IP address or localhost.
 # Nothing when the list is empty (or *): every Host is answered.
 nginx_host_map() {
-    local entry entries=""
-    for entry in $(printf '%s\n' "${ALLOWED_HOSTS}" | tr ',' ' '); do
-        [ "${entry}" = "*" ] && return 0
+    # Support callers (tests) that invoke nginx_host_map without nginx_prepare.
+    if [ -n "${ALLOWED_HOSTS}" ] && [ "${ALLOWED_HOST_GUARD:-unset}" = "unset" ]; then
+        nginx_parse_allowed_hosts
+    fi
+    [ "${ALLOWED_HOST_GUARD:-false}" = "true" ] || return 0
+    local entry entries="" localhost_line="        localhost 1;"
+    [ "${ALLOWED_HOST_HAS_DOT_LOCALHOST:-false}" = "true" ] && localhost_line=""
+    for entry in "${ALLOWED_HOST_ENTRIES[@]}"; do
         entries="${entries}
-        $(printf '%s' "${entry}" | tr '[:upper:]' '[:lower:]') 1;"
+        ${entry} 1;"
     done
-    [ -n "${entries}" ] || return 0
     cat <<EOF
 
     # ALLOWED_HOSTS (DNS rebinding: a site pointing its own name here)
     map \$host \$agentene_host_allowed {
         hostnames;
         default 0;
-        localhost 1;
-        ~^[0-9.]+\$ 1;
-        ~^\[?[0-9a-f:.]+\]?\$ 1;${entries}
+${localhost_line:+${localhost_line}
+}        ~^[0-9.]+\$ 1;
+        # IPv6, colon required (nginx hands the host over in lower case):
+        # without the colon every all-hex name — cafe.de — passed as an
+        # address, though it is a name a DNS rebinder can be pointed at.
+        ~*^\[?[0-9a-f]*:[0-9a-f:.]+\]?\$ 1;${entries}
     }
 EOF
 }
@@ -163,13 +264,22 @@ EOF
 }
 
 nginx_write_config() {
+    # Recreate afresh so a run-user symlink left across `docker restart`
+    # cannot redirect root's write of nginx.conf. Keep /tmp/nginx itself
+    # root-owned and hand only the worker temp subdirectories to the worker
+    # user (RUN_USER, or nobody in RUN_USER=0 mode).
+    rm -rf /tmp/nginx
     mkdir -p /tmp/nginx/client_body /tmp/nginx/proxy /tmp/nginx/fastcgi \
-             /tmp/nginx/uwsgi /tmp/nginx/scgi
-    # Workers buffer large request bodies through these temp dirs as their own
-    # uid — hand them over when privileges are dropped (nobody, the compiled
-    # default, cannot write into root-owned 0755 dirs either, but RUN_USER
-    # should not inherit that wart).
-    give_to_run_user -R /tmp/nginx
+             /tmp/nginx/uwsgi /tmp/nginx/scgi \
+        || die "cannot create /tmp/nginx"
+    if [ -n "${RUN_UID}" ]; then
+        give_to_run_user /tmp/nginx/client_body /tmp/nginx/proxy /tmp/nginx/fastcgi \
+                         /tmp/nginx/uwsgi /tmp/nginx/scgi \
+            || die "cannot own /tmp/nginx temp dirs"
+    else
+        chown nobody /tmp/nginx/client_body /tmp/nginx/proxy /tmp/nginx/fastcgi \
+                     /tmp/nginx/uwsgi /tmp/nginx/scgi 2>/dev/null || true
+    fi
 
     # nginx workers as the RUN_USER (the `user` directive takes a NAME, which
     # is why numeric ids get a synthesized passwd entry in privileges.sh);
@@ -218,6 +328,12 @@ http {
         default upgrade;
         ''      close;
     }
+    # Desktop HTTP goes directly to Selkies. With web login enabled its
+    # WebSockets go through the gateway so a revoked session can be closed.
+    map \$http_upgrade \$agentene_desktop_upstream {
+        ''      unix:${SELKIES_SOCKET};
+        default unix:${DESKTOP_WS_SOCKET:-${SELKIES_SOCKET}};
+    }
 ${host_map}
 
     # proxy defaults inherited by every server block below
@@ -249,7 +365,7 @@ nginx_web_servers() {
     if [ "${ENABLE_SELKIES}" = "true" ]; then
         locations="${locations}
         location ${BROWSER_SUBPATH}/ {
-            proxy_pass http://unix:${SELKIES_SOCKET};
+            proxy_pass http://\$agentene_desktop_upstream;
         }
 $(nginx_web_entry_locations)"
         if [ -n "${BROWSER_SUBPATH}" ]; then
@@ -272,12 +388,15 @@ $(nginx_web_entry_locations)"
             return 404;
         }"
     fi
+    if auth_service_needed; then
+        locations="${locations}
+$(nginx_auth_ui_locations)"
+    fi
     if [ "${ENABLE_AUTH}" = "true" ]; then
         locations="        # built-in login: a session for everything but the auth pages
         auth_request /.agentene-auth/web;
         error_page 401 = @agentene_login;
 ${locations}
-$(nginx_auth_ui_locations)
 $(nginx_auth_check_location web)"
     fi
     cat <<EOF
@@ -321,8 +440,8 @@ EOF
 # Common authentication bootstrap for both entry pages. Load it before the
 # page's own scripts (dashboard.html contains an inline script).
 nginx_auth_script() {
-    [ "${ENABLE_AUTH}" = "true" ] || return 0
-    printf '<script src="%s/client.js"></script>' "${AUTH_SUBPATH}"
+    auth_service_needed || return 0
+    printf '<script src="%s/client.js" data-web-login="%s"></script>' "${AUTH_SUBPATH}" "${ENABLE_AUTH}"
 }
 
 # HTML entry pages need complete, uncompressed responses for script injection.
@@ -381,17 +500,6 @@ EOF
 
 # Public CDP only. Forward the client's Host unchanged for /json/* URLs.
 nginx_cdp_server() {
-    local access="" auth_locations=""
-    if [ "${ENABLE_AUTH}" = "true" ]; then
-        access="            auth_request /.agentene-auth/cdp;
-            error_page 401 = @agentene_cdp_denied;"
-        auth_locations="$(nginx_auth_check_location cdp)
-        location @agentene_cdp_denied {
-            default_type application/json;
-            add_header WWW-Authenticate 'Bearer realm=\"CDP\"' always;
-            return 401 '{\"error\":\"CDP API key missing or wrong: send it as Authorization: Bearer <key> or X-API-Key: <key>\"}\\n';
-        }"
-    fi
     cat <<EOF
     # public CDP endpoint, via its dedicated gateway socket
     server {
@@ -400,10 +508,21 @@ nginx_cdp_server() {
         access_log /tmp/nginx/access.log combined if=\$agentene_cdp_loggable;
 $(nginx_host_guard)
         location / {
-${access}
+            auth_request /.agentene-auth/cdp;
+            error_page 401 = @agentene_cdp_denied;
+            error_page 403 = @agentene_cdp_throttled;
             proxy_pass http://unix:${CDP_GATEWAY_SOCKET};
         }
-${auth_locations}
+$(nginx_auth_check_location cdp)
+        location @agentene_cdp_denied {
+            default_type application/json;
+            add_header WWW-Authenticate 'Bearer realm="CDP"' always;
+            return 401 '{"error":"CDP API key missing or wrong: send it as Authorization: Bearer <key> or X-API-Key: <key>"}\n';
+        }
+        location @agentene_cdp_throttled {
+            default_type application/json;
+            return 429 '{"error":"too many failed CDP API key attempts, try again later"}\n';
+        }
     }
 EOF
 }
@@ -422,6 +541,12 @@ EOF
 # Public account pages and APIs belong exclusively to the web listeners.
 nginx_auth_ui_locations() {
     cat <<EOF
+        # Internal-only auth routes: stream watches use auth.sock directly,
+        # /check/* is for internal auth_request subrequests, and /page is
+        # served only by @agentene_login on 401.
+        location = ${AUTH_SUBPATH}/api/watch { return 404; }
+        location ^~ ${AUTH_SUBPATH}/check/ { return 404; }
+        location = ${AUTH_SUBPATH}/page { return 404; }
         location ${AUTH_SUBPATH}/ {
             auth_request off;
             absolute_redirect off;
@@ -430,6 +555,9 @@ $(nginx_auth_headers)
             proxy_set_header X-Auth-Home "${CONSOLE_SUBPATH}/";
             proxy_pass http://unix:${AUTH_SOCKET}:/;
         }
+EOF
+    [ "${ENABLE_AUTH}" = "true" ] || return 0
+    cat <<EOF
         location @agentene_login {
             auth_request off;
 $(nginx_auth_headers)
@@ -469,7 +597,7 @@ nginx_forward_server() {
         # container DNS (docker's embedded 127.0.0.11 on compose networks);
         # per-request resolution keeps this listener (and the whole nginx)
         # up while the peer container is down
-        resolver $3 valid=10s ipv6=off;
+        resolver $3 valid=10s;
         location / {
             # variable target => resolved at request time via the resolver
             # above, NOT at config-parse time (nginx -t never needs the peer)

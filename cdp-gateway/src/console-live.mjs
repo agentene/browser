@@ -49,10 +49,10 @@ let aiSent = '[]';
 let tickRunning = Promise.resolve();
 let tickQueued = null;
 
-export function broadcast(ops, to = subscribers) {
+export function broadcast(ops) {
   if (!ops.length) return;
   const msg = JSON.stringify({ ops });
-  for (const ws of to) {
+  for (const ws of subscribers) {
     if (ws.readyState !== WebSocket.OPEN) continue;
     if (ws.bufferedAmount > MAX_BUFFERED) {
       log(`console subscriber too slow (${ws.bufferedAmount} bytes waiting): disconnected`);
@@ -103,13 +103,15 @@ function savedListing(context) {
 async function tick() {
   const ops = [];
   const settings = settingsView();
-  if (JSON.stringify(settings) !== settingsSent) {
-    settingsSent = JSON.stringify(settings);
+  const settingsJson = JSON.stringify(settings);
+  if (settingsJson !== settingsSent) {
+    settingsSent = settingsJson;
     ops.push({ t: 'settings', settings });
   }
   const ai = workingTabs().map((tab) => ({ ...tab, id: contexts.get(tab.name)?.logicalTarget(tab.id) ?? tab.id }));
-  if (JSON.stringify(ai) !== aiSent) {
-    aiSent = JSON.stringify(ai);
+  const aiJson = JSON.stringify(ai);
+  if (aiJson !== aiSent) {
+    aiSent = aiJson;
     ops.push({ t: 'ai', ai });
   }
   const names = browserNames();
@@ -175,8 +177,12 @@ async function tick() {
         ops.push({ t: 'current', name, id: view.current });
       }
     }
-    syncCast(name, view, pipe);
-    view.cast?.reschedule(); // it may have come to the front, or gone behind
+    try {
+      syncCast(name, view, pipe);
+      view.cast?.reschedule(); // it may have come to the front, or gone behind
+    } catch (err) {
+      log(`console screencast sync for ${name}: ${err.message}`);
+    }
   }
   broadcast(ops);
 }
@@ -198,10 +204,20 @@ function snapshot() {
 // Screencast the browser's current tab while a console is connected.
 function syncCast(name, view, pipe) {
   const want = subscribers.size && pipe ? view.current : null;
-  if ((view.cast?.logicalId ?? null) === want) return;
+  if (!want) {
+    stopCast(view);
+    return;
+  }
+  let physical = want;
+  try {
+    physical = contexts.get(name)?.physicalTarget(want) ?? want;
+  } catch {
+    stopCast(view);
+    return;
+  }
+  if (view.cast?.logicalId === want && view.cast.pipe === pipe && view.cast.id === physical) return;
   stopCast(view);
-  if (!want) return;
-  const cast = new Screencast(pipe, contexts.get(name)?.physicalTarget(want) ?? want, {
+  const cast = new Screencast(pipe, physical, {
     interval: () => (view.fields.front || !anyFront ? THUMB_FRONT_MS : THUMB_BACK_MS),
     onFrame: (jpeg) => {
       if (view.thumb?.id === want && view.thumb.jpeg === jpeg) return false;
@@ -235,10 +251,16 @@ export async function subscribe(ws) {
   ws.on('close', () => {
     subscribers.delete(ws);
     if (subscribers.size) return;
-    if (tickTimer) unwatchInput(); // watched since the first subscriber came in
+    // Only what this console started is stopped: the tick loop is what
+    // switched the watchers on (below). A subscription that leaves before
+    // its first tick completed started nothing — an unwatch on its behalf
+    // would end the front watcher the input overlay is using.
+    if (tickTimer) {
+      unwatchInput();
+      if (DESKTOP_ENABLED) unwatchFront();
+    }
     clearInterval(tickTimer);
     tickTimer = null;
-    if (DESKTOP_ENABLED) unwatchFront();
     for (const view of views.values()) stopCast(view);
     tickRunning.then(() => {
       if (!subscribers.size) closeTabListingsExcept();

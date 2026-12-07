@@ -13,13 +13,27 @@ export function consoleDenied(req) {
 
 // WebSockets are not covered by CORS: any site the viewer has open could
 // subscribe to the console with the session cookie and
-// read tab titles and thumbnails. Only pages served from the same host:port
-// may; clients without an Origin header are no browser page.
+// read tab titles and thumbnails. Only pages served from the same origin
+// (scheme + normalized host:port) may; clients without an Origin header
+// are no browser page.
 export function consoleOriginDenied(req) {
   const origin = req.headers.origin;
-  if (!origin) return null;
+  if (origin === undefined) return null;
+  if (!origin) return [403, 'cross-origin console connection'];
+  const host = req.headers.host;
+  if (!host || /[\s/@\\]/.test(host)) return [403, 'cross-origin console connection'];
   try {
-    if (new URL(origin).host === req.headers.host) return null;
+    const u = new URL(origin);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return [403, 'cross-origin console connection'];
+    const forwarded = req.headers['x-forwarded-proto'];
+    if ((forwarded === 'http' || forwarded === 'https') && u.protocol !== `${forwarded}:`) {
+      return [403, 'cross-origin console connection'];
+    }
+    const expected = new URL(`${u.protocol}//${host}`);
+    if (expected.pathname === '/' && !expected.username && !expected.password && !expected.search && !expected.hash
+      && u.origin === expected.origin) {
+      return null;
+    }
   } catch { /* malformed: denied */ }
   return [403, 'cross-origin console connection'];
 }

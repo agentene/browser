@@ -54,7 +54,7 @@ x11_start_xvfb() {
         "${DROP[@]}" Xvfb "${DISPLAY}" -screen 0 "${XVFB_SCREEN}" \
         -nolisten local -ac -noreset
     local xsocket="/tmp/.X11-unix/X${DISPLAY#*:}"
-    wait_until 50 0.2 test -S "${xsocket}" \
+    wait_service_until "${SERVICE_PID}" 50 0.2 test -S "${xsocket}" \
         || die "Xvfb did not create ${xsocket}; see /tmp/xvfb.log"
 }
 
@@ -78,12 +78,13 @@ x11_preset_size() {
 # decorations stay off (shadow=false) so nothing is painted on top of
 # chromium's; the backend is pinned to xrender because the GLX backend has
 # nothing to grab on the GL-less Xvfb display. Cosmetic, so a picom that
-# fails to start only warns; once running it is supervised like every
-# service (its exit later stops the container).
+# fails to start only warns and is dropped from the supervised services
+# (supervisor.sh); once running it is supervised like every service (its
+# exit later stops the container).
 x11_start_compositor() {
     printf 'shadow = false\nfading = false\nbackend = "xrender"\n' >/tmp/picom.conf
     log "starting picom compositor on display ${DISPLAY}"
     start_service /tmp/picom.log "${DROP[@]}" picom --config /tmp/picom.conf
     sleep 0.5
-    kill -0 "${SERVICE_PID}" 2>/dev/null || log "WARNING: picom exited early; popup menus will render without shadows (see /tmp/picom.log)"
+    drop_if_dead "${SERVICE_PID}" "picom exited early; popup menus will render without shadows (see /tmp/picom.log)"
 }

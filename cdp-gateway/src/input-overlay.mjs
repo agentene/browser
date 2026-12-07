@@ -30,10 +30,11 @@
 //
 // Costs nothing while no overlay or console is open: the pipes only report input to a
 // listener (pipe.mjs), attached while one is. Per target it then keeps a
-// session of the gateway's own and asks it, at most once a second (and
-// again before text once the focus may have moved), where the viewport sits
-// on the desktop and whether the focused field is one whose text must not
-// be shown.
+// session of the gateway's own and asks it, at most once a second, where
+// the viewport sits on the desktop — and before every text, what the
+// focused field is: a client moves the focus by script too (fill() does,
+// with no Input event to see), so text never trusts what a field said
+// before.
 
 import WebSocket from 'ws';
 import { browserNames, pipeOf } from './browsers.mjs';
@@ -51,20 +52,35 @@ const CALL_MS = 1000; // the gateway's window / layout questions
 const TAB_CHARS = 40; // a tab title longer than this is cut
 const WORKING_MS = 60000; // a console marks a client's tab this long after its last input
 const FACTS_MS = 300; // the page's own answer (a dialog or a busy page may never give it)
+const MAX_QUEUE = 128; // bound per-target work queue when a page is frozen or blocked on a dialog
+const CHROME_DIP = 88; // the browser chrome above the viewport when none was measured: a maximized window on labwc
+// A viewport that leaves the window at least this much taller than itself
+// is not a window-fitting page with tall toolbars (tab strip + toolbar +
+// bookmarks + an infobar stay under it): it is emulated, or cut short by
+// docked DevTools — both drawn from the top of the content area. A page
+// that fills the window has its full width too (a side panel or DevTools
+// docked to the side take their own), so a viewport narrower than that is
+// emulated however tall it is.
+const EMULATED_MIN_GAP = 200;
+const EMULATED_MIN_SIDE_GAP = 32;
 
 // What the page says of itself, in one evaluation (silent, returning a
 // plain object): its viewport in CSS pixels, whether it is the tab shown,
 // and whether the focused element is one whose text must stay hidden — a
 // password (or a field drawn masked), a one-time code or card field, or a
-// frame, where the focused field cannot be seen from here.
+// frame, where the focused field cannot be seen from here. It runs in an
+// isolated world of the page's (askPage): the page's own scripts can neither
+// see the question nor answer it in place of the DOM.
 const PAGE_FACTS = `(() => {
   let e = document.activeElement;
   while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;
-  const tag = e ? e.tagName : '';
+  const tag = (e && e.tagName ? e.tagName : '').toUpperCase();
   const ac = String((e && e.getAttribute && e.getAttribute('autocomplete')) || '').toLowerCase();
   let masked = false;
   try { masked = !!e && e !== document.body && getComputedStyle(e).webkitTextSecurity !== 'none'; } catch (_) {}
+  const closedShadowHost = !!e && tag.includes('-') && !e.isContentEditable && !e.shadowRoot;
   const sensitive = ['IFRAME', 'FRAME', 'OBJECT', 'EMBED'].includes(tag)
+    || closedShadowHost
     || (tag === 'INPUT' && e.type === 'password') || masked
     || /password|one-time-code|cc-/.test(ac);
   return { w: innerWidth, h: innerHeight, vis: document.visibilityState, sensitive };
@@ -76,17 +92,20 @@ const META = 4;
 const SHIFT = 8;
 const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'CapsLock', 'Fn', 'Hyper', 'Super', 'OS']);
 const KEY_NAMES = { ' ': 'Space', Escape: 'Esc', ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓' };
-// keys after which the focus may sit elsewhere: the next text checks again
-const FOCUS_KEYS = new Set(['Tab', 'Enter', 'Escape']);
+// keys chromium names when it cannot name the key pressed: the physical code says more
+const UNNAMED_KEYS = new Set(['Dead', 'Unidentified', 'Compose']);
+const MOUSE_BUTTONS = new Set(['left', 'middle', 'right', 'back', 'forward']);
 
 // --- pure helpers (exported for the tests) ------------------------------------
 
-// Text a key event types, or null: printable text without Ctrl/Alt/Meta.
+// Text a key event types, or null: printable text without Ctrl/Alt/Meta —
+// except AltGr, which some platforms report as Alt+Ctrl with the text.
 export function keyText(params) {
   const mods = Number(params.modifiers) || 0;
-  if (mods & (ALT | CTRL | META)) return null;
-  const text = typeof params.text === 'string' && params.text ? params.text
-    : (params.type === 'keyDown' && typeof params.key === 'string' && [...params.key].length === 1 ? params.key : '');
+  const typed = typeof params.text === 'string' ? params.text : '';
+  const text = typed || (params.type === 'keyDown' && typeof params.key === 'string' && [...params.key].length === 1 ? params.key : '');
+  if (mods & META) return null;
+  if (mods & (ALT | CTRL) && !(mods === (ALT | CTRL) && typed)) return null;
   // eslint-disable-next-line no-control-regex
   return text && !/[\x00-\x1f\x7f]/.test(text) ? text : null;
 }
@@ -95,7 +114,10 @@ export function keyText(params) {
 // or null for a lone modifier and for anything that is no key press.
 export function keyCombo(params) {
   if (params.type !== 'keyDown' && params.type !== 'rawKeyDown') return null;
-  const key = typeof params.key === 'string' && params.key ? params.key : (params.code || '');
+  let key = typeof params.key === 'string' && params.key ? params.key : '';
+  // a dead key or one the layout cannot name: its physical code, when that names something
+  if (UNNAMED_KEYS.has(key)) key = typeof params.code === 'string' && params.code && !UNNAMED_KEYS.has(params.code) ? params.code : '';
+  if (!key) key = params.code || '';
   if (!key || MODIFIER_KEYS.has(key)) return null;
   const mods = Number(params.modifiers) || 0;
   const parts = [];
@@ -130,9 +152,9 @@ export function keyAction(params) {
 // factor, from the window's bounds (DIP), the viewport's CSS size and the
 // page zoom. The viewport fills the window's bottom left: the tab strip,
 // toolbar and infobars sit above it, nothing to its left (a side panel
-// takes its right). With a viewport emulated (Emulation.setDeviceMetricsOverride)
-// the page is drawn from the top, below the chrome measured before (top,
-// the browser's last known toolbar height).
+// takes its right). A viewport that is emulated (Emulation.setDeviceMetricsOverride)
+// or otherwise cut short of the window is drawn from the top of the
+// content area instead: below top, the browser's chrome height.
 export function viewportGeometry(bounds, inner, zoom = 1, { emulated = false, top } = {}) {
   const z = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
   const x = bounds.left;
@@ -140,21 +162,52 @@ export function viewportGeometry(bounds, inner, zoom = 1, { emulated = false, to
   return { x, y, zoom: z };
 }
 
+// What the window has above and below a viewport that fills its width: the
+// browser's chrome when the page is not emulated (DIP).
+export function chromeAbove(bounds, inner, zoom = 1) {
+  const z = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  return (Number(bounds.height) || 0) - (Number(inner?.h) || 0) * z;
+}
+
+// What the window has beside a viewport that fills its height: nothing when
+// the page is not emulated (DIP).
+export function chromeBeside(bounds, inner, zoom = 1) {
+  const z = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  return (Number(bounds.width) || 0) - (Number(inner?.w) || 0) * z;
+}
+
+// Whether a viewport is drawn from the top left of the content area: the
+// gateway saw the command that emulates it, or the window says so — a
+// viewport narrower than the window (EMULATED_MIN_SIDE_GAP), one that
+// leaves it at least EMULATED_MIN_GAP taller than itself, or one that
+// needs more than the window has.
+export function viewportEmulated(observed, gap, side) {
+  return !!observed || gap < 0 || gap >= EMULATED_MIN_GAP || side >= EMULATED_MIN_SIDE_GAP;
+}
+
 // A point in the viewport (CSS pixels) on the desktop (DIP, rounded).
 export function toDesktop(geo, x, y) {
   return { x: Math.round(geo.x + (Number(x) || 0) * geo.zoom), y: Math.round(geo.y + (Number(y) || 0) * geo.zoom) };
 }
+
+// Only what an op may carry of a client's button and click count (the ops
+// go to a page as they are): a mouse button chromium knows, a small count.
+function cleanButton(button, pressed) {
+  return MOUSE_BUTTONS.has(button) ? button : pressed ? 'left' : 'none';
+}
+const cleanCount = (n) => Math.min(100, Math.max(1, Math.floor(Number(n) || 1)));
 
 // The pointer-like actions of one Input command: [{ kind, x, y, button?, n?, dx?, dy? }].
 export function pointerActions(method, params) {
   switch (method) {
     case 'Input.dispatchMouseEvent':
     case 'Input.emulateTouchFromMouseEvent': {
-      const button = method === 'Input.emulateTouchFromMouseEvent' ? 'touch' : (params.button || 'none');
+      const pressed = params.type === 'mousePressed' || params.type === 'mouseReleased';
+      const button = method === 'Input.emulateTouchFromMouseEvent' ? 'touch' : cleanButton(params.button, pressed);
       const at = { x: params.x, y: params.y };
       if (params.type === 'mouseMoved') return [{ kind: 'move', ...at }];
-      if (params.type === 'mousePressed') return [{ kind: 'down', ...at, button, n: params.clickCount || 1 }];
-      if (params.type === 'mouseReleased') return [{ kind: 'up', ...at, button, n: params.clickCount || 1 }];
+      if (params.type === 'mousePressed') return [{ kind: 'down', ...at, button, n: cleanCount(params.clickCount) }];
+      if (params.type === 'mouseReleased') return [{ kind: 'up', ...at, button, n: cleanCount(params.clickCount) }];
       if (params.type === 'mouseWheel') return [{ kind: 'wheel', ...at, dx: Number(params.deltaX) || 0, dy: Number(params.deltaY) || 0 }];
       return [];
     }
@@ -168,7 +221,7 @@ export function pointerActions(method, params) {
       return [];
     }
     case 'Input.synthesizeTapGesture': {
-      const at = { x: params.x, y: params.y, button: 'touch', n: params.tapCount || 1 };
+      const at = { x: params.x, y: params.y, button: 'touch', n: cleanCount(params.tapCount) };
       return [{ kind: 'down', ...at }, { kind: 'up', ...at }];
     }
     case 'Input.dispatchDragEvent': {
@@ -242,9 +295,12 @@ class Target {
     this.targetId = targetId;
     this.session = null; // Promise of the gateway's own sessionId on it
     this.facts = null; // { at, geo, vis, sensitive, approx }
-    this.asking = null; // the facts being fetched
-    this.focusMoved = true; // the next text asks the page again first
-    this.emulated = false;
+    this.asking = null; // the facts (window and page) being fetched
+    this.pageAsking = null; // the page's own answer being fetched, before a text
+    this.toolbar = null; // its window's chrome above the viewport, last measured (DIP)
+    this.frameId = null; // its main frame's devtools id (asked again once a navigation replaced it)
+    this.worldId = null; // cached executionContextId of our isolated world (cleared when the document navigates)
+    this.emulated = false; // the gateway saw the command that emulates its viewport
     this.queue = [];
     this.draining = false;
   }
@@ -289,9 +345,39 @@ function syncPipes() {
     if (live.get(pipe) === w.name) continue;
     unwatchPipe(pipe);
   }
+  const wantGate = INPUT_OVERLAY === 'text' && subscribers.size > 0;
   for (const [pipe, name] of live) {
     if (!watched.has(pipe)) watchPipe(pipe, name);
+    pipe.setInputGate?.(wantGate ? (event) => gateTextInput(pipe, event) : null);
   }
+}
+
+// Pre-write focus check in `text` mode: runs before Chromium processes a
+// text-producing Input.* command (or any pipelined command behind it on the
+// same connection), closing the TOCTOU window where a subsequent Tab/click
+// moves focus out of a password field before PAGE_FACTS executes.
+// Single-flight page facts query on target `t` so concurrent ask(t) and
+// pre-write gate probes never create competing isolated worlds at once.
+function pageAsk(t) {
+  t.pageAsking ??= askPage(t).finally(() => { t.pageAsking = null; });
+  return t.pageAsking;
+}
+
+async function gateTextInput(pipe, { targetId, msg }) {
+  if (INPUT_OVERLAY !== 'text' || !subscribers.size || !targetId) return undefined;
+  const params = msg.params !== null && typeof msg.params === 'object' ? msg.params : {};
+  if (msg.method === 'Input.dispatchKeyEvent') {
+    if (!keyAction(params)?.text) return undefined;
+  } else if (msg.method === 'Input.insertText') {
+    if (typeof params.text !== 'string' || !params.text) return undefined;
+  } else {
+    return undefined;
+  }
+  const t = targetOf(pipe, targetId);
+  const page = await pageAsk(t);
+  const pf = pageFacts(page);
+  if (t.facts) t.facts = { ...t.facts, ...pf };
+  return pf;
 }
 
 function watchPipe(pipe, name) {
@@ -311,6 +397,7 @@ function unwatchPipe(pipe) {
   const w = watched.get(pipe);
   if (!w) return;
   watched.delete(pipe);
+  pipe.setInputGate?.(null);
   pipe.off('input', w.onInput);
   pipe.off('detached', w.onDetached);
   pipe.off('close', w.onClose);
@@ -337,26 +424,25 @@ function forgetSession(pipe, sessionId) {
 
 // --- input ------------------------------------------------------------------------
 
-function onInput(pipe, name, { conn, targetId, msg }) {
+function onInput(pipe, name, { conn, targetId, msg, gated }) {
   if (INPUT_OVERLAY === 'off') return;
   if (!targetId) return; // not a page's session: chromium refuses input there
   const params = msg.params !== null && typeof msg.params === 'object' ? msg.params : {};
-  const t = targetOf(pipe, targetId);
   if (msg.method === 'Emulation.setDeviceMetricsOverride') {
-    t.emulated = true;
-    t.facts = null;
+    const t = subscribers.size ? targetOf(pipe, targetId) : targets.get(pipe)?.get(targetId);
+    if (t) { t.emulated = true; t.facts = null; }
     return;
   }
   if (msg.method === 'Emulation.clearDeviceMetricsOverride') {
-    t.emulated = false;
-    t.facts = null;
+    const t = subscribers.size ? targetOf(pipe, targetId) : targets.get(pipe)?.get(targetId);
+    if (t) { t.emulated = false; t.facts = null; }
     return;
   }
   const items = [];
   if (msg.method === 'Input.dispatchKeyEvent') {
     const action = keyAction(params);
     if (action?.text) items.push({ kind: 'text', text: action.text });
-    else if (action?.combo) items.push({ kind: 'key', combo: action.combo, moves: FOCUS_KEYS.has(action.key) });
+    else if (action?.combo) items.push({ kind: 'key', combo: action.combo });
   } else if (msg.method === 'Input.insertText') {
     if (typeof params.text === 'string' && params.text) items.push({ kind: 'text', text: params.text });
   } else {
@@ -365,20 +451,25 @@ function onInput(pipe, name, { conn, targetId, msg }) {
   if (!items.length) return;
   const { c } = clientOf(conn);
   working.set(conn, { c, name, id: targetId, at: Date.now() });
-  if (!subscribers.size) return; // only a console watches
-  for (const item of items) enqueue(t, { ...item, c, conn, name });
+  if (!subscribers.size) return; // only a console watches: do not allocate a Target
+  const t = targetOf(pipe, targetId);
+  for (const item of items) enqueue(t, { ...item, c, conn, name, ...(gated !== undefined ? { preProbed: gated } : {}) });
 }
 
-// A target's input is handled in order, one at a time (some of it waits for
-// the page's answer); a move queued behind another of the same connection
-// replaces it, typed text joins the text before it.
+// A target's input is handled in order, one at a time (text in text mode
+// waits for the page's answer); a move queued behind another of the same
+// connection replaces it. In keys mode, consecutive text joins (only the
+// character count is shown, never the text itself). In text mode, text never
+// joins: every text asks the field it went into, so text typed into a
+// password field cannot be shown because a later text went into another one.
 function enqueue(t, item) {
   const last = t.queue.at(-1);
   if (last && last.conn === item.conn && last.kind === item.kind && item.kind === 'move') {
     t.queue[t.queue.length - 1] = item;
-  } else if (last && last.conn === item.conn && last.kind === 'text' && item.kind === 'text') {
+  } else if (last && last.conn === item.conn && last.kind === 'text' && item.kind === 'text' && INPUT_OVERLAY !== 'text') {
     last.text += item.text;
   } else {
+    if (t.queue.length >= MAX_QUEUE) t.queue.shift();
     t.queue.push(item);
   }
   if (!t.draining) drain(t);
@@ -403,17 +494,19 @@ async function drain(t) {
 async function handle(t, item) {
   const epoch = modeEpoch;
   const emit = (op) => { if (epoch === modeEpoch) push(op); };
-  if (item.kind === 'down' || (item.kind === 'key' && item.moves)) t.focusMoved = true;
   if (item.kind === 'key' || item.kind === 'text') {
-    // text asks afresh once the focus may have moved (a sensitive field)
-    const facts = await factsOf(t, item.kind === 'text' && t.focusMoved);
+    // In text mode, the pre-write pipe gate already captured focus facts
+    // before Chromium processed the keystroke (item.preProbed); fall back to
+    // factsOf(..., true) only when an event arrived without a gate.
+    const needFresh = item.kind === 'text' && INPUT_OVERLAY === 'text' && !item.preProbed;
+    const baseFacts = await factsOf(t, needFresh);
+    const facts = item.preProbed ? { ...baseFacts, ...item.preProbed } : baseFacts;
     const away = await hiddenBecause(t, item.name, facts);
     let op;
     if (item.kind === 'key') op = { t: 'key', c: item.c, b: item.name, combo: item.combo };
     else {
       // the text in keys mode is a count whatever the field
       const sensitive = INPUT_OVERLAY === 'text' ? facts.sensitive : false;
-      t.focusMoved = false;
       op = { t: 'text', c: item.c, b: item.name, ...textOp(item.text, { mode: INPUT_OVERLAY, sensitive }) };
     }
     if (away) Object.assign(op, { away }, await tabOf(t));
@@ -494,33 +587,97 @@ async function frontName() {
   return front;
 }
 
-// What the target said of itself, fresh enough (fresh: asked again now).
-// No answer counts as sensitive: text is never shown on a guess.
-async function factsOf(t, fresh) {
-  if (!fresh && t.facts && Date.now() - t.facts.at < GEOMETRY_MS) return t.facts;
+// What the target said of itself, fresh enough; before a text the page is
+// asked again now (forText) while the window keeps what it said. No answer
+// counts as sensitive: text is never shown on a guess.
+async function factsOf(t, forText) {
+  if (!forText && t.facts && Date.now() - t.facts.at < GEOMETRY_MS) return t.facts;
+  if (forText && t.facts && Date.now() - t.facts.at < GEOMETRY_MS) {
+    const page = await pageAsk(t);
+    // Preserve t.facts.at (when window/layout geometry was last measured) so
+    // continuous typing never starves ask(t) from refreshing geometry/screen.
+    t.facts = { ...t.facts, ...pageFacts(page) };
+    return t.facts;
+  }
   t.asking ??= ask(t).finally(() => { t.asking = null; });
   const got = await t.asking;
   t.facts = got;
   return got;
 }
 
-async function ask(t) {
-  const { pipe, targetId } = t;
-  t.session ??= pipe.call('Target.attachToTarget', { targetId, flatten: true }, { timeout: CALL_MS }).then((r) => r.sessionId);
-  let sessionId;
+// What the page's answer means; none means a field that must stay hidden.
+const pageFacts = (page) => ({ vis: page?.vis ?? null, sensitive: page ? !!page.sensitive : true });
+
+// The gateway's own session on the target, or null when it cannot have one.
+async function ownSession(t) {
+  t.session ??= t.pipe.call('Target.attachToTarget', { targetId: t.targetId, flatten: true }, { timeout: CALL_MS }).then((r) => r.sessionId);
   try {
-    sessionId = await t.session;
+    return await t.session;
   } catch {
     t.session = null;
-    return { at: Date.now(), geo: null, vis: null, sensitive: true };
+    t.frameId = null;
+    t.worldId = null;
+    return null;
   }
+}
+
+// Whether a pipe.call error means the page timed out or the browser exited
+// (retrying immediately would only double the timeout or hit a closed pipe).
+const isTimeoutOrGone = (err) => /timed out after|the browser is gone/.test(err?.message || '');
+
+// The page's own answer (PAGE_FACTS), in a cached isolated world of its own,
+// or null when it gives none. The world ends with its document: on a
+// navigation the cached context id fails and a fresh world is created
+// (re-asking the main frame id if that changed too).
+async function askPage(t, again = true) {
+  const sessionId = await ownSession(t);
+  if (sessionId === null) return null;
+  if (t.worldId !== null) {
+    const r = await t.pipe.call('Runtime.evaluate', { expression: PAGE_FACTS, returnByValue: true, silent: true, contextId: t.worldId }, { sessionId, timeout: FACTS_MS })
+      .catch((err) => err);
+    if (!(r instanceof Error)) {
+      if (!r?.exceptionDetails && r?.result?.value && typeof r.result.value === 'object') return r.result.value;
+      // An exception or empty value on the cached world may indicate a broken
+      // execution context: drop it and recreate the isolated world once.
+      t.worldId = null;
+    } else {
+      if (isTimeoutOrGone(r)) return null;
+      t.worldId = null;
+    }
+  }
+  if (!t.frameId) {
+    t.frameId = await t.pipe.call('Page.getFrameTree', {}, { sessionId, timeout: FACTS_MS }).then((r) => r.frameTree?.frame?.id ?? null, () => null);
+    if (!t.frameId) return null;
+  }
+  const world = await t.pipe.call('Page.createIsolatedWorld', { frameId: t.frameId, worldName: 'cdp_input_overlay' }, { sessionId, timeout: FACTS_MS })
+    .catch((err) => err);
+  if (world instanceof Error) {
+    if (!again || isTimeoutOrGone(world)) return null;
+    t.frameId = null;
+    return askPage(t, false);
+  }
+  const { executionContextId } = world;
+  if (!Number.isInteger(executionContextId)) return null;
+  t.worldId = executionContextId;
+  const r = await t.pipe.call('Runtime.evaluate', { expression: PAGE_FACTS, returnByValue: true, silent: true, contextId: executionContextId }, { sessionId, timeout: FACTS_MS })
+    .catch((err) => err);
+  if (r instanceof Error) {
+    t.worldId = null;
+    return null;
+  }
+  return r?.result?.value && typeof r.result.value === 'object' ? r.result.value : null;
+}
+
+async function ask(t) {
+  const { pipe, targetId } = t;
+  const sessionId = await ownSession(t);
+  if (sessionId === null) return { at: Date.now(), geo: null, ...pageFacts(null) };
   const [win, metrics, page] = await Promise.all([
     pipe.call('Browser.getWindowForTarget', { targetId }, { timeout: CALL_MS }).catch(() => null),
     pipe.call('Page.getLayoutMetrics', {}, { sessionId, timeout: CALL_MS }).catch(() => null),
-    pipe.call('Runtime.evaluate', { expression: PAGE_FACTS, returnByValue: true, silent: true }, { sessionId, timeout: FACTS_MS })
-      .then((r) => (r.result?.value && typeof r.result.value === 'object' ? r.result.value : null), () => null),
+    pageAsk(t),
   ]);
-  const facts = { at: Date.now(), geo: null, vis: page?.vis ?? null, sensitive: page ? !!page.sensitive : true };
+  const facts = { at: Date.now(), geo: null, ...pageFacts(page) };
   const bounds = win?.bounds;
   if (bounds && Number.isFinite(bounds.left) && Number.isFinite(bounds.height)) {
     const zoom = metrics?.cssVisualViewport?.zoom ?? 1;
@@ -528,9 +685,15 @@ async function ask(t) {
     const inner = page && Number.isFinite(page.h) ? { w: page.w, h: page.h }
       : { w: metrics?.cssLayoutViewport?.clientWidth, h: metrics?.cssLayoutViewport?.clientHeight };
     if (Number.isFinite(inner.h)) {
-      if (!t.emulated) toolbars.set(pipe, bounds.height - inner.h * zoom);
-      facts.geo = viewportGeometry(bounds, inner, zoom, { emulated: t.emulated, top: toolbars.get(pipe) });
-      facts.approx = t.emulated;
+      // Emulation is read off the window too: its command may have gone
+      // before anything watched (a client sizes every new page it makes),
+      // and an emulated viewport leaves the window taller than any chrome —
+      // or needs more than the window has.
+      const emulated = viewportEmulated(t.emulated, chromeAbove(bounds, inner, zoom), chromeBeside(bounds, inner, zoom));
+      if (!emulated) { t.toolbar = chromeAbove(bounds, inner, zoom); toolbars.set(pipe, t.toolbar); }
+      // its own window's chrome, else the browser's last measured, else the usual one
+      facts.geo = viewportGeometry(bounds, inner, zoom, { emulated, top: t.toolbar ?? toolbars.get(pipe) ?? CHROME_DIP });
+      facts.approx = emulated;
     }
     await noteScreen(bounds);
   }
@@ -546,8 +709,12 @@ async function noteScreen(bounds) {
     next = { w: bounds.left + bounds.width, h: bounds.top + bounds.height };
   } else if (Date.now() - screenAt >= SCREEN_MS || !screen) {
     screenAt = Date.now();
-    const size = /^(\d+)x(\d+)$/.exec((await readScreen()).current ?? '');
-    if (size) next = { w: Number(size[1]), h: Number(size[2]) };
+    const info = await readScreen();
+    const size = /^(\d+)x(\d+)$/.exec(info.current ?? '');
+    if (size) {
+      const scale = WAYLAND && Number.isFinite(info.scale) && info.scale > 0 ? info.scale : 1;
+      next = { w: Math.round(Number(size[1]) / scale), h: Math.round(Number(size[2]) / scale) };
+    }
   }
   if (next && (next.w !== screen?.w || next.h !== screen?.h)) {
     screen = next;
@@ -627,7 +794,7 @@ export function subscribeOverlay(ws) {
     front = { at: 0, name: null, known: false };
   });
   if (ws.readyState !== WebSocket.OPEN) return;
-  ws.send(JSON.stringify({ t: 'hello', v: 1, mode: INPUT_OVERLAY }));
+  ws.send(JSON.stringify({ t: 'hello', v: 1, mode: INPUT_OVERLAY, ...(screen ? { screen } : {}) }));
   if (screen) ws.send(JSON.stringify({ ops: [{ t: 'screen', ...screen }] }));
   subscribers.add(ws);
   if (subscribers.size === 1) {
@@ -652,7 +819,8 @@ export function resetOverlayMode() {
   targets.clear();
   working.clear();
   for (const client of clients.values()) client.shown = null;
-  for (const ws of subscribers) if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: 'hello', v: 1, mode: INPUT_OVERLAY }));
+  const hello = JSON.stringify({ t: 'hello', v: 1, mode: INPUT_OVERLAY, ...(screen ? { screen } : {}) });
+  for (const ws of subscribers) if (ws.readyState === WebSocket.OPEN) ws.send(hello);
   syncOverlayFront();
   syncPipes();
 }

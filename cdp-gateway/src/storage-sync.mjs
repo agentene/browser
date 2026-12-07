@@ -3,7 +3,6 @@
 
 import { CdpClient } from './cdp-client.mjs';
 import { mainBrowser } from './main-browser.mjs';
-import { pageInfos } from './targets.mjs';
 import { log, sleep } from './util.mjs';
 
 // Storage.getCookies' cookie as Storage.setCookies' parameter.
@@ -40,6 +39,7 @@ export async function copyCookies(contextPipe) {
     } catch {
       // one malformed cookie fails the whole batch; retry one by one
       for (const p of batch) {
+        if (contextPipe.closed) break;
         try { await contextPipe.call('Storage.setCookies', { cookies: [p] }); } catch { /* counted below */ }
       }
     }
@@ -92,7 +92,15 @@ export async function snapshotLocalStorage() {
   const main = mainBrowser.running && mainBrowser.pipe;
   if (!main) return snapshot;
   const timeout = SNAPSHOT_TIMEOUT_MS;
-  await Promise.all(originTabs(await pageInfos(main)).map(async ([origin, targetId]) => {
+  let targets;
+  try {
+    const { targetInfos } = await main.call('Target.getTargets', {}, { timeout });
+    targets = (targetInfos ?? []).filter((t) => t.type === 'page');
+  } catch (err) {
+    log(`localStorage snapshot skipped: ${err.message}`);
+    return snapshot;
+  }
+  await Promise.all(originTabs(targets).map(async ([origin, targetId]) => {
     let sessionId;
     try {
       ({ sessionId } = await main.call('Target.attachToTarget', { targetId, flatten: true }, { timeout }));
@@ -147,7 +155,8 @@ export async function restoreLocalStorage(contextPipe, snapshot) {
       try {
         const { loaderId, errorText } = await cdp.send('Page.navigate', { url: `${origin}/` }, opts);
         if (errorText) throw new Error(`navigation: ${errorText}`);
-        await Promise.race([loaded(loaderId), sleep(5000)]);
+        const didLoad = await Promise.race([loaded(loaderId).then(() => true), sleep(5000).then(() => false)]);
+        if (!didLoad) throw new Error('navigation timed out');
         const storageId = { storageKey: `${origin}/`, isLocalStorage: true };
         await cdp.send('DOMStorage.clear', { storageId }, opts);
         // all items in one go: chromium runs them in order, so only the

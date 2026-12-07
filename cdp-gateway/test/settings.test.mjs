@@ -44,18 +44,22 @@ test('parsePatch: valid changes, HTTP errors for the rest', () => {
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 
+// What the settings file holds before the gateway process starts: an object
+// (JSON), raw text, null (no file), or a function that lays out the directory.
 function settingsProcess(code, initial = {}, env = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-settings-'));
   const file = path.join(dir, 'settings.json');
   const helper = path.join(dir, 'desktop.sh');
-  fs.writeFileSync(file, JSON.stringify(initial));
+  if (typeof initial === 'function') initial(file);
+  else if (initial !== null) fs.writeFileSync(file, typeof initial === 'string' ? initial : JSON.stringify(initial));
   fs.writeFileSync(helper, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   try {
     return execFileSync(process.execPath, ['--input-type=module', '-e', `
       import assert from 'node:assert/strict';
       import fs from 'node:fs';
+      import path from 'node:path';
       import { settingsView, updateSettings, closeSettings } from ${JSON.stringify(new URL('../src/settings.mjs', import.meta.url).href)};
       import { contexts } from ${JSON.stringify(new URL('../src/contexts.mjs', import.meta.url).href)};
       import * as config from ${JSON.stringify(new URL('../src/config.mjs', import.meta.url).href)};
@@ -206,4 +210,82 @@ test('resolution migration retains saved custom sizes and CDP-only desktops stay
     await assert.rejects(patch({ desktop: { resolution: '1920x0' } }), { status: 400 });
     assert.deepEqual((await patch({ desktop: { resolution: '1920x1080' } })).pendingRestart, ['desktop.resolution']);
   `, { desktop: { width: 1600, height: 900 } }, { CDP_GATEWAY_STREAM_ENABLED: 'false' });
+});
+
+// --- an unreadable settings file (settings-file.mjs) --------------------------------
+
+const FILE_ERROR = 'browser.settingsFile';
+// the entrypoint's read-only startup read, run by settings.sh
+const startupRead = new URL('../src/settings-startup.mjs', import.meta.url).pathname;
+
+test('an unreadable settings file is kept aside, said in the view, and settled by the next save', () => {
+  settingsProcess(`
+    const view = settingsView();
+    const problem = view.errors[${JSON.stringify(FILE_ERROR)}];
+    assert.match(problem, /^.*settings\\.json is not JSON \\([^\\n]*\\); moved to .*settings\\.json\\.corrupt-\\d+\\. The defaults are in effect until you save\\.$/, problem);
+    assert.deepEqual(Object.keys(view.errors), [${JSON.stringify(FILE_ERROR)}], 'nothing else is wrong');
+    // the defaults are in effect, as on a first start
+    assert.equal(view.values.browser.language, 'auto');
+    assert.equal(config.MAX_CONTEXTS, 4);
+    assert.equal(config.BROWSER_LANGUAGE, 'auto');
+    // kept for its owner, out of the way of the next start
+    const kept = fs.readdirSync(path.dirname(file)).find((name) => /^settings\\.json\\.corrupt-\\d+$/.test(name));
+    assert.equal(fs.readFileSync(path.join(path.dirname(file), kept), 'utf8'), '{"browser": {"language": "zh-CN"');
+    assert.equal(fs.existsSync(file), false);
+    // the next save writes a sound file and the notice goes
+    const settled = await patch({ desktop: { resolution: '1280x720' } });
+    assert.deepEqual(settled.errors, {});
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)), { desktop: { resolution: '1280x720' } }, 'only what was asked for: the lost preferences are not invented back');
+    assert.equal(fs.existsSync(path.join(path.dirname(file), kept)), true, 'the unreadable copy stays');
+  `, '{"browser": {"language": "zh-CN"');
+});
+
+test('a save with nothing to change still settles an unreadable file, and is a no-op again after that', () => {
+  settingsProcess(`
+    assert.ok(settingsView().errors[${JSON.stringify(FILE_ERROR)}]);
+    // a save that changes nothing (the consoles now leave such a notice
+    // alone and enable Save only for a real edit — this must still settle it)
+    const settled = await patch({ browser: {} });
+    assert.deepEqual(settled.errors, {});
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)), {}, 'the defaults in effect, written as no preference of their own');
+    const again = await patch({ browser: {} });
+    assert.equal(again.revision, settled.revision, 'nothing to settle any more: nothing is written');
+  `, '[]');
+});
+
+test('a file the entrypoint\'s startup read moved aside before the gateway started is reported all the same', () => {
+  settingsProcess(`
+    const problem = settingsView().errors[${JSON.stringify(FILE_ERROR)}];
+    assert.match(problem, /settings\\.json was unreadable and is kept as .*settings\\.json\\.corrupt-\\d+\\. The defaults are in effect until you save\\.$/, problem);
+    assert.equal(config.MAX_CONTEXTS, 4);
+    assert.equal(fs.existsSync(file), false);
+  `, (file) => {
+    // in a container the entrypoint reads the settings first, in a process of its own
+    fs.writeFileSync(file, '{"contexts": {"maxRunning": 7');
+    const { stdout, stderr, status } = spawnSync(process.execPath, [startupRead, file], { encoding: 'utf8' });
+    assert.equal(status, 0, 'the startup read goes on with the defaults');
+    assert.match(stdout, /(?:^|\0)CDP_CONTEXTS_MAX=4\0/, 'the defaults, for the entrypoint');
+    assert.match(stderr, /settings: .*settings\.json is not JSON .*; moved to .*settings\.json\.corrupt-\d+; using the defaults/);
+  });
+});
+
+test('a browser that is still hibernating counts as a sleeper when the cap is lowered', () => {
+  settingsProcess(`
+    const deleted = [];
+    const list = [
+      { name: 'asleep', state: 'hibernated', hibernatedAt: '2026-02-02T00:00:00.000Z', createdAt: '2026-01-01T00:00:00.000Z', destroyed: false, snapshot: { tabs: [{}] } },
+      { name: 'dozing', state: 'hibernating', hibernatedAt: null, createdAt: '2025-01-01T00:00:00.000Z', destroyed: false, snapshot: null },
+    ].map((c) => ({ ...c, async destroy() { this.destroyed = true; deleted.push(c.name); }, mux: { close() {} } }));
+    contexts.values = () => list;
+    const preview = async (maxHibernated) => {
+      try { await patch({ contexts: { maxHibernated }, browser: { language: 'zh-CN' } }); } catch (e) { return e.details; }
+      assert.fail('a removal must be confirmed');
+    };
+    // it is the newest sleeper: kept while one may stay, on the list when none may
+    assert.deepEqual((await preview(1)).evictions.map((c) => c.name), ['asleep']);
+    const none = await preview(0);
+    assert.equal(none.code, 'confirm_evictions');
+    assert.deepEqual(none.evictions.map((c) => c.name), ['asleep', 'dozing'], 'the one still going to sleep is deleted only with this confirmation');
+    assert.deepEqual(deleted, []);
+  `);
 });

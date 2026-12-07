@@ -123,10 +123,18 @@ int main(int argc, char **argv) {
     // The server repaints from the image pixmap. There are no retained decoded PNG rows, resize buffers or polling timers in this process.
     while (1) {
         XEvent event;
+        int relevant = 0;
         XNextEvent(display, &event);
-        while (XPending(display)) {
-            XNextEvent(display, &event);
-        }
-        place_image(display, root, image, width, height);
+        do {
+            // Ignore ConfigureNotify/CreateNotify/MapNotify echoes for our own
+            // background window so XMoveWindow/XLowerWindow do not self-trigger.
+            Window ev_win = (event.type == ConfigureNotify) ? event.xconfigure.window
+                : (event.type == MapNotify) ? event.xmap.window
+                : (event.type == CreateNotify) ? event.xcreatewindow.window
+                : (event.type == ReparentNotify) ? event.xreparent.window
+                : None;
+            if (ev_win != image) relevant = 1;
+        } while (XPending(display) && (XNextEvent(display, &event), 1));
+        if (relevant) place_image(display, root, image, width, height);
     }
 }

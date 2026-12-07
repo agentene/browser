@@ -1,29 +1,20 @@
 // Unit tests for the gateway's side-effect-free pieces (node --test).
 
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { browserExitAction } from '../src/browser-exit.mjs';
-import { appId, intEnv } from '../src/config.mjs';
-import { broadcast } from '../src/console-live.mjs';
+import { appId } from '../src/config.mjs';
+import { broadcast, subscribe } from '../src/console-live.mjs';
 import { cdpOriginDenied, normalizeOrigin, parseAllowedOrigins } from '../src/cdp-origin.mjs';
 import { consoleDenied, consoleOriginDenied } from '../src/console-auth.mjs';
 import { requestPath } from '../src/respond.mjs';
 import { MAX_BUFFERED, connectionsTo } from '../src/util.mjs';
 import { adjustPrefs, cloned, cloneProfile } from '../src/profile.mjs';
 import { cookieKey, cookieParam, originTabs } from '../src/storage-sync.mjs';
-
-test('intEnv: default, integer, rejects junk', () => {
-  assert.equal(intEnv('X', 7, {}), 7);
-  assert.equal(intEnv('X', 7, { X: '' }), 7);
-  assert.equal(intEnv('X', 7, { X: '0' }), 0);
-  assert.equal(intEnv('X', 7, { X: '42' }), 42);
-  assert.throws(() => intEnv('X', 7, { X: '-1' }), /non-negative integer/);
-  assert.throws(() => intEnv('X', 7, { X: '1.5' }), /non-negative integer/);
-  assert.throws(() => intEnv('X', 7, { X: 'abc' }), /non-negative integer/);
-});
 
 test('appId matches the entrypoint convention', () => {
   assert.equal(appId('main'), 'cdp-main');
@@ -90,10 +81,15 @@ test('cdpOriginDenied: CDP_ALLOW_ORIGINS lists origins, * allows any', () => {
   assert.equal(normalizeOrigin('http://a.example:80'), 'http://a.example');
 });
 
-test('consoleOriginDenied: same host:port or no Origin only', () => {
+test('consoleOriginDenied: same origin (scheme + normalized host:port) or no Origin only', () => {
   assert.equal(consoleOriginDenied(req({ host: 'h:8080' })), null);
   assert.equal(consoleOriginDenied(req({ host: 'h:8080', origin: 'http://h:8080' })), null);
   assert.equal(consoleOriginDenied(req({ host: 'h:8080', origin: 'https://h:8080' })), null);
+  assert.equal(consoleOriginDenied(req({ host: 'EXAMPLE.COM:443', origin: 'https://example.com', 'x-forwarded-proto': 'https' })), null);
+  assert.equal(consoleOriginDenied(req({ host: 'example.com:80', origin: 'http://example.com', 'x-forwarded-proto': 'http' })), null);
+  assert.deepEqual(consoleOriginDenied(req({ host: 'example.com', origin: 'http://example.com', 'x-forwarded-proto': 'https' })), [403, 'cross-origin console connection']);
+  assert.deepEqual(consoleOriginDenied(req({ host: 'h:8080', origin: '' })), [403, 'cross-origin console connection']);
+  assert.deepEqual(consoleOriginDenied(req({ host: 'h:8080', origin: 'ftp://h:8080' })), [403, 'cross-origin console connection']);
   assert.deepEqual(consoleOriginDenied(req({ host: 'h:8080', origin: 'http://h:9222' })), [403, 'cross-origin console connection']);
   assert.deepEqual(consoleOriginDenied(req({ host: 'h:8080', origin: 'http://evil.example' })), [403, 'cross-origin console connection']);
   assert.deepEqual(consoleOriginDenied(req({ host: 'h:8080', origin: 'null' })), [403, 'cross-origin console connection']);
@@ -212,16 +208,25 @@ test('originTabs: one tab per http(s) origin', () => {
   ]), [['https://a.example', 'A'], ['http://b.example:8080', 'C']]);
 });
 
-test('broadcast: a console that does not keep up is dropped, not buffered for', () => {
-  const ws = (bufferedAmount) => ({
+test('broadcast: a console that does not keep up is dropped, not buffered for', async () => {
+  // two live subscribers, as the upgrade handler hands them in
+  const ws = (bufferedAmount) => Object.assign(new EventEmitter(), {
     readyState: 1, bufferedAmount, sent: [], terminated: false,
     send(m) { this.sent.push(m); },
+    close() { this.readyState = 3; this.emit('close'); },
     terminate() { this.terminated = true; },
   });
   const fast = ws(0);
   const slow = ws(MAX_BUFFERED + 1);
-  broadcast([{ t: 'gone', name: 'context-1' }], [fast, slow]);
-  assert.deepEqual(fast.sent, ['{"ops":[{"t":"gone","name":"context-1"}]}']);
-  assert.deepEqual(slow.sent, []);
-  assert.equal(slow.terminated, true);
+  await subscribe(fast);
+  await subscribe(slow);
+  try {
+    const gone = (w) => w.sent.filter((m) => m.includes('"gone"'));
+    fast.sent = [];
+    slow.sent = [];
+    broadcast([{ t: 'gone', name: 'context-1' }]);
+    assert.deepEqual(gone(fast), ['{"ops":[{"t":"gone","name":"context-1"}]}']);
+    assert.deepEqual(gone(slow), []);
+    assert.equal(slow.terminated, true);
+  } finally { fast.close(); slow.close(); }
 });

@@ -9,18 +9,12 @@ import { fileURLToPath } from 'node:url';
 
 const env = process.env;
 
-export function intEnv(name, fallback, source = env) {
-  const raw = source[name];
-  if (raw === undefined || raw === '') return fallback;
-  const n = Number(raw);
-  if (!Number.isInteger(n) || n < 0) throw new Error(`${name}=${raw} is not a non-negative integer`);
-  return n;
-}
-
 // Separate listeners for CDP and web management, in the same process. Neither
 // exposes a TCP port a page in the browser could open (pipe.mjs).
 export const CDP_SOCKET_PATH = env.CDP_GATEWAY_SOCKET || '/tmp/agentene/cdp-gateway.sock';
 export const CONSOLE_SOCKET_PATH = env.CONSOLE_SOCKET || '/tmp/agentene/console.sock';
+export const WEB_SESSION_SOCKET = env.WEB_SESSION_SOCKET || '';
+export const DESKTOP_WS_SOCKET = env.DESKTOP_WS_SOCKET || '';
 export const CONSOLE_ACTIONS = env.CDP_CONSOLE_ACTIONS !== 'false';
 export const CONSOLE_RESTART = env.CDP_CONSOLE_RESTART !== 'false';
 export const SETTINGS_FILE = env.CDP_GATEWAY_SETTINGS_FILE || '/browser/settings/settings.json';

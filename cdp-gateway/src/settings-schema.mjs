@@ -33,7 +33,8 @@ const languageLabels = {
 export const SCHEMA = {
   browser: {
     language: { default: 'auto', type: 'select', options: Object.keys(languageLabels), optionLabels: languageLabels,
-      scope: 'console', apply: 'next-start', valid: (v) => v === 'auto' || canonicalLanguage(v) !== null },
+      scope: 'console', apply: 'next-start', valid: (v) => v === 'auto' || canonicalLanguage(v) !== null,
+      normalize: (v) => (v === 'auto' ? 'auto' : canonicalLanguage(v)) },
   },
   contexts: {
     maxRunning: number(4, 1, 100, 'browser'),
@@ -89,7 +90,9 @@ export function resolve(schema, saved, warn = () => {}) {
     for (const [key, field] of Object.entries(fields)) {
       const v = isObject(saved?.[section]) ? saved[section][key] : undefined;
       if (v !== undefined && !field.valid(v)) warn(`invalid ${section}.${key}; using the default`);
-      result[section][key] = v !== undefined && field.valid(v) ? v : field.default;
+      result[section][key] = v !== undefined && field.valid(v)
+        ? (field.normalize ? field.normalize(v) : v)
+        : field.default;
     }
   }
   return result;

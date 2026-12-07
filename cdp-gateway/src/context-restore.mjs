@@ -5,31 +5,41 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { TabListing, pageInfos } from './targets.mjs';
-import { sleep } from './util.mjs';
+import { log, sleep } from './util.mjs';
 
 // Match the browser startup budget: discovering a target does not mean its
 // restored document (and sessionStorage namespace) is ready to be read.
 const RESTORE_TIMEOUT_MS = 15_000;
 
-async function evaluate(pipe, targetId, expression) {
-  const { sessionId } = await pipe.call('Target.attachToTarget', { targetId, flatten: true });
+function remainingMs(deadline, cap) {
+  if (!Number.isFinite(deadline)) return cap;
+  return Math.max(1, Math.min(cap, deadline - Date.now()));
+}
+
+async function evaluate(pipe, targetId, expression, deadline = Infinity) {
+  const { sessionId } = await pipe.call('Target.attachToTarget', { targetId, flatten: true }, { timeout: remainingMs(deadline, 15_000) });
   try {
-    const r = await pipe.call('Runtime.evaluate', { expression, returnByValue: true }, { sessionId, timeout: 2000 });
+    const r = await pipe.call('Runtime.evaluate', { expression, returnByValue: true }, { sessionId, timeout: remainingMs(deadline, 2000) });
     if (r.exceptionDetails) return null;
     return r.result?.value;
   } finally { await pipe.call('Target.detachFromTarget', { sessionId }).catch(() => {}); }
 }
 
-export async function captureTabs(context) {
+// deadline: the instant by which the tabs must all be read (makeRoom's
+// capacity wait); nothing checks it otherwise.
+export async function captureTabs(context, deadline = Infinity) {
   const { pipe, session } = context;
   const observer = new TabListing(pipe);
   const listing = await observer.read().finally(() => observer.close());
   const key = `__agentene_restore_${randomUUID()}`;
   const tabs = [];
   for (const tab of listing.tabs) {
+    // A snapshot is all tabs or none: one that runs out of time is abandoned
+    // here (the context stays running; the markers are never looked at again).
+    if (Date.now() > deadline) throw new Error(`snapshot timed out (${tabs.length}/${listing.tabs.length} tabs read)`);
     const id = context.logicalTarget(tab.id);
-    const window = await pipe.call('Browser.getWindowForTarget', { targetId: tab.id }).catch(() => null);
-    const marked = await evaluate(pipe, tab.id, `(() => { try { sessionStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(id)}); return true; } catch { return false; } })()`).catch(() => false);
+    const window = await pipe.call('Browser.getWindowForTarget', { targetId: tab.id }, { timeout: remainingMs(deadline, 15_000) }).catch(() => null);
+    const marked = await evaluate(pipe, tab.id, `(() => { try { sessionStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(id)}); return true; } catch { return false; } })()`, deadline).catch(() => false);
     tabs.push({ ...tab, id, window: window?.windowId ?? null, marked: marked === true });
   }
   const order = session ? [...session.targets.keys()] : [];
@@ -51,11 +61,13 @@ export async function parkSessionFiles(context) {
   const backup = path.join(context.dir, 'saved-session');
   await fs.rm(backup, { recursive: true, force: true });
   await fs.mkdir(backup, { recursive: true });
+  // Record the backup before moving files so a mid-loop rename failure still
+  // lets finishSessionFiles(context, false) move already-parked files back.
+  context.sessionBackup = backup;
   for (const name of await fs.readdir(directory)) {
     if (!name.startsWith('Sessions') && !/^(Current|Last) (Session|Tabs)$/.test(name)) continue;
     await fs.rename(path.join(directory, name), path.join(backup, name));
   }
-  context.sessionBackup = backup;
 }
 
 export async function finishSessionFiles(context, success) {
@@ -95,9 +107,11 @@ export async function restoreTabs(context, native) {
     const tabSessions = new Map();
     const deadline = Date.now() + RESTORE_TIMEOUT_MS;
     try {
-      while (Date.now() < deadline) {
+      while (Date.now() < deadline && !context.destroyed) {
         await attachRestoredTabs(pipe, tabSessions);
+        if (context.destroyed) break;
         for (const info of await pageInfos(pipe)) {
+          if (context.destroyed) break;
           if ([...found.values()].includes(info.targetId)) continue;
           // Chrome restores the selected tab in every window. Probe without
           // activating: cycling candidates changes those selections and fires
@@ -131,9 +145,12 @@ export async function restoreTabs(context, native) {
     for (const t of old) await pipe.call('Target.closeTarget', { targetId: t.targetId });
     if (native) context.restoreWarning = 'native tab identity could not be verified; restored URLs instead';
   }
-  // Remove only our marker, never clear the application's sessionStorage.
+  // Remove only our marker, never clear the application's sessionStorage. A
+  // page that cannot be reached for that (closed, busy) is no reason to fail
+  // the restore: the marker is read only under this snapshot's key.
   for (const p of pages.filter((p) => !p.navigate)) {
-    await evaluate(pipe, p.physical, `sessionStorage.removeItem(${JSON.stringify(snapshot.key)})`);
+    await evaluate(pipe, p.physical, `sessionStorage.removeItem(${JSON.stringify(snapshot.key)})`)
+      .catch((err) => log(`${context.name ?? 'context'}: tab ${p.id}: restore marker not removed: ${err.message}`));
   }
   return pages;
 }
