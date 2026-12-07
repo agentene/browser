@@ -351,11 +351,8 @@ Deployment parameters use environment variables; runtime preferences use web Set
 | --- | --- | --- |
 | `CHROME_VERSION` | `158.0.8127.107` | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) version (Stable channel by default; any version in the CfT known-good list works) |
 | `NODE_VERSION` | `26` | Node.js major (kept in sync by [`update-chrome-node.mjs`](#keeping-versions-in-sync)) |
-| `SELKIES_VERSION` | `2.2.1` | Selkies upstream release; its wheel and the pixelflux/pcmflux dependency wheels are fetched from the GitHub releases, and the webcam/gamepad interposers are built from the same tag's source (see [`Dockerfile`](Dockerfile)). Another version builds only together with its matching wheel `*_SHA256` arg: the build stops on the hash otherwise. Compose forwards this one but not the hashes — pass both with `docker compose build --build-arg …` (see the comment in [`compose.yaml`](compose.yaml)) |
-| `SELKIES_WHEEL_SHA256` | *(see [`Dockerfile`](Dockerfile))* | sha256 of the `selkies` release wheel |
-| `PIXELFLUX_VERSION`, `PCMFLUX_VERSION` | *(see [`Dockerfile`](Dockerfile))* | the `pixelflux` / `pcmflux` releases that match `SELKIES_VERSION` (the ones its release pins); their wheels are fetched from the GitHub releases |
-| `PIXELFLUX_SHA256`, `PCMFLUX_SHA256` | *(see [`Dockerfile`](Dockerfile))* | sha256 of those two release wheels |
-| `SELKIES_PYTAG` | *(see [`Dockerfile`](Dockerfile))* | Python tag the `pixelflux`/`pcmflux` wheels are fetched for: that of the base image's Python, so it moves only with a base-image bump |
+| `SELKIES_VERSION` | `2.3.0` | Selkies upstream release; its glibc release bundle (the standalone Rust server with `pixelflux`/`pcmflux`/`selkies-rtc` and the embedded HTML5 web client, plus the prebuilt webcam/gamepad interposers) is fetched from the GitHub release (see [`Dockerfile`](Dockerfile)). Another version builds only together with its matching `SELKIES_BUNDLE_SHA256` arg: the build stops on the hash otherwise. Compose forwards this one but not the hash — pass both with `docker compose build --build-arg …` (see the comment in [`compose.yaml`](compose.yaml)) |
+| `SELKIES_BUNDLE_SHA256` | *(see [`Dockerfile`](Dockerfile))* | sha256 of the `selkies` glibc release bundle tarball |
 | `TZ` | `UTC` | container timezone, exposed as `ENV TZ` (runtime-overridable; Compose does not forward it as a build arg — a `TZ` in `.env` applies at the next start, without a rebuild) |
 
 ```bash
@@ -608,13 +605,13 @@ What changes in this mode:
 docker compose build            # or: docker build -t agentene/browser .
 ```
 
-The [`Dockerfile`](Dockerfile) has three stages. Two small build stages compile what no package ships: the Selkies device interposers (the webcam/gamepad `LD_PRELOAD` libraries, built from the source archive of `SELKIES_VERSION`) and the patched `swaybg` together with the X11 background helper. The last stage is the `ubuntu:26.04` runtime image, one layer per concern: Node.js (the `browser` user is created here too), nginx, the desktop stack with Selkies' system dependencies (Xvfb, picom, labwc, PulseAudio, the Mesa / VA-API / Vulkan userland), the sha256-verified Selkies release wheels (installed with `pip --only-binary=:all:`), the CDP gateway's npm dependencies (`npm ci` from its lockfile), Chrome for Testing with its system dependencies and fonts, then the service sources and the supervisor (`COPY` layers). Chrome is downloaded straight from the official Chrome for Testing bucket (no Playwright involved); Selkies and its `pixelflux`/`pcmflux` dependencies come from their GitHub releases.
+The [`Dockerfile`](Dockerfile) has two stages. A small build stage compiles the patched `swaybg` together with the X11 background helper. The final stage is the `ubuntu:26.04` runtime image, one layer per concern: Node.js (the `browser` user is created here too), nginx, the desktop stack with Selkies' runtime dependencies (Xvfb, picom, labwc, PulseAudio, the Mesa / VA-API / Vulkan userland), the sha256-verified Selkies release bundle (the standalone Rust `selkies` executable with `pixelflux`/`pcmflux` and the web client compiled in, its bundled `libpulse`, and the prebuilt webcam/gamepad `LD_PRELOAD` interposers), the CDP gateway's npm dependencies (`npm ci` from its lockfile), Chrome for Testing with its system dependencies and fonts, then the service sources and the supervisor (`COPY` layers). Chrome is downloaded straight from the official Chrome for Testing bucket (no Playwright involved); Selkies comes from its GitHub release.
 
 The Chrome layer sits last among the heavy ones on purpose: `CHROME_VERSION` is the one pin that moves daily, so a bump rebuilds that layer alone — not Node, nginx, Selkies or the npm dependencies.
 
 What each download is checked against (the build args are in the table above):
 
-* The three Selkies release wheels (`selkies`, `pixelflux`, `pcmflux`) and the `swaybg` release archive are pinned by sha256 (`*_SHA256`), and pip installs only prebuilt wheels (`--only-binary=:all:`).
+* The Selkies glibc release bundle (`SELKIES_BUNDLE_SHA256`) and the `swaybg` release archive are pinned by sha256.
 * `chrome.zip` has no sha256, on purpose: Chrome for Testing publishes no checksums, and the pin moves daily. Instead the build checks the archive's own CRCs, that `chrome --version` reports exactly `CHROME_VERSION`, and that the started build answers the same version at `/json/version`.
 
 `docker build --check .` passes with no warnings.

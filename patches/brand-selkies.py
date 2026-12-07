@@ -1,51 +1,69 @@
-"""Set the bundled Selkies web client's tab, touch and installed-app metadata."""
+"""Generate localized desktop manifests and icon cache-bust metadata for nginx.
+
+Selkies 2.3+ embeds its HTML5 web client inside the binary and serves its icons
+from `--ui-icon`. nginx rewrites the entry page's title, manifest link and icon
+cache-bust query string with `sub_filter` and serves the English and Chinese
+web-app manifests generated here.
+"""
 import hashlib
 import json
+import struct
 import sys
-from importlib.resources import files
 from pathlib import Path
-
-from PIL import Image
 
 
 def fail(message):
-    sys.exit(f"brand-selkies: {message} — adapt patches/brand-selkies.py to this Selkies release")
+    sys.exit(f"brand-selkies: {message}")
 
 
-def replace_once(text, old, new, what):
-    """Replace the one place the upstream client has `old`; a release that
-    moved or reworded it fails the image build instead of shipping unbranded."""
-    count = text.count(old)
-    if count != 1:
-        fail(f"Selkies' index.html has {count} occurrences of {what} ({old!r}), expected 1")
-    return text.replace(old, new)
+def png_dimensions(data):
+    """Read (width, height) from a PNG's IHDR chunk without third-party libs."""
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        fail("logo is not a valid PNG file")
+    width, height = struct.unpack(">II", data[16:24])
+    if width <= 0 or height <= 0:
+        fail(f"invalid PNG dimensions: {width}x{height}")
+    return width, height
 
 
-web = files("selkies.selkies_web")
-logo = Path(sys.argv[1])
-png = logo.read_bytes()
-(web / "icon.png").write_bytes(png)
-with Image.open(logo) as image:
-    image.resize((512, 512), Image.Resampling.LANCZOS).save(web / "icon-512.png")
-    image.save(web / "favicon.ico")
+def main():
+    if len(sys.argv) != 3:
+        fail("usage: brand-selkies.py <logo.png> <output-dir>")
+    logo = Path(sys.argv[1])
+    out_dir = Path(sys.argv[2])
+    png = logo.read_bytes()
+    width, height = png_dimensions(png)
+    version = hashlib.sha256(png).hexdigest()[:12]
 
-# Give browsers that cached the upstream icons a fresh URL when the artwork changes.
-version = hashlib.sha256(png).hexdigest()[:12]
-index = web / "index.html"
-html = replace_once(index.read_text(), "<title>Selkies</title>", "<title>Browser</title>", "the tab title")
-chinese_manifest = "assets/manifest.zh-CN.json"
-html = replace_once(html, 'rel="manifest"', f'rel="manifest" data-zh-href="{chinese_manifest}"', "the manifest link")
-for name in ("icon.png", "icon-512.png"):
-    html = replace_once(html, f'href="{name}"', f'href="{name}?v={version}"', f"the {name} link")
-index.write_text(html)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "version").write_text(f"{version}\n", encoding="utf-8")
 
-manifest = json.loads((web / "manifest.json").read_text())
-if not isinstance(manifest.get("icons"), list) or not manifest["icons"]:
-    fail("Selkies' manifest.json lists no icons")
-# Extra desktop resources belong under assets/ so nested console prefixes stay usable.
-for filename, base, lang, title in (("manifest.json", "", "en-US", "Browser"),
-                                    (chinese_manifest, "../", "zh-CN", "浏览器")):
-    icons = [{**icon, "src": f"{base}{icon['src']}?v={version}"} for icon in manifest["icons"]]
-    localized = {**manifest, "lang": lang, "name": title, "short_name": title,
-                 "start_url": base or ".", "icons": icons}
-    (web / filename).write_text(json.dumps(localized, ensure_ascii=False))
+    # Extra desktop resources belong under assets/ so nested console prefixes stay usable.
+    base_manifest = {
+        "display": "fullscreen",
+        "background_color": "#000000",
+        "theme_color": "#000000",
+    }
+    for filename, base, lang, title in (
+        ("manifest.json", "", "en-US", "Browser"),
+        ("manifest.zh-CN.json", "../", "zh-CN", "浏览器"),
+    ):
+        localized = {
+            **base_manifest,
+            "lang": lang,
+            "name": title,
+            "short_name": title,
+            "start_url": base or ".",
+            "icons": [{
+                "src": f"{base}icon.png?v={version}",
+                "sizes": f"{width}x{height}",
+                "type": "image/png",
+            }],
+        }
+        (out_dir / filename).write_text(
+            json.dumps(localized, ensure_ascii=False), encoding="utf-8"
+        )
+
+
+if __name__ == "__main__":
+    main()

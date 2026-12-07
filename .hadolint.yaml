@@ -14,13 +14,9 @@ ignored:
   # package set so `docker build` picks up security updates. Rebuilds are not
   # meant to be bit-for-bit reproducible at the distro-package level (the
   # pieces that matter for reproducibility — Chrome for Testing, Node major,
-  # and the Selkies release wheels — ARE pinned).
+  # and the Selkies release bundle — ARE pinned).
   - DL3008
   # "commands that make no sense in a container" (kill, ps, ...): the chrome
   # layer runs a headless chrome once to capture its /json/protocol (the
   # browsers have no DevTools endpoint at runtime) and kills it again.
   - DL3001
-
-# DL3013 (pip version pinning) is deliberately NOT ignored: pip only installs
-# version- and sha256-pinned local release wheels (--only-binary=:all:), so an
-# unpinned package name sneaking onto a pip command line should fail the lint.

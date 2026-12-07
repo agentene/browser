@@ -58,11 +58,11 @@ CI's `verify` job additionally smoke-tests the web UI, the CDP gateway and the W
 
 | Path | Purpose |
 | --- | --- |
-| `Dockerfile` | Ubuntu runtime image (separate interposer and native background build stages): Node.js, Chrome for Testing, nginx, Xvfb/picom/labwc/PulseAudio, the CDP gateway's npm deps, the Selkies release wheels |
+| `Dockerfile` | Ubuntu runtime image (with a separate native background build stage): Node.js, Chrome for Testing, nginx, Xvfb/picom/labwc/PulseAudio, the CDP gateway's npm deps, the Selkies glibc release bundle |
 | `docker-entrypoint.sh` | PID-1 supervisor: Xvfb + picom (or labwc), PulseAudio, Selkies, Chromium (+ CDP gateway), nginx — a thin `main()` over the modules below |
 | `entrypoint/lib/` | supervisor modules, one per concern (`config.sh` holds the env knob reference + defaults, `nginx.sh` generates the nginx config) |
 | `entrypoint/helpers/` | service helpers (labwc helpers, window lock, screen follower, profile seeding); `x11-desktop-background.c` is compiled with warnings as errors in the Dockerfile |
-| `patches/` | Build-time swaybg fixes (`swaybg-memfd.patch`: checked anonymous buffers; `swaybg-center-surfaces.patch`: a solid color and image-sized subsurface instead of a full-screen bitmap; upstream archive + checksum pinned in `Dockerfile`), plus `brand-selkies.py` (titles, icons and manifests for the bundled Selkies web client) |
+| `patches/` | Build-time swaybg fixes (`swaybg-memfd.patch`: checked anonymous buffers; `swaybg-center-surfaces.patch`: a solid color and image-sized subsurface instead of a full-screen bitmap; upstream archive + checksum pinned in `Dockerfile`), plus `brand-selkies.py` (localized manifests and icon cache-bust metadata served alongside Selkies' embedded web client) |
 | `entrypoint/assets/` | static files the services use (`desktop-background.png` for the desktop background; `chrome-logo.png` for the Selkies web icons) |
 | `compose.yaml` | base compose file |
 | `compose.https.yaml`, `compose.gpu.yaml`, `compose.gpu-nvidia.yaml`, `compose.host.yaml` | opt-in overlays: HTTPS, Intel/AMD GPU, NVIDIA GPU, host networking |

@@ -14,16 +14,22 @@ selkies_start() {
     # TLS terminates at nginx, so selkies itself always serves plain HTTP on
     # the socket nginx proxies to. A unix socket, not a loopback port: a page
     # in the browser could open a loopback port's origin and use the desktop
-    # past nginx's login (config.sh). Authentication belongs to nginx: Basic
-    # Auth and token-based secure mode stay disabled even when extra args or
-    # native env settings request them. Automatic resizing is fixed and locked;
-    # zero manual dimensions prevent native overrides from enabling manual sizing.
+    # past nginx's login (config.sh). In Selkies 2.3+, an explicit --port /
+    # SELKIES_PORT or --https-port opens TCP listeners alongside --unix-socket,
+    # so they stay cleared after extra_args. Authentication belongs to nginx:
+    # Basic Auth and token-based secure mode stay disabled even when extra args
+    # or native env settings request them. Automatic resizing is fixed and
+    # locked; zero manual dimensions prevent native overrides from enabling
+    # manual sizing.
     start_service - \
         "${DROP[@]}" selkies \
         --unix-socket="${SELKIES_SOCKET}" \
         --subfolder="${BROWSER_SUBPATH}" \
         "${SELKIES_BACKEND_ARGS[@]}" \
         "${extra_args[@]}" \
+        --port= \
+        --https-port=0 \
+        --enable-https=false \
         --enable-resize='true|locked' \
         --manual-resolution='false|locked' --manual-width=0 --manual-height=0 \
         --audio-on-start=true \
@@ -86,16 +92,31 @@ selkies_media_defaults() {
     export SELKIES_WEBCAM_ON_START="${SELKIES_WEBCAM_ON_START:-false}"
     export SELKIES_GAMEPAD_ENABLED="${SELKIES_GAMEPAD_ENABLED:-true}"
     export SELKIES_GAMEPAD_ON_START="${SELKIES_GAMEPAD_ON_START:-false}"
-    # Tell selkies the browsers get the input interposer (chromium.sh), so
-    # uinput_gamepad=auto never also registers kernel pads where /dev/uinput
-    # happens to be writable: chromium would see every pad twice.
+    # Tell selkies the browsers get the input and webcam interposers
+    # (chromium.sh), so uinput_gamepad=auto never also registers kernel pads
+    # where /dev/uinput happens to be writable: chromium would see every pad
+    # twice.
     export SELKIES_INTERPOSER="${SELKIES_INTERPOSER:-/usr/local/lib/selkies-interposers/selkies_input_interposer.so}"
+    export SELKIES_WEBCAM_INTERPOSER="${SELKIES_WEBCAM_INTERPOSER:-/usr/local/lib/selkies-interposers/selkies_v4l2_interposer.so}"
+    # Brand the embedded web client's icons and dashboard title natively.
+    export SELKIES_UI_TITLE="${SELKIES_UI_TITLE:-Browser}"
+    export SELKIES_UI_ICON="${SELKIES_UI_ICON:-/usr/local/lib/docker-entrypoint/assets/chrome-logo.png}"
 }
 
 # Display-backend specific selkies flags, into SELKIES_BACKEND_ARGS.
 selkies_backend_args() {
     SELKIES_BACKEND_ARGS=()
-    [ "${DISPLAY_BACKEND}" = "wayland" ] || return 0
+    if [ "${DISPLAY_BACKEND}" != "wayland" ]; then
+        # On dual-GPU hosts (e.g. AMD/Intel + NVIDIA) with /dev/dri passthrough
+        # alone (no /dev/nvidiactl), selkies' auto-GPU probe picks the NVIDIA
+        # render node first and falls back to CPU x264; point it at the Mesa
+        # node instead unless the user chose an encode node or NVIDIA is live.
+        if gpu_has_mesa_node && [ ! -e /dev/nvidiactl ]; then
+            [ -n "${SELKIES_ENCODE_DRI:-}${DRI_NODE:-}" ] \
+                || SELKIES_BACKEND_ARGS+=(--encode-dri="${GPU_RENDER_NODE}")
+        fi
+        return 0
+    fi
     # Capture labwc (display-wayland.sh) as an external compositor: frames
     # come in by screencopy into GPU buffers the encoder reads in place, and
     # input/clipboard go back through labwc's virtual keyboard/pointer and

@@ -365,6 +365,7 @@ nginx_web_servers() {
     if [ "${ENABLE_SELKIES}" = "true" ]; then
         locations="${locations}
         location ${BROWSER_SUBPATH}/ {
+            proxy_request_buffering off;
             proxy_pass http://\$agentene_desktop_upstream;
         }
 $(nginx_web_entry_locations)"
@@ -457,21 +458,42 @@ nginx_html_filter() {
 EOF
 }
 
-# The desktop's entry page uses the configured console namespace for scripts.
+# The desktop's entry page uses the configured console namespace for scripts,
+# and brands Selkies' embedded index.html and localized web-app manifests.
 nginx_web_entry_locations() {
-    local scripts entry
+    local scripts entry brand_dir="/usr/local/share/agentene/brand" brand_ver="" brand_filters=""
     scripts="$(nginx_auth_script)<script src=\"${CONSOLE_SUBPATH}/i18n.js\" defer></script><script src=\"${CONSOLE_SUBPATH}/settings-ui.js\" defer></script><script src=\"${CONSOLE_SUBPATH}/panel.js\" defer></script>"
     if [ "${ENABLE_CDP}" = "true" ]; then
         scripts="${scripts}<script src=\"${CONSOLE_SUBPATH}/overlay.js\" defer></script>"
+    fi
+    if [ -r "${brand_dir}/version" ]; then
+        IFS= read -r brand_ver < "${brand_dir}/version"
+        brand_filters="
+            sub_filter 'href=\"icon.png\"' 'href=\"icon.png?v=${brand_ver}\"';
+            sub_filter 'href=\"icon-512.png\"' 'href=\"icon-512.png?v=${brand_ver}\"';"
     fi
     for entry in "${BROWSER_SUBPATH}/" "${BROWSER_SUBPATH}/index.html"; do
         cat <<EOF
         location = ${entry} {
 $(nginx_html_filter "${scripts}")
+            sub_filter '<title>Selkies</title>' '<title>Browser</title>';
+            sub_filter 'rel="manifest"' 'rel="manifest" data-zh-href="assets/manifest.zh-CN.json"';${brand_filters}
             proxy_pass http://unix:${SELKIES_SOCKET};
         }
 EOF
     done
+    if [ -r "${brand_dir}/manifest.json" ]; then
+        cat <<EOF
+        location = ${BROWSER_SUBPATH}/manifest.json {
+            default_type application/manifest+json;
+            alias ${brand_dir}/manifest.json;
+        }
+        location = ${BROWSER_SUBPATH}/assets/manifest.zh-CN.json {
+            default_type application/manifest+json;
+            alias ${brand_dir}/manifest.zh-CN.json;
+        }
+EOF
+    fi
 }
 
 # Map the public prefix to the console socket's fixed internal /console/.
