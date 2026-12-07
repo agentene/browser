@@ -115,7 +115,14 @@ export class ContextSession extends EventEmitter {
   localResult(msg, session) {
     switch (msg.method) {
       case 'Target.detachFromTarget': {
-        if (this.mode !== 'suspended') return undefined;
+        // Keep physical and logical sessions in sync during restoration or
+        // hibernation capture when the target session still exists; while
+        // closing an empty browser (or when the session is already gone),
+        // detach locally so cleanup never wakes a just-stopped browser.
+        if (this.sessions.has(msg.params?.sessionId)
+          && (this.mode === 'restoring' || (this.mode === 'quiescing' && this.context.state === 'hibernating'))) {
+          return undefined;
+        }
         const detached = new Set([msg.params?.sessionId]);
         for (const s of this.sessions.values()) if (detached.has(s.parent)) detached.add(s.id);
         for (const id of detached) {
@@ -151,7 +158,7 @@ export class ContextSession extends EventEmitter {
         return undefined;
       case 'Runtime.runIfWaitingForDebugger':
       case 'Page.screencastFrameAck':
-        return this.mode === 'suspended' ? {} : undefined;
+        return this.mode === 'suspended' || (this.mode === 'quiescing' && this.context.state === 'closing') ? {} : undefined;
     }
   }
 

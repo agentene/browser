@@ -509,3 +509,25 @@ test('journal size is a running sum that stays what serializing the whole journa
   j.clearWorld();
   assert.equal(j.bytes, whole());
 });
+
+test('Target.detachFromTarget while closing an empty browser does not wake it', () => {
+  let wakes = 0;
+  const context = { state: 'closing', wake() { wakes++; return Promise.resolve(); } };
+  const upstream = new EventEmitter();
+  upstream.close = () => {};
+  upstream.send = () => {};
+  const session = new ContextSession(context, upstream, wide);
+  session.entry('page-1', 'tab-1', 'page', '');
+  session.mode = 'quiescing';
+  const replies = [];
+  session.on('message', (data) => replies.push(JSON.parse(data)));
+
+  // Detaching both a still-tracked session and an already-detached session stays local.
+  session.send({ id: 1, method: 'Target.detachFromTarget', params: { sessionId: 'page-1' } });
+  session.send({ id: 2, method: 'Target.detachFromTarget', params: { sessionId: 'already-gone' } });
+  assert.equal(wakes, 0);
+  assert.equal(session.queue.length, 0);
+  assert.equal(session.sessions.has('page-1'), false);
+  assert.deepEqual(replies.filter((m) => m.id).map((m) => [m.id, m.result]), [[1, {}], [2, {}]]);
+  session.close();
+});
