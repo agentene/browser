@@ -48,13 +48,6 @@ services:
         # server, embedded HTML5 web client and device interposers) is fetched
         # from the GitHub release
         SELKIES_VERSION: "${SELKIES_VERSION:-2.3.0}"
-        # The Dockerfile verifies the release bundle by sha256
-        # (SELKIES_BUNDLE_SHA256), so another SELKIES_VERSION builds only
-        # together with the matching bundle hash. It is not forwarded from
-        # .env, so pass both on the command line:
-        #   docker compose build --build-arg SELKIES_VERSION=<version> \
-        #     --build-arg SELKIES_BUNDLE_SHA256=<sha256>
-        # (a SELKIES_VERSION in .env alone stops the build on that check)
       # TZ is not a build arg on purpose. It is a runtime setting: a TZ in
       # .env reaches the container through env_file below and overrides the
       # image's TZ without a rebuild (the Dockerfile's build arg only bakes

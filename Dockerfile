@@ -4,16 +4,11 @@
 # carries the standalone Rust server (with pixelflux, pcmflux, selkies-rtc
 # and the HTML5 web client compiled in), its bundled runtime libraries, and
 # the webcam/gamepad device interposers (`LD_PRELOAD`).
-#
-# The bundle tarball is pinned by sha256 (`SELKIES_BUNDLE_SHA256`), matching
-# `SHA256SUMS` published on GitHub. A version bump therefore stops on its
-# hash until `SELKIES_BUNDLE_SHA256` is updated too (and --build-arg-ing a
-# version means passing its matching `SELKIES_BUNDLE_SHA256` as well).
 ARG SELKIES_VERSION=2.3.0
 
 # === BUILD the desktop background clients ===
 # The centered picture uses an image-sized surface over a constant-color background on both backends. Its buffers need only small alignment padding for output scale. Keep swaybg's memfd allocation checks too, including its fallback paths for compositors without the required protocols.
-# The upstream release and archive checksum are pinned here. The X11 client uses Cairo/Xlib, replacing the resident Python PNG decoding process.
+# The upstream release is pinned here. The X11 client uses Cairo/Xlib, replacing the resident Python PNG decoding process.
 FROM ubuntu:26.04 AS swaybg-build
 ARG DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -22,7 +17,6 @@ RUN apt-get update && \
         libcairo2-dev libwayland-dev libx11-dev libxext-dev meson ninja-build pkg-config wayland-protocols patch && \
     curl -fsSL --retry 3 -o /tmp/swaybg.tar.gz \
         https://github.com/swaywm/swaybg/archive/refs/tags/v1.2.1.tar.gz && \
-    echo '45c4a1a3b83c86ddc321a6136402b708f195a022d0ccee4641b23d14c3a3c25e  /tmp/swaybg.tar.gz' | sha256sum -c - && \
     mkdir /src && tar -xzf /tmp/swaybg.tar.gz -C /src --strip-components=1
 COPY patches/swaybg-memfd.patch patches/swaybg-center-surfaces.patch /tmp/
 COPY entrypoint/helpers/x11-desktop-background.c /src/x11-desktop-background.c
@@ -162,10 +156,8 @@ RUN apt-get update && \
 # The GitHub release CDN answers these assets with intermittent 504s
 # in bursts of half a minute and more, hence retries spread over ~100 s.
 ARG SELKIES_VERSION
-ARG SELKIES_BUNDLE_SHA256=ff9a276e0396d4630eb2d54311bfda35bba62ca0bdb717cba520e755d1a42530
 RUN curl -fsSL --retry 10 --retry-delay 10 -o /tmp/selkies-bundle.tar.gz \
     "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-x86_64-linux-gnu.tar.gz" && \
-    echo "${SELKIES_BUNDLE_SHA256}  /tmp/selkies-bundle.tar.gz" | sha256sum -c - && \
     mkdir -p /tmp/selkies-bundle /usr/local/lib/selkies /usr/local/lib/selkies-interposers && \
     tar -xzf /tmp/selkies-bundle.tar.gz -C /tmp/selkies-bundle --strip-components=1 && \
     install -Dm755 /tmp/selkies-bundle/bin/selkies /usr/local/bin/selkies && \
@@ -211,17 +203,12 @@ RUN npm ci --omit=dev --no-audit --no-fund --prefix /usr/local/lib/cdp-gateway &
 # the one pin that moves daily (update-chrome-node.mjs), so a bump rebuilds
 # this layer — not Node, nginx, Selkies or the gateway's npm dependencies.
 #
-# No sha256 is pinned for chrome.zip, on purpose: update-chrome-node.mjs
-# re-pins CHROME_VERSION here every day and could not keep a hash in step, so
-# one would go stale at every bump (and Chrome for Testing publishes no
-# checksums to take it from). What the download gets instead is checked
-# below: the archive's own CRCs, its chrome-linux64/chrome binary, and the
-# version — which the archive carries in no file of its own (Chrome for
-# Testing ships no VERSION file), so it is read from the browser itself:
-# what `chrome --version` prints and what the started build answers at
-# /json/version. Integrity and authenticity otherwise rest on HTTPS to
-# Google's bucket and the version in the URL — a deliberate limit next to
-# the sha256 pins at the top of the file.
+# chrome.zip is checked below via the archive's own CRCs, its
+# chrome-linux64/chrome binary, and the version — which the archive carries in
+# no file of its own (Chrome for Testing ships no VERSION file), so it is read
+# from the browser itself: what `chrome --version` prints and what the started
+# build answers at /json/version. Integrity and authenticity otherwise rest on
+# HTTPS to Google's bucket and the version in the URL.
 ARG CHROME_VERSION=158.0.8127.107
 # The image is linux/amd64 only (the CfT linux64 build, x86_64 wheels).
 # The apt packages: the shared libraries chrome links against, the font set

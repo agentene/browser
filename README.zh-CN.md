@@ -351,8 +351,7 @@ Web 登录作用于桌面和控制台的 Web 监听端口。`PORT_FORWARDS` 转�
 | --- | --- | --- |
 | `CHROME_VERSION` | `158.0.8127.107` | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) 版本(默认钉 Stable 通道;CfT known-good 列表中的任意版本均可) |
 | `NODE_VERSION` | `26` | Node.js 主版本(由 [`update-chrome-node.mjs`](#版本联动脚本) 保持同步) |
-| `SELKIES_VERSION` | `2.3.0` | Selkies 上游 release;其 glibc 发布包(内置 `pixelflux`/`pcmflux`/`selkies-rtc` 与 HTML5 Web 客户端的独立 Rust 服务端,以及预编译的摄像头/手柄 interposer)从 GitHub release 下载(见 [`Dockerfile`](Dockerfile))。换版本时必须同时给出匹配的 `SELKIES_BUNDLE_SHA256` 参数,否则构建会卡在哈希校验上。Compose 只转发这一个参数、不转发哈希 —— 请用 `docker compose build --build-arg …` 一并传入(见 [`compose.yaml`](compose.yaml) 中的注释) |
-| `SELKIES_BUNDLE_SHA256` | *(见 [`Dockerfile`](Dockerfile))* | `selkies` glibc 发布压缩包的 sha256 |
+| `SELKIES_VERSION` | `2.3.0` | Selkies 上游 release;其 glibc 发布包(内置 `pixelflux`/`pcmflux`/`selkies-rtc` 与 HTML5 Web 客户端的独立 Rust 服务端,以及预编译的摄像头/手柄 interposer)从 GitHub release 下载(见 [`Dockerfile`](Dockerfile)) |
 | `TZ` | `UTC` | 容器时区,以 `ENV TZ` 暴露(运行时可覆盖;Compose 不把它作为构建参数转发 —— `.env` 里的 `TZ` 在下次启动时生效，无需重新构建) |
 
 ```bash
@@ -604,14 +603,14 @@ COMPOSE_FILE=compose.yaml:compose.host.yaml
 docker compose build            # 或:docker build -t agentene/browser .
 ```
 
-[`Dockerfile`](Dockerfile) 共两个 stage。一个小的构建 stage 编译打过补丁的 `swaybg` 和 X11 背景 helper。最后一个 stage 是 `ubuntu:26.04` 运行镜像,每一层各管一件事:Node.js(`browser` 用户也在这一层创建)、nginx、桌面栈及 Selkies 的运行时依赖(Xvfb、picom、labwc、PulseAudio、Mesa / VA-API / Vulkan 用户态)、经 sha256 校验的 Selkies 发布包(编译内置 `pixelflux`/`pcmflux` 与 Web 客户端的独立 Rust `selkies` 可执行文件、随包携带的 `libpulse` 以及预编译的摄像头/手柄 `LD_PRELOAD` interposer)、CDP 网关的 npm 依赖(按 lockfile `npm ci`)、Chrome for Testing 及其系统依赖和字体,最后是各服务的源码和监管脚本(`COPY` 层)。Chrome 直接从 Chrome for Testing 官方存储桶下载(不经过 Playwright);Selkies 从其 GitHub release 下载。
+[`Dockerfile`](Dockerfile) 共两个 stage。一个小的构建 stage 编译打过补丁的 `swaybg` 和 X11 背景 helper。最后一个 stage 是 `ubuntu:26.04` 运行镜像,每一层各管一件事:Node.js(`browser` 用户也在这一层创建)、nginx、桌面栈及 Selkies 的运行时依赖(Xvfb、picom、labwc、PulseAudio、Mesa / VA-API / Vulkan 用户态)、钉住版本的 Selkies 发布包(编译内置 `pixelflux`/`pcmflux` 与 Web 客户端的独立 Rust `selkies` 可执行文件、随包携带的 `libpulse` 以及预编译的摄像头/手柄 `LD_PRELOAD` interposer)、CDP 网关的 npm 依赖(按 lockfile `npm ci`)、Chrome for Testing 及其系统依赖和字体,最后是各服务的源码和监管脚本(`COPY` 层)。Chrome 直接从 Chrome for Testing 官方存储桶下载(不经过 Playwright);Selkies 从其 GitHub release 下载。
 
 Chrome 层刻意排在所有大层之后：`CHROME_VERSION` 是唯一每天都会变的钉版，升级时只重建这一层 —— Node、nginx、Selkies 和 npm 依赖都不动。
 
 各项下载分别用什么校验(构建参数见上面的表格):
 
-* Selkies glibc 发布包(`SELKIES_BUNDLE_SHA256`)与 `swaybg` 发布包按 sha256 钉住。
-* `chrome.zip` 故意不钉 sha256：Chrome for Testing 不公布校验和，而且钉版每天都在变。作为替代，构建时检查压缩包自带的 CRC、`chrome --version` 输出的正好是 `CHROME_VERSION`，以及启动后的构建在 `/json/version` 里报告同一版本。
+* Selkies 在构建期校验动态库解析(`ldd` / `ldconfig`)、`selkies --version` 与 `SELKIES_VERSION` 匹配以及内置 Web 客户端存在。
+* `chrome.zip` 在构建期检查压缩包自带的 CRC、`chrome --version` 输出的正好是 `CHROME_VERSION`，以及启动后的构建在 `/json/version` 里报告同一版本。
 
 `docker build --check .` 通过,无警告。
 
