@@ -126,7 +126,7 @@ RUN apt-get update && \
 # wlrctl raises a window for the CDP console. The background clients built above paint the desktop (entrypoint/lib/desktop-background.sh).
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-    python3 xvfb x11-xserver-utils picom python3-xlib \
+    python3 x11-xserver-utils picom python3-xlib \
     labwc wlr-randr wlrctl pulseaudio \
     libx11-xcb1 libegl1 libgl1 libva2 libva-drm2 libvulkan1 \
     libwayland-client0 libwayland-server0 \
@@ -142,14 +142,23 @@ RUN apt-get update && \
 # nothing is baked here on purpose: a static copy would make the loader
 # enumerate the GPU twice (verified: GPU0/GPU1 duplicates).
 
-# Step 2: the Selkies 2.3+ native Rust server and device interposers,
-# installed from the official upstream glibc release bundle (docs.selkies.io).
+# Step 2: the Selkies 2.3+ native Rust server, patched XLibre Xvfb and device
+# interposers, installed from the official upstream glibc release bundle
+# (docs.selkies.io).
 # Selkies 2.3+ is a single Rust executable linking pixelflux, pcmflux and
 # selkies-rtc directly with the HTML5 web client compiled in (no Python
-# runtime or pip needed); its release bundle also carries the bundled
-# libpulse libraries (loaded via $ORIGIN/../lib/selkies) and the prebuilt
-# webcam/gamepad LD_PRELOAD interposers (selkies_v4l2_interposer.so,
-# selkies_input_interposer.so and fake-udev's libudev.so.1.0.0-fake).
+# runtime or pip needed); its release bundle also carries:
+#   * the bundled libpulse and libglvnd libraries (loaded via
+#     $ORIGIN/../lib/selkies and $ORIGIN/../../lib/selkies);
+#   * the patched XLibre Xvfb (SELKIES-FRAMEBUFFER zero-copy shared memfd on
+#     CPU, glamor/DRI3 + SELKIES-SEMAPHORE on GPU, dynamic RandR framebuffer
+#     resize) plus its relative xkbcomp and xkb data under
+#     /usr/local/libexec/selkies and /usr/local/share/selkies/xkb;
+#   * NVIDIA's X11 EGL external platform (libnvidia-egl-{xcb,xlib}.so.1) so
+#     an injected NVIDIA driver works with Xvfb's glamor/DRI3;
+#   * the prebuilt webcam/gamepad LD_PRELOAD interposers
+#     (selkies_v4l2_interposer.so, selkies_input_interposer.so and fake-udev's
+#     libudev.so.1.0.0-fake).
 # The interposers go into a private directory so fake-udev's libudev.so.1
 # never shadows the system libudev for non-Chromium processes; the entrypoint
 # preloads them into Chromium only (entrypoint/lib/chromium.sh).
@@ -158,20 +167,35 @@ RUN apt-get update && \
 ARG SELKIES_VERSION
 RUN curl -fsSL --retry 10 --retry-delay 10 -o /tmp/selkies-bundle.tar.gz \
     "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-x86_64-linux-gnu.tar.gz" && \
-    mkdir -p /tmp/selkies-bundle /usr/local/lib/selkies /usr/local/lib/selkies-interposers && \
+    mkdir -p /tmp/selkies-bundle /usr/local/lib/selkies /usr/local/libexec/selkies \
+        /usr/local/share/selkies /usr/local/lib/selkies-interposers \
+        /usr/share/egl/egl_external_platform.d && \
     tar -xzf /tmp/selkies-bundle.tar.gz -C /tmp/selkies-bundle --strip-components=1 && \
     install -Dm755 /tmp/selkies-bundle/bin/selkies /usr/local/bin/selkies && \
     find /tmp/selkies-bundle/lib/selkies -maxdepth 1 \( -type f -o -type l \) \
         -exec cp -a {} /usr/local/lib/selkies/ \; && \
+    cp -a /tmp/selkies-bundle/libexec/selkies/Xvfb \
+        /tmp/selkies-bundle/libexec/selkies/xkbcomp \
+        /usr/local/libexec/selkies/ && \
+    cp -a /tmp/selkies-bundle/share/selkies/xkb /usr/local/share/selkies/ && \
+    ln -sf /usr/local/libexec/selkies/Xvfb /usr/local/bin/Xvfb && \
+    install -m755 /tmp/selkies-bundle/lib/selkies/egl-x11/libnvidia-egl-*.so.1 \
+        /usr/lib/x86_64-linux-gnu/ && \
+    install -m644 /tmp/selkies-bundle/share/selkies/egl/egl_external_platform.d/*.json \
+        /usr/share/egl/egl_external_platform.d/ && \
     install -m755 /tmp/selkies-bundle/lib/selkies/preload/selkies_v4l2_interposer.so \
         /tmp/selkies-bundle/lib/selkies/preload/selkies_input_interposer.so \
         /usr/local/lib/selkies-interposers/ && \
     install -m755 /tmp/selkies-bundle/lib/selkies/preload/libudev.so.1.0.0-fake \
         /usr/local/lib/selkies-interposers/libudev.so.1 && \
     rm -rf /tmp/selkies-bundle /tmp/selkies-bundle.tar.gz && \
-    # smoke-test the server binary, interposers, runtime dlopen libraries,
-    # exact version, embedded web client and resize subcommand
+    # smoke-test the server binary, patched Xvfb, interposers, runtime dlopen
+    # libraries, exact version, embedded web client and resize subcommand
     for elf in /usr/local/bin/selkies \
+        /usr/local/libexec/selkies/Xvfb \
+        /usr/local/libexec/selkies/xkbcomp \
+        /usr/lib/x86_64-linux-gnu/libnvidia-egl-xcb.so.1 \
+        /usr/lib/x86_64-linux-gnu/libnvidia-egl-xlib.so.1 \
         /usr/local/lib/selkies-interposers/selkies_v4l2_interposer.so \
         /usr/local/lib/selkies-interposers/selkies_input_interposer.so \
         /usr/local/lib/selkies-interposers/libudev.so.1; do \
@@ -180,6 +204,10 @@ RUN curl -fsSL --retry 10 --retry-delay 10 -o /tmp/selkies-bundle.tar.gz \
     for lib in libgbm.so.1 libva.so.2 libva-drm.so.2 libdrm.so.2 libEGL.so.1 libvulkan.so.1 libwayland-server.so.0; do \
         ldconfig -p | awk '{print $1}' | grep -qxF "${lib}" || { echo "missing ${lib}" >&2; exit 1; }; \
     done && \
+    test -f /usr/local/share/selkies/xkb/rules/evdev && \
+    xvfb_help="$(Xvfb -help 2>&1 || true)" && \
+    printf '%s\n' "${xvfb_help}" | grep -q -- '-glamor' && \
+    printf '%s\n' "${xvfb_help}" | grep -qF 'CRTCs per screen' && \
     selkies --help >/dev/null && \
     selkies --version | head -n1 | grep -qE "^selkies ${SELKIES_VERSION}( |$)" && \
     selkies --version | grep -qF "web client: embedded (" && \

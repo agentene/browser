@@ -79,10 +79,6 @@ config_display() {
     # Working size, split once for the display/selkies/chromium modules.
     SCREEN_WIDTH="${SCREEN_GEOMETRY%%x*}"
     SCREEN_HEIGHT="$(printf '%s' "${SCREEN_GEOMETRY}" | cut -dx -f2)"
-    # RandR ceiling (WxHxD) the Xvfb screen is created at, giving Selkies'
-    # browser-driven resize room to grow past SCREEN_GEOMETRY; matches the
-    # official `selkies session` framebuffer (8192x4096).
-    SCREEN_GEOMETRY_MAX="8192x4096x24"
 
     # Strictly true or false, like ENABLE_AUTH — the two values the CDP
     # gateway and the auth service decide on as well. The entrypoint tests

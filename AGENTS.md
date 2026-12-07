@@ -17,7 +17,7 @@ runtime smoke tests.
 
 | Path | Role |
 | --- | --- |
-| `Dockerfile` | ubuntu:26.04 runtime image (with a separate native background build stage): Node.js, pinned Chrome for Testing (Stable, downloaded straight from the CfT bucket — no Playwright involved; its layer sits last of the heavy ones so the daily bump rebuilds nothing else), nginx, Xvfb/picom/labwc/PulseAudio, the CDP gateway's npm deps, and the pinned Selkies glibc release bundle (standalone Rust server linking pixelflux/pcmflux/selkies-rtc with the web client embedded, plus prebuilt interposers). **Source of truth for pinned versions.** |
+| `Dockerfile` | ubuntu:26.04 runtime image (with a separate native background build stage): Node.js, pinned Chrome for Testing (Stable, downloaded straight from the CfT bucket — no Playwright involved; its layer sits last of the heavy ones so the daily bump rebuilds nothing else), nginx, picom/labwc/PulseAudio, the CDP gateway's npm deps, and the pinned Selkies glibc release bundle (standalone Rust server linking pixelflux/pcmflux/selkies-rtc with the web client embedded, patched XLibre Xvfb with glamor/DRI3 and `SELKIES-FRAMEBUFFER`, NVIDIA X11 EGL platform libs, and prebuilt interposers). **Source of truth for pinned versions.** |
 | `docker-entrypoint.sh` | PID-1 supervisor, kept thin: passthrough mode, sources the modules below, runs the stages labwc (or Xvfb → picom) → PulseAudio → Selkies → Chromium (+ CDP gateway) → nginx, then supervises |
 | `entrypoint/lib/*.sh` | The supervisor's modules, one per concern (installed to `/usr/local/lib/docker-entrypoint/lib`): `common` (log/die/helpers: `wait_until`, `wait_within` — a wall-clock budget for probes that may hang —, `give_to_run_user`, the address checks `ipv4_literal_ok`/`ipv6_literal_ok`, `sockets_init`), `config` (**the env knob reference + defaults/validation** — the `ENABLE_*` switches take strictly `true`/`false`, `LISTEN_ADDR` is a literal address without a port, anything else `die`s at start; a few module-local knobs — `SELKIES_EXTRA_ARGS`, `RUN_USER`, `CHROME_BIN` — are defaulted in their own module; settings the image fixes on purpose (data/TLS paths, X11 tuning, …) are constants there, not knobs), `privileges` (RUN_USER → `DROP`; the run user keeps its own supplementary groups plus the GPU device groups), `settings` (the CDP console's persisted settings, `/browser/settings/settings.json` — shared schema, live application and pending restarts; no preference env knobs), `auth` (web login controlled by `ENABLE_AUTH`, and independent CDP API key checks), `supervisor` (`start_service`, `drop_if_dead`, traps, the wait loop; `STOP_HOOKS` for orderly shutdowns, and `TICK_HOOKS` — a hook the wait loop runs on every pass until it succeeds, used by `selkies` to open its socket once it is bound), `gpu`, `display-x11`, `display-wayland`, `desktop-background` (the fixed background picture, both backends), `audio` (PulseAudio), `selkies`, `chromium`, `cdp-gateway`, `tls`, `nginx` (**generates `/tmp/nginx/nginx.conf` at every container start**; validates the `PORT_FORWARDS` entries right after `config_load`, before any service starts). Function definitions only — no side effects at source time |
 | `entrypoint/helpers/` | Standalone helpers the services run (labwc cursor theme + startup hook, window lock, X11 screen follower, the native X11 background in `x11-desktop-background.c`, the new-windows-to-the-front switch, chromium prefs seeding). The C helper is compiled with warnings as errors in the Dockerfile; scripts are installed directly |
@@ -116,9 +116,11 @@ node update-chrome-node.mjs --node 22        # force the Node major
 2. **A `SELKIES_VERSION` bump** installs the single glibc release bundle
    (`selkies-${SELKIES_VERSION}-x86_64-linux-gnu.tar.gz`) which carries the
    standalone Rust server (linking `pixelflux`, `pcmflux`, `selkies-rtc` and
-   the embedded web client), its bundled `libpulse`, and the prebuilt
-   interposers. No sha256 hash is pinned; the build verifies the installed
-   binary's version, embedded web client, and shared libraries directly.
+   the embedded web client), the patched XLibre `Xvfb` (with `xkbcomp`, `xkb`
+   data, glamor/DRI3 and `SELKIES-FRAMEBUFFER`), NVIDIA's X11 EGL platform
+   libs, bundled `libpulse`/glvnd, and the prebuilt interposers. No sha256
+   hash is pinned; the build verifies the installed binaries' version,
+   embedded web client, `-glamor` Xvfb flags, and shared libraries directly.
 3. **There is no static nginx config in the repo.** Listener/proxy/TLS
    changes go into the heredocs in `entrypoint/lib/nginx.sh` (certificates:
    `entrypoint/lib/tls.sh`) that generate `/tmp/nginx/nginx.conf`;

@@ -67,7 +67,8 @@ docker run ─┬─ labwc       virtual Wayland desktop (Xvfb with DISPLAY_BACK
 | Selkies             | [pinned release](Dockerfile) | HTML5 remote desktop (web client, signaling, streaming)                 |
 | nginx               | Ubuntu package               | front door: web UI (HTTP/HTTPS) + CDP endpoint, WebSocket-capable       |
 | labwc               | Ubuntu package               | headless Wayland desktop, the default (`DISPLAY_BACKEND=wayland`)       |
-| Xvfb / PulseAudio   | Ubuntu packages              | X11 display (`DISPLAY_BACKEND=x11`) + audio for the stream              |
+| Xvfb                | Selkies bundle               | patched XLibre Xvfb for X11 (`DISPLAY_BACKEND=x11`: zero-copy `SELKIES-FRAMEBUFFER` / glamor + DRI3) |
+| PulseAudio          | Ubuntu package               | audio server for the stream                                             |
 
 nginx is the single public front door and every proxy speaks WebSocket (required by both CDP and Selkies signaling). Nothing behind it listens on a TCP port, not even on loopback: Selkies, the console, CDP and the auth service sit on unix sockets in `/tmp/agentene` (`selkies.sock`, `console.sock`, `cdp-gateway.sock`, `auth.sock`), and the browsers speak CDP with the gateway over a pipe (`--remote-debugging-pipe`) — they have no DevTools port at all. A loopback port would be reachable from inside the browser: a page opened at its address could talk to what listens there past nginx's login and the gateway's checks.
 
@@ -605,13 +606,13 @@ What changes in this mode:
 docker compose build            # or: docker build -t agentene/browser .
 ```
 
-The [`Dockerfile`](Dockerfile) has two stages. A small build stage compiles the patched `swaybg` together with the X11 background helper. The final stage is the `ubuntu:26.04` runtime image, one layer per concern: Node.js (the `browser` user is created here too), nginx, the desktop stack with Selkies' runtime dependencies (Xvfb, picom, labwc, PulseAudio, the Mesa / VA-API / Vulkan userland), the pinned Selkies release bundle (the standalone Rust `selkies` executable with `pixelflux`/`pcmflux` and the web client compiled in, its bundled `libpulse`, and the prebuilt webcam/gamepad `LD_PRELOAD` interposers), the CDP gateway's npm dependencies (`npm ci` from its lockfile), Chrome for Testing with its system dependencies and fonts, then the service sources and the supervisor (`COPY` layers). Chrome is downloaded straight from the official Chrome for Testing bucket (no Playwright involved); Selkies comes from its GitHub release.
+The [`Dockerfile`](Dockerfile) has two stages. A small build stage compiles the patched `swaybg` together with the X11 background helper. The final stage is the `ubuntu:26.04` runtime image, one layer per concern: Node.js (the `browser` user is created here too), nginx, the desktop stack with Selkies' runtime dependencies (picom, labwc, PulseAudio, the Mesa / VA-API / Vulkan userland), the pinned Selkies release bundle (the standalone Rust `selkies` executable with `pixelflux`/`pcmflux` and the web client compiled in, its patched XLibre `Xvfb` with glamor/DRI3 and `SELKIES-FRAMEBUFFER`, bundled `libpulse`/glvnd, NVIDIA X11 EGL platform libraries, and the prebuilt webcam/gamepad `LD_PRELOAD` interposers), the CDP gateway's npm dependencies (`npm ci` from its lockfile), Chrome for Testing with its system dependencies and fonts, then the service sources and the supervisor (`COPY` layers). Chrome is downloaded straight from the official Chrome for Testing bucket (no Playwright involved); Selkies comes from its GitHub release.
 
 The Chrome layer sits last among the heavy ones on purpose: `CHROME_VERSION` is the one pin that moves daily, so a bump rebuilds that layer alone — not Node, nginx, Selkies or the npm dependencies.
 
 What each download is checked against (the build args are in the table above):
 
-* Selkies is checked at build time for resolved shared libraries (`ldd` / `ldconfig`), an exact `selkies --version` match to `SELKIES_VERSION`, and its embedded web client.
+* Selkies is checked at build time for resolved shared libraries (`ldd` / `ldconfig`), an exact `selkies --version` match to `SELKIES_VERSION`, its embedded web client, and the patched XLibre `Xvfb` (`-glamor` and multi-CRTC support).
 * `chrome.zip` is checked for intact archive CRCs, that `chrome --version` reports exactly `CHROME_VERSION`, and that the started build answers the same version at `/json/version`.
 
 `docker build --check .` passes with no warnings.
