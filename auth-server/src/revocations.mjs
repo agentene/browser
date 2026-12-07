@@ -1,4 +1,4 @@
-// Sessions ended by a logout, in memory only.
+// Sessions ended by a logout, persisted beside AUTH_FILE across restarts.
 //
 // The sessions are stateless by design (secrets.mjs): a token is good while
 // its signature verifies, its user is the configured one and it has not
@@ -8,11 +8,10 @@
 // login keeps across its renewals, so a token renewed before the logout
 // ends with it.
 //
-// The set lives in the process, nothing else does: a restart of the service
-// clears it, and a restart rotates nothing else either (the tokens are
-// stateless by design), so a session that was logged out is good again
-// after one — for as long as its token lasts. A login change needs no
-// entry: its new signing secret ends every session by itself.
+// When given a backing file (`${AUTH_FILE}.revocations`, mode 0600, written
+// atomically with fsync), unexpired digests survive service and container
+// restarts (such as a console Restart) instead of resurrecting logged-out
+// cookies. A login change rotates the signing secret and clears the file.
 //
 // Keyed by a digest of the session id, the way the API key is stored as a
 // digest: the set never holds what a cookie carries. An entry lives until

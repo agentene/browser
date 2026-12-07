@@ -156,7 +156,7 @@
       home: '返回', signInFirst: '请先登录。',
     },
   };
-  const LANG_KEY = 'cdp-console-lang'; // shared with the CDP console
+  const LANG_KEY = 'cdp-console-lang'; // remembered for the standalone auth pages
   let lang = '';
   try { lang = localStorage.getItem(LANG_KEY) || ''; } catch { /* storage blocked */ }
   if (!STRINGS[lang]) lang = navigator.languages?.find((l) => /^(zh|en)\b/i.test(l))?.slice(0, 2).toLowerCase() || 'en';

@@ -219,12 +219,13 @@ services:
       # Probe the console and every enabled public service without starting
       # Chromium. A protected endpoint's 401 counts as ready. Container-side
       # listen ports are independent of Docker's host-side published ports.
-      # The script makes up to three probes of 2 s each (curl --max-time 2),
-      # so it can take over 6 s when answers are slow to time out: the
-      # timeout stays above that or the probe is killed before it can fail.
+      # The script makes up to six probes of 2 s each (curl --max-time 2,
+      # public listeners plus their internal unix sockets), so it can take
+      # over 12 s when answers are slow to time out: the timeout stays above
+      # that or the probe is killed before it can fail.
       test: ["CMD", "/usr/local/lib/docker-entrypoint/helpers/healthcheck.sh"]
       interval: 30s
-      timeout: 10s
+      timeout: 15s
       retries: 3
       start_period: 20s
 

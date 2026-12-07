@@ -240,12 +240,14 @@ export class AuthStore {
   }
 
   // Rotate the session secret with the credentials. While scrypt runs,
-  // another request may finish setup or update the independent CDP key.
-  async setLogin(username, password) {
+  // another request may finish setup, log out the caller, or update the
+  // independent CDP key.
+  async setLogin(username, password, canCommit) {
     const code = usernameProblem(username) || passwordProblem(password);
     if (code) throw problem(code);
     const previous = this.data.web;
     const hash = await hashPassword(password);
+    if (canCommit && !canCommit()) throw new InputError('sign in first', 401, 'signInFirst');
     if (this.broken || this.data.web !== previous) throw new InputError('login configuration changed, reload the page', 409, 'loginChanged');
     this.save({ ...this.data, session: randomToken(), web: { login: true, username, password: hash } });
     this.log(`login set for user "${username}"`);

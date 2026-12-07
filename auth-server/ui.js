@@ -53,6 +53,7 @@
       apiKeyUsage: 'CDP clients send it as a header, either Authorization: Bearer <key> or X-API-Key: <key>. Playwright: chromium.connectOverCDP(url, { headers: { Authorization: \'Bearer <key>\' } }).',
       apiKeyEmptyHint: 'Leave it empty to let CDP clients connect without a key.',
       removeConfirm: 'Remove the API key? CDP clients can then connect without one.',
+      remove: 'Remove',
       cancel: 'Cancel',
       save: 'Save',
       saved: 'Saved',
@@ -88,6 +89,7 @@
       apiKeyUsage: 'CDP 客户端通过请求头携带：Authorization: Bearer <key> 或 X-API-Key: <key>。Playwright 示例：chromium.connectOverCDP(url, { headers: { Authorization: \'Bearer <key>\' } })。',
       apiKeyEmptyHint: '留空则 CDP 客户端无需 API Key 即可连接。',
       removeConfirm: '移除 API Key？之后 CDP 客户端无需携带即可连接。',
+      remove: '移除',
       cancel: '取消',
       save: '保存',
       saved: '已保存',
@@ -182,6 +184,8 @@
     .aa-dialog button:hover { border-color:var(--accent, #2f6fde); color:var(--accent, #2f6fde); }
     .aa-dialog button.aa-primary { background:var(--accent, #2f6fde); border-color:var(--accent, #2f6fde); color:#fff; }
     .aa-dialog button.aa-primary:hover { color:#fff; filter:brightness(1.1); }
+    .aa-dialog button.aa-danger { background:var(--danger, #c43d3d); border-color:var(--danger, #c43d3d); color:#fff; }
+    .aa-dialog button.aa-danger:hover { color:#fff; filter:brightness(1.1); }
     .aa-dialog button:disabled { opacity:.6; cursor:default; }
     .aa-title { margin:0; font-weight:600; font-size:12px; color:var(--muted, #667085); text-transform:uppercase; letter-spacing:.04em; }
     .aa-setting button { flex:none; }
@@ -257,6 +261,32 @@
     dialog.querySelector('input')?.focus();
   }
 
+  // Non-blocking modal confirmation (never window.confirm(), which blocks the
+  // main thread and freezes the Selkies stream and console thumbnails).
+  function confirmDialog(message, okLabel) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const dialog = el('dialog', { class: 'aa-dialog', role: 'alertdialog' });
+      const done = (yes) => {
+        if (settled) return;
+        settled = true;
+        dialog.close();
+        dialog.remove();
+        resolve(yes);
+      };
+      const cancel = el('button', { type: 'button', onclick: () => done(false) }, t('cancel'));
+      const ok = el('button', { type: 'button', class: 'aa-danger', onclick: () => done(true) }, okLabel);
+      dialog.append(el('form', { method: 'dialog' },
+        el('p', {}, message),
+        el('div', { class: 'aa-buttons' }, cancel, ok)));
+      dialog.addEventListener('keydown', (e) => { if (e.key === 'Escape') e.stopPropagation(); });
+      dialog.addEventListener('cancel', (e) => { e.preventDefault(); done(false); });
+      mounted.root.append(dialog);
+      dialog.showModal();
+      cancel.focus();
+    });
+  }
+
   function field(label, attrs) {
     return el('label', {}, el('span', {}, label), el('input', attrs));
   }
@@ -328,7 +358,7 @@
     }, async (form) => {
       const apiKey = input.value.trim();
       if (!apiKey && !isSet) return true;
-      if (!apiKey && !confirm(t('removeConfirm'))) return false;
+      if (!apiKey && !(await confirmDialog(t('removeConfirm'), t('remove')))) return false;
       const fields = new FormData(form);
       await call('PUT', 'apikey', { apiKey, currentPassword: fields.get('current'), currentApiKey: fields.get('currentApiKey')?.trim() });
       return true;

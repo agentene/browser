@@ -457,3 +457,27 @@ test('sameOrigin enforces scheme via X-Forwarded-Proto and normalizes Host casin
   // uppercase Host and explicit default port :443 are accepted
   assert.equal((await api('POST', 'login', login, { Host: 'EXAMPLE.COM:443', 'X-Forwarded-Proto': 'https', Origin: 'https://example.com' })).status, 200);
 });
+
+test('a concurrent logout while PUT api/credentials hashes the new password prevents committing or resurrecting the session', { timeout: 8000 }, async (t) => {
+  const credentials = { username: 'admin', password: 'password1' };
+  const { get, api } = await service(t, {
+    async seed(file) { await new AuthStore(file).setup(credentials); },
+  });
+  const session = cookieOf(await api('POST', 'login', credentials));
+  // Fire PUT /api/credentials and an immediate logout from the same session:
+  // logout runs synchronously (no scrypt), so it always lands before setLogin's
+  // async scrypt finishes.
+  const changePromise = api('PUT', 'credentials', {
+    currentPassword: credentials.password, username: 'admin', password: 'password2',
+  }, session);
+  const logout = await api('POST', 'logout', {}, session);
+  assert.equal(logout.status, 200);
+  const change = await changePromise;
+  assert.equal(change.status, 401);
+  assert.equal(change.json().code, 'signInFirst');
+  assert.equal(change.headers['set-cookie'], undefined);
+  // Original credentials remain intact and the logged-out session stays invalid.
+  assert.equal((await get('/check/web', session)).status, 401);
+  assert.equal((await api('POST', 'login', credentials)).status, 200);
+  assert.equal((await api('POST', 'login', { username: 'admin', password: 'password2' })).status, 401);
+});

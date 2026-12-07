@@ -293,9 +293,10 @@ async function api(req, res, name) {
 
   if (name === 'credentials' && req.method === 'PUT') {
     await requirePassword(req, body.currentPassword);
-    // Re-check after async scrypt: the session may have logged out in flight.
+    // Re-check after async scrypt (and again after hashing the new password):
+    // the session may have logged out in flight.
     if (!sessionOf(req)) return fail(res, 401, 'sign in first', 'signInFirst');
-    await store.setLogin(body.username, body.password);
+    await store.setLogin(body.username, body.password, () => !!sessionOf(req));
     revocations.clear();
     const token = store.newSession(session.sid);
     extendWatches(store.session(token));

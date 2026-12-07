@@ -44,10 +44,9 @@ function page(state, { reply, lang = 'en-US' } = {}) {
   }
   const sandbox = {
     window: {}, URL,
-    window: {},
     document: { currentScript: { src: new URL('ui.js', BASE).href }, createElement: element },
     FormData,
-    confirm: (text) => { confirmations.push(text); return true; },
+    confirm: () => { throw new Error('window.confirm must not be used'); },
     btoa: (text) => Buffer.from(text, 'binary').toString('base64'),
     crypto: globalThis.crypto,
     setTimeout, clearTimeout,
@@ -94,13 +93,33 @@ test('the API key dialog always sends the apiKey field: the typed key, or "" aft
   assert.equal(first.closed, true);
   assert.deepEqual(h.errors, [null]); // cleared: it worked
 
-  // removing a key: the field is sent as "" on purpose, after a confirmation
+  // removing a key opens a non-blocking modal confirmation (never window.confirm)
   const removal = await apiKeyDialog(h);
   inputs = removal.children[0].querySelectorAll('input');
   inputs[0].value = 'password1';
-  await removal.children[0].dispatch('submit');
+  const cancelSubmit = removal.children[0].dispatch('submit');
+  await settle();
+  const confirmCancel = h.root.children.at(-1);
+  assert.notEqual(confirmCancel, removal);
+  assert.equal(confirmCancel.shown, true);
+  assert.equal(confirmCancel.role, 'alertdialog');
+  assert.equal(find(confirmCancel).find((n) => n.tag === 'p').children[0], 'Remove the API key? CDP clients can then connect without one.');
+  // cancelling keeps the API key dialog open and sends no PUT
+  confirmCancel.querySelectorAll('button')[0].dispatch('click');
+  await cancelSubmit;
+  assert.equal(confirmCancel.closed, true);
+  assert.equal(removal.closed, undefined);
+  assert.equal(puts().length, 1);
+
+  // confirming sends apiKey: "" on purpose and closes both dialogs
+  const okSubmit = removal.children[0].dispatch('submit');
+  await settle();
+  const confirmOk = h.root.children.at(-1);
+  assert.equal(confirmOk.shown, true);
+  confirmOk.querySelectorAll('button')[1].dispatch('click');
+  await okSubmit;
+  assert.equal(confirmOk.closed, true);
   assert.deepEqual(puts().at(-1).body, { apiKey: '', currentPassword: 'password1' });
-  assert.deepEqual(h.confirmations, ['Remove the API key? CDP clients can then connect without one.']);
   assert.equal(removal.closed, true);
 });
 
