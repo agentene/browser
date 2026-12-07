@@ -348,15 +348,22 @@ test('after a wake, ids are let go on the events that end them, and the tables r
   session.send({ id: 1, method: 'Network.getResponseBody', sessionId: 'page', params: { requestId: first } });
   assert.equal(session.upstream.sent.at(-1).params.requestId, '0.1', 'the body can still be asked for');
 
-  // worlds and streams end with their own events and commands
+  // worlds, objects and streams end with their own events and commands
   session.ids.id('world', 7, 'out', 'page');
   session.ids.id('uniqueWorld', 'u7', 'out', 'page');
+  const obj = session.ids.id('object', 'phys-obj-1', 'out', 'page');
   const stream = session.ids.translate('IO.read', { stream: 's1', data: 'AA==' }, 'result', 'out', 'page').stream;
   const worlds = pairs(session.ids);
   event('Runtime.executionContextDestroyed', { executionContextId: 7, executionContextUniqueId: 'u7' });
   assert.equal(pairs(session.ids), worlds - 2);
   session.send({ id: 2, method: 'IO.close', sessionId: 'page', params: { handle: stream } });
   assert.equal(pairs(session.ids), worlds - 3);
+  session.send({ id: 3, method: 'Runtime.releaseObject', sessionId: 'page', params: { objectId: obj } });
+  const releaseWire = session.upstream.sent.at(-1);
+  assert.equal(releaseWire.params.objectId, 'phys-obj-1');
+  session.receive({ id: releaseWire.id, result: {} });
+  assert.equal(pairs(session.ids), worlds - 4);
+  assert.equal(session.ids.known('object', obj, 'page'), false);
 
   const beforeRemoval = pairs(session.ids);
   event('Page.frameDetached', { frameId: 'frame-swapped', reason: 'remove' });

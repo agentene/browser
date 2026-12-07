@@ -52,7 +52,7 @@ smoke_cleanup_path() {
 }
 
 smoke_on_exit() {
-    local status=$? index container reader path
+    local status=$? index container reader path last
     local -a args=()
     for index in "${!SMOKE_CONTAINERS[@]}"; do
         container="${SMOKE_CONTAINERS[index]}"
@@ -63,7 +63,12 @@ smoke_on_exit() {
             if [ -n "$reader" ]; then
                 # The registered docker exec arguments, split on whitespace.
                 read -r -a args <<< "$reader"
-                docker exec "$container" "${args[@]}" 2>&1 || true
+                if ! docker exec "$container" "${args[@]}" 2>&1 && [ "${#args[@]}" -gt 0 ]; then
+                    last="${args[${#args[@]}-1]}"
+                    if [[ "$last" = /* ]]; then
+                        docker cp "$container:$last" - 2>/dev/null | tar -xO 2>/dev/null | tail -n 200 || true
+                    fi
+                fi
             fi
             docker rm -f -v "$container" >/dev/null 2>&1 || true
         fi

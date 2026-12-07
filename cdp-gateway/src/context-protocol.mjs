@@ -121,7 +121,6 @@ export class ProtocolIds {
     const physical = t.to.get(id);
     if (physical !== undefined) t.from.delete(physical);
     t.to.delete(id);
-    t.used.delete(id);
     if (!t.from.size) this.maps.delete(this.key('object', session));
   }
 
