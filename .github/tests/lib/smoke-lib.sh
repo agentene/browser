@@ -72,7 +72,9 @@ smoke_on_exit() {
         docker volume rm "$container" >/dev/null 2>&1 || true
     done
     for path in ${SMOKE_PATHS[@]+"${SMOKE_PATHS[@]}"}; do
-        [ -n "$path" ] && rm -rf "$path" 2>/dev/null || true
+        if [ -n "$path" ]; then
+            rm -rf "$path" 2>/dev/null || true
+        fi
     done
     exit "$status"
 }

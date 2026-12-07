@@ -106,7 +106,9 @@ privileges_build_drop() {
     for dev in /dev/dri/* /dev/nvidiactl /dev/nvidia[0-9]*; do
         [ -c "${dev}" ] || continue
         dev_gid="$(stat -c %g "${dev}" 2>/dev/null || true)"
-        [ -n "${dev_gid}" ] && [ "${dev_gid}" != "0" ] || continue
+        if [ -z "${dev_gid}" ] || [ "${dev_gid}" = "0" ]; then
+            continue
+        fi
         # World-rw device nodes (0666) need no extra supplementary group.
         dev_mode="$(stat -c %a "${dev}" 2>/dev/null || true)"
         case "${dev_mode}" in *6|*7) continue ;; esac
