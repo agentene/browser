@@ -58,7 +58,7 @@ CI's `verify` job additionally smoke-tests the web UI, the CDP gateway and the W
 
 | Path | Purpose |
 | --- | --- |
-| `Dockerfile` | Ubuntu runtime image (with a separate native background build stage): Node.js, Chrome for Testing, nginx, picom/labwc/PulseAudio, the CDP gateway's npm deps, the Selkies glibc release bundle (server, patched XLibre Xvfb, interposers) |
+| `Dockerfile` | Ubuntu runtime image (with a separate native background build stage): Node.js, Chrome for Testing, nginx, picom/labwc/`libpulse0`, the CDP gateway's npm deps, the Selkies glibc release bundle (server, patched XLibre Xvfb, bundled PulseAudio, interposers) |
 | `docker-entrypoint.sh` | PID-1 supervisor: Xvfb + picom (or labwc), PulseAudio, Selkies, Chromium (+ CDP gateway), nginx — a thin `main()` over the modules below |
 | `entrypoint/lib/` | supervisor modules, one per concern (`config.sh` holds the env knob reference + defaults, `nginx.sh` generates the nginx config) |
 | `entrypoint/helpers/` | service helpers (labwc helpers, window lock, screen follower, profile seeding); `x11-desktop-background.c` is compiled with warnings as errors in the Dockerfile |

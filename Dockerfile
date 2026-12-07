@@ -127,7 +127,7 @@ RUN apt-get update && \
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     python3 x11-xserver-utils picom python3-xlib \
-    labwc wlr-randr wlrctl pulseaudio \
+    labwc wlr-randr wlrctl libpulse0 \
     libx11-xcb1 libegl1 libgl1 libva2 libva-drm2 libvulkan1 \
     libwayland-client0 libwayland-server0 \
     libx11-6 libxcb1 libxkbcommon0 libgbm1 \
@@ -142,14 +142,18 @@ RUN apt-get update && \
 # nothing is baked here on purpose: a static copy would make the loader
 # enumerate the GPU twice (verified: GPU0/GPU1 duplicates).
 
-# Step 2: the Selkies 2.3+ native Rust server, patched XLibre Xvfb and device
-# interposers, installed from the official upstream glibc release bundle
-# (docs.selkies.io).
+# Step 2: the Selkies 2.3+ native Rust server, patched XLibre Xvfb, bundled
+# PulseAudio and device interposers, installed from the official upstream glibc
+# release bundle (docs.selkies.io).
 # Selkies 2.3+ is a single Rust executable linking pixelflux, pcmflux and
 # selkies-rtc directly with the HTML5 web client compiled in (no Python
 # runtime or pip needed); its release bundle also carries:
 #   * the bundled libpulse and libglvnd libraries (loaded via
 #     $ORIGIN/../lib/selkies and $ORIGIN/../../lib/selkies);
+#   * the bundled PulseAudio daemon (/usr/local/libexec/selkies/pulseaudio)
+#     and the four modules Selkies uses (module-native-protocol-unix,
+#     module-always-sink, module-null-sink, module-virtual-source); the small
+#     apt libpulse0 package stays above for Chromium's runtime dlopen;
 #   * the patched XLibre Xvfb (SELKIES-FRAMEBUFFER zero-copy shared memfd on
 #     CPU, glamor/DRI3 + SELKIES-SEMAPHORE on GPU, dynamic RandR framebuffer
 #     resize) plus its relative xkbcomp and xkb data under
@@ -174,11 +178,14 @@ RUN curl -fsSL --retry 10 --retry-delay 10 -o /tmp/selkies-bundle.tar.gz \
     install -Dm755 /tmp/selkies-bundle/bin/selkies /usr/local/bin/selkies && \
     find /tmp/selkies-bundle/lib/selkies -maxdepth 1 \( -type f -o -type l \) \
         -exec cp -a {} /usr/local/lib/selkies/ \; && \
+    cp -a /tmp/selkies-bundle/lib/selkies/pulse /usr/local/lib/selkies/ && \
     cp -a /tmp/selkies-bundle/libexec/selkies/Xvfb \
         /tmp/selkies-bundle/libexec/selkies/xkbcomp \
+        /tmp/selkies-bundle/libexec/selkies/pulseaudio \
         /usr/local/libexec/selkies/ && \
     cp -a /tmp/selkies-bundle/share/selkies/xkb /usr/local/share/selkies/ && \
     ln -sf /usr/local/libexec/selkies/Xvfb /usr/local/bin/Xvfb && \
+    ln -sf /usr/local/libexec/selkies/pulseaudio /usr/local/bin/pulseaudio && \
     install -m755 /tmp/selkies-bundle/lib/selkies/egl-x11/libnvidia-egl-*.so.1 \
         /usr/lib/x86_64-linux-gnu/ && \
     install -m644 /tmp/selkies-bundle/share/selkies/egl/egl_external_platform.d/*.json \
@@ -189,11 +196,14 @@ RUN curl -fsSL --retry 10 --retry-delay 10 -o /tmp/selkies-bundle.tar.gz \
     install -m755 /tmp/selkies-bundle/lib/selkies/preload/libudev.so.1.0.0-fake \
         /usr/local/lib/selkies-interposers/libudev.so.1 && \
     rm -rf /tmp/selkies-bundle /tmp/selkies-bundle.tar.gz && \
-    # smoke-test the server binary, patched Xvfb, interposers, runtime dlopen
-    # libraries, exact version, embedded web client and resize subcommand
+    # smoke-test the server binary, patched Xvfb, bundled PulseAudio,
+    # interposers, runtime dlopen libraries, exact version, embedded web client
+    # and resize subcommand
     for elf in /usr/local/bin/selkies \
         /usr/local/libexec/selkies/Xvfb \
         /usr/local/libexec/selkies/xkbcomp \
+        /usr/local/libexec/selkies/pulseaudio \
+        /usr/local/lib/selkies/pulse/modules/*.so \
         /usr/lib/x86_64-linux-gnu/libnvidia-egl-xcb.so.1 \
         /usr/lib/x86_64-linux-gnu/libnvidia-egl-xlib.so.1 \
         /usr/local/lib/selkies-interposers/selkies_v4l2_interposer.so \
@@ -201,9 +211,13 @@ RUN curl -fsSL --retry 10 --retry-delay 10 -o /tmp/selkies-bundle.tar.gz \
         /usr/local/lib/selkies-interposers/libudev.so.1; do \
         ! ldd "${elf}" | grep 'not found'; \
     done && \
-    for lib in libgbm.so.1 libva.so.2 libva-drm.so.2 libdrm.so.2 libEGL.so.1 libvulkan.so.1 libwayland-server.so.0; do \
+    for lib in libgbm.so.1 libva.so.2 libva-drm.so.2 libdrm.so.2 libEGL.so.1 libvulkan.so.1 libwayland-server.so.0 libpulse.so.0; do \
         ldconfig -p | awk '{print $1}' | grep -qxF "${lib}" || { echo "missing ${lib}" >&2; exit 1; }; \
     done && \
+    for mod in module-native-protocol-unix module-always-sink module-null-sink module-virtual-source; do \
+        test -f "/usr/local/lib/selkies/pulse/modules/${mod}.so" || { echo "missing ${mod}.so" >&2; exit 1; }; \
+    done && \
+    pulseaudio --version >/dev/null && \
     test -f /usr/local/share/selkies/xkb/rules/evdev && \
     xvfb_help="$(Xvfb -help 2>&1 || true)" && \
     printf '%s\n' "${xvfb_help}" | grep -q -- '-glamor' && \
@@ -244,7 +258,10 @@ ARG CHROME_VERSION=158.0.8127.107
 # the library chrome dlopen()s at runtime (invisible to ldd):
 # libgtk-3-0t64 (native file-chooser/print dialogs — without it
 # <input type=file> opens nothing; chrome uses GTK 3 on X11 and Wayland
-# alike, GTK 4 only with an explicit --gtk-version=4). Only fontconfig fonts
+# alike, GTK 4 only with an explicit --gtk-version=4), and
+# gsettings-desktop-schemas (supplies the org.gnome.desktop.wm.preferences
+# schema Chromium reads via GSETTINGS_BACKEND=keyfile in chromium.sh to lock
+# its Wayland title bar buttons and click actions). Only fontconfig fonts
 # count: chrome renders no Type1 or X11 bitmap fonts.
 # unzip is needed only to unpack the archive.
 RUN fail() { echo "ERROR: $*" >&2; exit 1; } && \
@@ -257,7 +274,7 @@ RUN fail() { echo "ERROR: $*" >&2; exit 1; } && \
     libfontconfig1 libfreetype6 fonts-noto-color-emoji fonts-unifont \
     fonts-liberation fonts-ipafont-gothic \
     fonts-wqy-zenhei fonts-tlwg-loma-otf fonts-freefont-ttf \
-    libgtk-3-0t64 && \
+    libgtk-3-0t64 gsettings-desktop-schemas && \
     curl -fsSL --retry 3 -o /tmp/chrome.zip \
     "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip" && \
     # fail "<what>" stops the build with a line that says what went wrong.

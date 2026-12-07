@@ -68,7 +68,7 @@ docker run ─┬─ labwc       虚拟 Wayland 桌面(DISPLAY_BACKEND=x11 时�
 | nginx               | Ubuntu 软件包                | 统一门面:Web UI(HTTP/HTTPS)+ CDP 端点,支持 WebSocket              |
 | labwc               | Ubuntu 软件包                | 无头 Wayland 桌面,默认启用(`DISPLAY_BACKEND=wayland`)             |
 | Xvfb                | Selkies 发布包               | 补丁版 XLibre Xvfb（`DISPLAY_BACKEND=x11`：零拷贝 `SELKIES-FRAMEBUFFER` / glamor + DRI3） |
-| PulseAudio          | Ubuntu 软件包                | 音频服务，供串流使用                                              |
+| PulseAudio          | Selkies 发布包               | 音频服务，供串流使用（发布包内置守护进程与模块）                  |
 
 nginx 是唯一的对外门面,且每个代理都支持 WebSocket(CDP 和 Selkies 信令都需要)。nginx 后面的服务不监听任何 TCP 端口,回环地址上也没有:Selkies、控制台、CDP 和鉴权服务分别使用 `/tmp/agentene` 下的 unix socket(`selkies.sock`、`console.sock`、`cdp-gateway.sock`、`auth.sock`),浏览器只通过管道(`--remote-debugging-pipe`)与网关说 CDP —— 浏览器根本没有 DevTools 端口。回环端口从浏览器内部是能访问到的:打开该地址的网页就能绕过 nginx 的登录和网关的检查,直接与监听者通信。
 
@@ -605,13 +605,13 @@ COMPOSE_FILE=compose.yaml:compose.host.yaml
 docker compose build            # 或:docker build -t agentene/browser .
 ```
 
-[`Dockerfile`](Dockerfile) 共两个 stage。一个小的构建 stage 编译打过补丁的 `swaybg` 和 X11 背景 helper。最后一个 stage 是 `ubuntu:26.04` 运行镜像,每一层各管一件事:Node.js(`browser` 用户也在这一层创建)、nginx、桌面栈及 Selkies 的运行时依赖(picom、labwc、PulseAudio、Mesa / VA-API / Vulkan 用户态)、钉住版本的 Selkies 发布包(编译内置 `pixelflux`/`pcmflux` 与 Web 客户端的独立 Rust `selkies` 可执行文件、带 glamor/DRI3 与 `SELKIES-FRAMEBUFFER` 的补丁版 XLibre `Xvfb`、随包携带的 `libpulse`/glvnd、NVIDIA X11 EGL 平台库以及预编译的摄像头/手柄 `LD_PRELOAD` interposer)、CDP 网关的 npm 依赖(按 lockfile `npm ci`)、Chrome for Testing 及其系统依赖和字体,最后是各服务的源码和监管脚本(`COPY` 层)。Chrome 直接从 Chrome for Testing 官方存储桶下载(不经过 Playwright);Selkies 从其 GitHub release 下载。
+[`Dockerfile`](Dockerfile) 共两个 stage。一个小的构建 stage 编译打过补丁的 `swaybg` 和 X11 背景 helper。最后一个 stage 是 `ubuntu:26.04` 运行镜像,每一层各管一件事:Node.js(`browser` 用户也在这一层创建)、nginx、桌面栈及 Selkies 的运行时依赖(picom、labwc、`libpulse0`、Mesa / VA-API / Vulkan 用户态)、钉住版本的 Selkies 发布包(编译内置 `pixelflux`/`pcmflux` 与 Web 客户端的独立 Rust `selkies` 可执行文件、带 glamor/DRI3 与 `SELKIES-FRAMEBUFFER` 的补丁版 XLibre `Xvfb`、随包携带的 PulseAudio 与 `libpulse`/glvnd、NVIDIA X11 EGL 平台库以及预编译的摄像头/手柄 `LD_PRELOAD` interposer)、CDP 网关的 npm 依赖(按 lockfile `npm ci`)、Chrome for Testing 及其系统依赖和字体,最后是各服务的源码和监管脚本(`COPY` 层)。Chrome 直接从 Chrome for Testing 官方存储桶下载(不经过 Playwright);Selkies 从其 GitHub release 下载。
 
 Chrome 层刻意排在所有大层之后：`CHROME_VERSION` 是唯一每天都会变的钉版，升级时只重建这一层 —— Node、nginx、Selkies 和 npm 依赖都不动。
 
 各项下载分别用什么校验(构建参数见上面的表格):
 
-* Selkies 在构建期校验动态库解析(`ldd` / `ldconfig`)、`selkies --version` 与 `SELKIES_VERSION` 匹配、内置 Web 客户端存在，以及补丁版 XLibre `Xvfb`（`-glamor` 与多 CRTC 支持）。
+* Selkies 在构建期校验动态库解析(`ldd` / `ldconfig`)、`selkies --version` 与 `SELKIES_VERSION` 匹配、内置 Web 客户端存在、补丁版 XLibre `Xvfb`（`-glamor` 与多 CRTC 支持）以及内置 PulseAudio 守护进程与模块。
 * `chrome.zip` 在构建期检查压缩包自带的 CRC、`chrome --version` 输出的正好是 `CHROME_VERSION`，以及启动后的构建在 `/json/version` 里报告同一版本。
 
 `docker build --check .` 通过,无警告。
