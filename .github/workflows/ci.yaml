@@ -70,7 +70,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false # nothing here pushes; no token kept in the git config
 
@@ -157,7 +157,7 @@ jobs:
       # into the runner's docker, the smoke tests run it.
       CI_IMAGE: localhost/ci:browser
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false # nothing here pushes to git; no token kept in the git config
 
@@ -966,7 +966,7 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
       kind: ${{ steps.tag.outputs.kind }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The whole history: the push's previous tip must be present to
           # diff against, and the fallback needs the previous release tag.
@@ -1138,7 +1138,7 @@ jobs:
       # pushed tag itself. A Chrome bump releases without one.
       RELEASE_TAG: ${{ needs.release-tag.outputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # full history: the on-main check below
           persist-credentials: false # publishes to registries, not to git
