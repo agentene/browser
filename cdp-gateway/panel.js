@@ -251,14 +251,22 @@
     handle.classList.toggle('near', window.innerWidth - e.clientX < EDGE_PX);
   }, { passive: true });
 
-  // follow the classic Selkies dashboard's theme (localStorage 'theme')
+  // follow the Selkies dashboard's theme (localStorage 'theme' and <html> class)
+  const prefersLight = window.matchMedia?.('(prefers-color-scheme: light)');
   function syncTheme() {
-    let theme = 'dark';
-    try { theme = localStorage.getItem('theme') || 'dark'; } catch { /* storage blocked */ }
-    host.dataset.theme = theme;
+    let theme = 'system';
+    try { theme = localStorage.getItem('theme') || 'system'; } catch { /* storage blocked */ }
+    if (theme === 'system') {
+      if (document.documentElement.classList.contains('light')) theme = 'light';
+      else if (document.documentElement.classList.contains('dark')) theme = 'dark';
+      else theme = prefersLight?.matches ? 'light' : 'dark';
+    }
+    host.dataset.theme = theme === 'light' ? 'light' : 'dark';
   }
   syncTheme();
   window.addEventListener('storage', syncTheme);
+  prefersLight?.addEventListener?.('change', syncTheme);
+  new MutationObserver(syncTheme).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
 
   setLang(lang);
   // Selkies writes document.title again when its manifest or server settings

@@ -12,21 +12,33 @@
 # skipped — Mesa cannot drive it (only the injected nvidia GL stack can,
 # detected via /dev/nvidiactl below).
 #
-# Sets GPU_RENDER_NODE: a Mesa render node (/dev/dri/renderD*), the
-# "nvidia (/dev/nvidiactl)" marker, or empty without a GPU.
+# Sets:
+#   GPU_RENDER_NODE     a Mesa render node (/dev/dri/renderD*), the
+#                       "nvidia (/dev/nvidiactl)" marker, or empty without a GPU.
+#   GPU_X11_RENDER_NODE the /dev/dri/renderD* node for Xvfb glamor/DRI3
+#                       (Mesa node, or the NVIDIA render node when only
+#                       NVIDIA is passed in), or empty without a usable node.
 
 gpu_detect() {
-    local node
+    local node nvidia_node=""
     GPU_RENDER_NODE=""
+    # shellcheck disable=SC2034 # read by display-x11.sh
+    GPU_X11_RENDER_NODE=""
     for node in /dev/dri/renderD*; do
         [ -e "${node}" ] || continue
-        grep -q 'DRIVER=nvidia' "/sys/class/drm/${node##*/}/device/uevent" \
-            2>/dev/null && continue
+        if grep -q 'DRIVER=nvidia' "/sys/class/drm/${node##*/}/device/uevent" 2>/dev/null; then
+            [ -n "${nvidia_node}" ] || nvidia_node="${node}"
+            continue
+        fi
         GPU_RENDER_NODE="${node}"
+        # shellcheck disable=SC2034 # read by display-x11.sh
+        GPU_X11_RENDER_NODE="${node}"
         break
     done
     if [ -z "${GPU_RENDER_NODE}" ] && [ -e /dev/nvidiactl ]; then
         GPU_RENDER_NODE="nvidia (/dev/nvidiactl)"
+        # shellcheck disable=SC2034 # read by display-x11.sh
+        GPU_X11_RENDER_NODE="${nvidia_node}"
     fi
     return 0
 }

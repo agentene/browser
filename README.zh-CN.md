@@ -67,7 +67,8 @@ docker run ─┬─ labwc       虚拟 Wayland 桌面(DISPLAY_BACKEND=x11 时�
 | Selkies             | [钉住的 release](Dockerfile) | HTML5 远程桌面(Web 客户端、信令、串流)                            |
 | nginx               | Ubuntu 软件包                | 统一门面:Web UI(HTTP/HTTPS)+ CDP 端点,支持 WebSocket              |
 | labwc               | Ubuntu 软件包                | 无头 Wayland 桌面,默认启用(`DISPLAY_BACKEND=wayland`)             |
-| Xvfb / PulseAudio   | Ubuntu 软件包                | X11 显示器(`DISPLAY_BACKEND=x11`)+ 音频,供串流                  |
+| Xvfb                | Selkies 发布包               | 补丁版 XLibre Xvfb（`DISPLAY_BACKEND=x11`：零拷贝 `SELKIES-FRAMEBUFFER` / glamor + DRI3） |
+| PulseAudio          | Selkies 发布包               | 音频服务，供串流使用（发布包内置守护进程与模块）                  |
 
 nginx 是唯一的对外门面,且每个代理都支持 WebSocket(CDP 和 Selkies 信令都需要)。nginx 后面的服务不监听任何 TCP 端口,回环地址上也没有:Selkies、控制台、CDP 和鉴权服务分别使用 `/tmp/agentene` 下的 unix socket(`selkies.sock`、`console.sock`、`cdp-gateway.sock`、`auth.sock`),浏览器只通过管道(`--remote-debugging-pipe`)与网关说 CDP —— 浏览器根本没有 DevTools 端口。回环端口从浏览器内部是能访问到的:打开该地址的网页就能绕过 nginx 的登录和网关的检查,直接与监听者通信。
 
@@ -283,13 +284,14 @@ CONSOLE_SUBPATH=/tools/console
 
 `CONSOLE_SUBPATH` 默认是 `/console`;显式设置为空或 `/` 表示站点根目录。`BROWSER_SUBPATH` 默认是 `/browser`;显式设置为空或 `/` 表示把桌面放在站点根目录。启用 Selkies 时,两个前缀必须不同。允许一个位于另一个之下,但不能覆盖外层应用的 API 或资源路径。一个应用在根目录时,它提供 `/`;否则 `/` 在串流开启时打开桌面,关闭时打开控制台。
 
-外层反向代理必须**原样**转发这两组路径,包含控制台下的 `__auth/`,并保留 WebSocket 头。上面的配置可以共用一个代理位置:
+外层反向代理必须**原样**转发这两组路径,包含控制台下的 `__auth/`,保留 WebSocket 头,并在终止 TLS 时透传 `X-Forwarded-Proto`。上面的配置可以共用一个代理位置:
 
 ```nginx
 location /tools/ {
     proxy_pass http://docker-host:8080;   # 不带 URI 部分 -> 路径原样转发
     proxy_http_version 1.1;
     proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
     proxy_read_timeout 86400s;
@@ -351,11 +353,7 @@ Web 登录作用于桌面和控制台的 Web 监听端口。`PORT_FORWARDS` 转�
 | --- | --- | --- |
 | `CHROME_VERSION` | `158.0.8127.107` | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) 版本(默认钉 Stable 通道;CfT known-good 列表中的任意版本均可) |
 | `NODE_VERSION` | `26` | Node.js 主版本(由 [`update-chrome-node.mjs`](#版本联动脚本) 保持同步) |
-| `SELKIES_VERSION` | `2.2.1` | Selkies 上游 release;其 wheel 及 pixelflux/pcmflux 依赖 wheel 从 GitHub release 下载,摄像头/手柄 interposer 由同一 tag 的源码编译(见 [`Dockerfile`](Dockerfile))。换版本时必须同时给出匹配的 wheel `*_SHA256` 参数，否则构建会卡在哈希校验上。Compose 只转发这一个参数、不转发哈希 —— 请用 `docker compose build --build-arg …` 一并传入(见 [`compose.yaml`](compose.yaml) 中的注释) |
-| `SELKIES_WHEEL_SHA256` | *(见 [`Dockerfile`](Dockerfile))* | `selkies` release wheel 的 sha256 |
-| `PIXELFLUX_VERSION`、`PCMFLUX_VERSION` | *(见 [`Dockerfile`](Dockerfile))* | 与 `SELKIES_VERSION` 配套的 `pixelflux` / `pcmflux` 版本(即其 release 所钉的版本);二者的 wheel 从 GitHub release 下载 |
-| `PIXELFLUX_SHA256`、`PCMFLUX_SHA256` | *(见 [`Dockerfile`](Dockerfile))* | 上述两个 release wheel 的 sha256 |
-| `SELKIES_PYTAG` | *(见 [`Dockerfile`](Dockerfile))* | 下载 `pixelflux`/`pcmflux` wheel 所用的 Python 标签：跟随基础镜像的 Python，只有更换基础镜像时才会变 |
+| `SELKIES_VERSION` | `2.3.0` | Selkies 上游 release;其 glibc 发布包(内置 `pixelflux`/`pcmflux`/`selkies-rtc` 与 HTML5 Web 客户端的独立 Rust 服务端,以及预编译的摄像头/手柄 interposer)从 GitHub release 下载(见 [`Dockerfile`](Dockerfile)) |
 | `TZ` | `UTC` | 容器时区,以 `ENV TZ` 暴露(运行时可覆盖;Compose 不把它作为构建参数转发 —— `.env` 里的 `TZ` 在下次启动时生效，无需重新构建) |
 
 ```bash
@@ -607,14 +605,14 @@ COMPOSE_FILE=compose.yaml:compose.host.yaml
 docker compose build            # 或:docker build -t agentene/browser .
 ```
 
-[`Dockerfile`](Dockerfile) 共三个 stage。两个小的构建 stage 编译没有现成软件包的东西：Selkies 设备 interposer(摄像头/手柄的 `LD_PRELOAD` 库，由 `SELKIES_VERSION` 的源码包编译)以及打过补丁的 `swaybg` 和 X11 背景 helper。最后一个 stage 是 `ubuntu:26.04` 运行镜像，每一层各管一件事：Node.js(`browser` 用户也在这一层创建)、nginx、桌面栈及 Selkies 的系统依赖(Xvfb、picom、labwc、PulseAudio、Mesa / VA-API / Vulkan 用户态)、经 sha256 校验的 Selkies release wheel(以 `pip --only-binary=:all:` 安装)、CDP 网关的 npm 依赖(按 lockfile `npm ci`)、Chrome for Testing 及其系统依赖和字体，最后是各服务的源码和监管脚本(`COPY` 层)。Chrome 直接从 Chrome for Testing 官方存储桶下载(不经过 Playwright);Selkies 及其 `pixelflux`/`pcmflux` 依赖从各自的 GitHub release 下载。
+[`Dockerfile`](Dockerfile) 共两个 stage。一个小的构建 stage 编译打过补丁的 `swaybg` 和 X11 背景 helper。最后一个 stage 是 `ubuntu:26.04` 运行镜像,每一层各管一件事:Node.js(`browser` 用户也在这一层创建)、nginx、桌面栈及 Selkies 的运行时依赖(picom、labwc、`libpulse0`、Mesa / VA-API / Vulkan 用户态)、钉住版本的 Selkies 发布包(编译内置 `pixelflux`/`pcmflux` 与 Web 客户端的独立 Rust `selkies` 可执行文件、带 glamor/DRI3 与 `SELKIES-FRAMEBUFFER` 的补丁版 XLibre `Xvfb`、随包携带的 PulseAudio 与 `libpulse`/glvnd、NVIDIA X11 EGL 平台库以及预编译的摄像头/手柄 `LD_PRELOAD` interposer)、CDP 网关的 npm 依赖(按 lockfile `npm ci`)、Chrome for Testing 及其系统依赖和字体,最后是各服务的源码和监管脚本(`COPY` 层)。Chrome 直接从 Chrome for Testing 官方存储桶下载(不经过 Playwright);Selkies 从其 GitHub release 下载。
 
 Chrome 层刻意排在所有大层之后：`CHROME_VERSION` 是唯一每天都会变的钉版，升级时只重建这一层 —— Node、nginx、Selkies 和 npm 依赖都不动。
 
 各项下载分别用什么校验(构建参数见上面的表格):
 
-* 三个 Selkies release wheel(`selkies`、`pixelflux`、`pcmflux`)与 `swaybg` 发布包按 sha256 钉住(`*_SHA256`),pip 仅安装预编译 wheel(`--only-binary=:all:`)。
-* `chrome.zip` 故意不钉 sha256：Chrome for Testing 不公布校验和，而且钉版每天都在变。作为替代，构建时检查压缩包自带的 CRC、`chrome --version` 输出的正好是 `CHROME_VERSION`，以及启动后的构建在 `/json/version` 里报告同一版本。
+* Selkies 在构建期校验动态库解析(`ldd` / `ldconfig`)、`selkies --version` 与 `SELKIES_VERSION` 匹配、内置 Web 客户端存在、补丁版 XLibre `Xvfb`（`-glamor` 与多 CRTC 支持）以及内置 PulseAudio 守护进程与模块。
+* `chrome.zip` 在构建期检查压缩包自带的 CRC、`chrome --version` 输出的正好是 `CHROME_VERSION`，以及启动后的构建在 `/json/version` 里报告同一版本。
 
 `docker build --check .` 通过,无警告。
 

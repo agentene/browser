@@ -1,5 +1,13 @@
 # shellcheck shell=bash
-# audio.sh — PulseAudio (Selkies captures it via pcmflux).
+# audio.sh — bundled PulseAudio from the Selkies release (captured via pcmflux).
+#
+# Runs without a default.pa script (-n), loading only its unix socket and a
+# placeholder sink (module-always-sink); Selkies' audio control plane loads
+# module-null-sink / module-virtual-source from the bundled modules directory
+# on demand and moves active streams over. Access is gated by the 0700
+# PULSE_RUNTIME_PATH directory rather than a home cookie. --enable-memfd=no
+# keeps POSIX shared-memory pools so monitor recording avoids per-block socket
+# copies (matching upstream `selkies session`).
 
 audio_start() {
     log "starting PulseAudio (socket ${PULSE_SERVER})"
@@ -11,9 +19,19 @@ audio_start() {
         install -d -o "${RUN_UID}" -g "${RUN_GID}" -m 700 "${PULSE_RUNTIME_PATH}"
     else
         mkdir -p "${PULSE_RUNTIME_PATH}"
+        chmod 700 "${PULSE_RUNTIME_PATH}"
     fi
     start_service /tmp/pulseaudio.log \
-        "${DROP[@]}" pulseaudio --daemonize=no --exit-idle-time=-1 --disallow-exit
+        "${DROP[@]}" pulseaudio \
+        -n \
+        --daemonize=no \
+        --exit-idle-time=-1 \
+        --disallow-exit \
+        --use-pid-file=no \
+        --enable-memfd=no \
+        --dl-search-path=/usr/local/lib/selkies/pulse/modules \
+        --load="module-native-protocol-unix auth-anonymous=1 auth-cookie-enabled=0" \
+        --load=module-always-sink
     # The wait ends as soon as PulseAudio is gone (nothing would create the
     # socket then) instead of running its full 10s.
     wait_until 50 0.2 pulseaudio_socket_or_dead "${SERVICE_PID}" \

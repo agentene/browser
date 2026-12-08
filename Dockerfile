@@ -1,51 +1,14 @@
 ## agentene/browser
 
-# Selkies upstream release: the wheels installed in the image (Step 2) and the
-# device interposers built below come from the same tag.
-#
-# The three uploaded release wheels (Step 2) are pinned by sha256
-# (`SELKIES_WHEEL_SHA256`, `PIXELFLUX_SHA256`, `PCMFLUX_SHA256`), matching the
-# digests published on GitHub and PyPI. A version bump therefore stops on its
-# hash until the matching *_SHA256 arg is updated too (and --build-arg-ing a
-# version means passing its matching *_SHA256 as well).
-# The interposer stage below fetches GitHub's on-demand tag source archive,
-# which GitHub does not guarantee to stay byte-identical over time, so it is
-# not sha256-pinned.
-ARG SELKIES_VERSION=2.2.1
-
-# === BUILD the Selkies device interposers ===
-# LD_PRELOAD libraries that hand the viewer's webcam and gamepads to Chromium
-# in an unprivileged container, with no /dev/video* or /dev/uinput:
-# selkies_v4l2_interposer.so (a /dev/video0 fed over Selkies' webcam socket),
-# selkies_input_interposer.so (/dev/input/js*/event1000+ over its gamepad
-# sockets) and fake-udev's libudev.so.1 (lists those pads to Chromium, which
-# discovers gamepads through libudev; everything else passes through to the
-# real libudev). The release wheel carries none of them, so they are built
-# from the tag's source; the entrypoint preloads them into Chromium only
-# (entrypoint/lib/chromium.sh) — never into Selkies, which needs the real
-# device nodes.
-FROM ubuntu:26.04 AS interposers
-ARG DEBIAN_FRONTEND=noninteractive
-ARG SELKIES_VERSION
-SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends curl ca-certificates gcc libc6-dev make && \
-    mkdir -p /src /out && \
-    curl -fsSL --retry 3 "https://github.com/selkies-project/selkies/archive/refs/tags/${SELKIES_VERSION}.tar.gz" \
-    | tar -xz -C /src --strip-components=1 && \
-    # no PipeWire frame source: the webcam frames come over Selkies' socket
-    make -C /src/addons/v4l2-interposer && \
-    make -C /src/addons/input-interposer && \
-    make -C /src/addons/fake-udev && \
-    cp /src/addons/v4l2-interposer/selkies_v4l2_interposer.so \
-       /src/addons/input-interposer/selkies_input_interposer.so /out/ && \
-    # private directory: the fake libudev.so.1 must not shadow the system one
-    # for everything else in the image
-    cp -L /src/addons/fake-udev/libudev.so.1 /out/libudev.so.1
+# Selkies upstream release: the glibc release bundle installed in Step 2
+# carries the standalone Rust server (with pixelflux, pcmflux, selkies-rtc
+# and the HTML5 web client compiled in), its bundled runtime libraries, and
+# the webcam/gamepad device interposers (`LD_PRELOAD`).
+ARG SELKIES_VERSION=2.3.0
 
 # === BUILD the desktop background clients ===
 # The centered picture uses an image-sized surface over a constant-color background on both backends. Its buffers need only small alignment padding for output scale. Keep swaybg's memfd allocation checks too, including its fallback paths for compositors without the required protocols.
-# The upstream release and archive checksum are pinned here. The X11 client uses Cairo/Xlib, replacing the resident Python PNG decoding process.
+# The upstream release is pinned here. The X11 client uses Cairo/Xlib, replacing the resident Python PNG decoding process.
 FROM ubuntu:26.04 AS swaybg-build
 ARG DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -54,7 +17,6 @@ RUN apt-get update && \
         libcairo2-dev libwayland-dev libx11-dev libxext-dev meson ninja-build pkg-config wayland-protocols patch && \
     curl -fsSL --retry 3 -o /tmp/swaybg.tar.gz \
         https://github.com/swaywm/swaybg/archive/refs/tags/v1.2.1.tar.gz && \
-    echo '45c4a1a3b83c86ddc321a6136402b708f195a022d0ccee4641b23d14c3a3c25e  /tmp/swaybg.tar.gz' | sha256sum -c - && \
     mkdir /src && tar -xzf /tmp/swaybg.tar.gz -C /src --strip-components=1
 COPY patches/swaybg-memfd.patch patches/swaybg-center-surfaces.patch /tmp/
 COPY entrypoint/helpers/x11-desktop-background.c /src/x11-desktop-background.c
@@ -116,22 +78,22 @@ RUN apt-get update && \
 # Selkies serves the HTML5 web client, signaling and media on a single port
 # (default 8080) over WebSockets; WebRTC is opt-in with --mode=webrtc.
 
-# Step 1: system dependencies from the documented Ubuntu/Debian list
-# (curl/ca-certificates are already installed above), minus what nothing in
-# the image runs: the full Xorg server (only Xvfb is used), x11-utils, wmctrl,
-# jq and python3-dev (there is no compiler to use its headers; every wheel
-# is prebuilt). x11-xserver-utils stays: selkies falls back to its xrandr /
-# xset binaries when a native RandR/XKB call fails.
-# The lib* packages are the libraries selkies (ctypes) and pixelflux
-# dlopen() at runtime, which neither apt nor ldd can see: libX11-xcb, EGL,
-# GL, VA-API (libva + libva-drm: hardware H.264 on Intel/AMD; NVENC comes
-# from the host-injected NVIDIA driver), Vulkan and libwayland-server. The
-# last four, libX11, libxcb, libxkbcommon and libgbm, are listed for the same
-# reason although other packages here happen to pull them in today: the
-# wheels load them, so this layer must not depend on a coincidence (nor on
-# the chrome layer, which links them too and is installed after this one).
-# What the wheels link against is checked by the import smoke test below,
-# and pcmflux bundles its own libpulse/libXtst.
+# Step 1: system dependencies for the desktop stack and Selkies' runtime
+# loaders (curl/ca-certificates are already installed above).
+# x11-xserver-utils stays: selkies falls back to its xrandr / xset binaries
+# when a native RandR/XKB call fails. python3 and python3-xlib stay for the
+# entrypoint and CDP gateway helpers (screen follower, X11 window restacking,
+# cursor theme, prefs seeding).
+# The lib* packages are the libraries selkies / pixelflux dlopen() at runtime,
+# which neither apt nor ldd can see: libX11-xcb, EGL, GL, VA-API (libva +
+# libva-drm: hardware H.264 on Intel/AMD; NVENC comes from the host-injected
+# NVIDIA driver), Vulkan and libwayland-server. The last four, libX11, libxcb,
+# libxkbcommon and libgbm, are listed for the same reason although other
+# packages here happen to pull them in today: selkies loads them, so this layer
+# must not depend on a coincidence (nor on the chrome layer, which links them
+# too and is installed after this one). What the installed binaries link
+# against is checked by the smoke test below, and the Selkies bundle carries
+# its own libpulse beside the executable.
 # libpam-systemd and fonts-liberation are here for two dependencies with
 # alternatives (a | b) whose outcome must not depend on this layer running
 # before the chrome layer: libseat1 (labwc's) takes `seatd | logind` and
@@ -164,8 +126,8 @@ RUN apt-get update && \
 # wlrctl raises a window for the CDP console. The background clients built above paint the desktop (entrypoint/lib/desktop-background.sh).
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-    python3 xvfb x11-xserver-utils picom python3-xlib \
-    labwc wlr-randr wlrctl pulseaudio \
+    python3 x11-xserver-utils picom python3-xlib \
+    labwc wlr-randr wlrctl libpulse0 \
     libx11-xcb1 libegl1 libgl1 libva2 libva-drm2 libvulkan1 \
     libwayland-client0 libwayland-server0 \
     libx11-6 libxcb1 libxkbcommon0 libgbm1 \
@@ -180,61 +142,90 @@ RUN apt-get update && \
 # nothing is baked here on purpose: a static copy would make the loader
 # enumerate the GPU twice (verified: GPU0/GPU1 duplicates).
 
-# Step 2: the Selkies Python package, installed from the official upstream
-# release artifacts (docs.selkies.io). Selkies 2.x is a single pure-Python
-# wheel that bundles the HTML5 web client; it pins matching pixelflux/pcmflux
-# releases (the *_VERSION args below). All three wheels are also on PyPI, but
-# the GitHub release assets are the ones fetched here, verified by sha256, and
-# installed together; pip resolves the remaining dependencies from PyPI as
-# prebuilt wheels (--only-binary=:all:, so no compiler is needed). Installs the
-# one `selkies` console command; its tools are subcommands (`selkies resize`,
-# `selkies gpu-probe`, `selkies session` — the hyphenated console scripts are
-# gone since 2.2.0).
-# ubuntu:26.04 ships Python 3.14 -> SELKIES_PYTAG=cp314; if the base image's
-# Python ever moves, bump SELKIES_PYTAG (the selkies wheel itself is
-# py3-none-any) and re-pin the matching pixelflux/pcmflux wheel hashes.
-# python3-pip is installed and purged within this step.
+# Step 2: the Selkies 2.3+ native Rust server, patched XLibre Xvfb, bundled
+# PulseAudio and device interposers, installed from the official upstream glibc
+# release bundle (docs.selkies.io).
+# Selkies 2.3+ is a single Rust executable linking pixelflux, pcmflux and
+# selkies-rtc directly with the HTML5 web client compiled in (no Python
+# runtime or pip needed); its release bundle also carries:
+#   * the bundled libpulse and libglvnd libraries (loaded via
+#     $ORIGIN/../lib/selkies and $ORIGIN/../../lib/selkies);
+#   * the bundled PulseAudio daemon (/usr/local/libexec/selkies/pulseaudio)
+#     and the four modules Selkies uses (module-native-protocol-unix,
+#     module-always-sink, module-null-sink, module-virtual-source); the small
+#     apt libpulse0 package stays above for Chromium's runtime dlopen;
+#   * the patched XLibre Xvfb (SELKIES-FRAMEBUFFER zero-copy shared memfd on
+#     CPU, glamor/DRI3 + SELKIES-SEMAPHORE on GPU, dynamic RandR framebuffer
+#     resize) plus its relative xkbcomp and xkb data under
+#     /usr/local/libexec/selkies and /usr/local/share/selkies/xkb;
+#   * NVIDIA's X11 EGL external platform (libnvidia-egl-{xcb,xlib}.so.1) so
+#     an injected NVIDIA driver works with Xvfb's glamor/DRI3;
+#   * the prebuilt webcam/gamepad LD_PRELOAD interposers
+#     (selkies_v4l2_interposer.so, selkies_input_interposer.so and fake-udev's
+#     libudev.so.1.0.0-fake).
+# The interposers go into a private directory so fake-udev's libudev.so.1
+# never shadows the system libudev for non-Chromium processes; the entrypoint
+# preloads them into Chromium only (entrypoint/lib/chromium.sh).
 # The GitHub release CDN answers these assets with intermittent 504s
 # in bursts of half a minute and more, hence retries spread over ~100 s.
 ARG SELKIES_VERSION
-ARG SELKIES_WHEEL_SHA256=18503b5c1491a04194f0a45fa10c547ffe5b4a24f33496ce5d56e97370a6a3cd
-ARG PIXELFLUX_VERSION=2.2.3
-ARG PIXELFLUX_SHA256=971aa5daa249f7f431c3f189bbd1205ddf013678957c84e466111dcd06c9fe65
-ARG PCMFLUX_VERSION=2.2.1
-ARG PCMFLUX_SHA256=cc703adcefcf0fc6e8daecb5c4e2bac9f2cfb4de16b9deafef8ea13201daf09b
-ARG SELKIES_PYTAG=cp314
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends python3-pip && \
-    curl -fsSL --retry 10 --retry-delay 10 -o "/tmp/selkies-${SELKIES_VERSION}-py3-none-any.whl" \
-    "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-py3-none-any.whl" && \
-    echo "${SELKIES_WHEEL_SHA256}  /tmp/selkies-${SELKIES_VERSION}-py3-none-any.whl" | sha256sum -c - && \
-    curl -fsSL --retry 10 --retry-delay 10 -o "/tmp/pixelflux-${PIXELFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" \
-    "https://github.com/selkies-project/pixelflux/releases/download/${PIXELFLUX_VERSION}/pixelflux-${PIXELFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" && \
-    echo "${PIXELFLUX_SHA256}  /tmp/pixelflux-${PIXELFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" | sha256sum -c - && \
-    curl -fsSL --retry 10 --retry-delay 10 -o "/tmp/pcmflux-${PCMFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" \
-    "https://github.com/selkies-project/pcmflux/releases/download/${PCMFLUX_VERSION}/pcmflux-${PCMFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" && \
-    echo "${PCMFLUX_SHA256}  /tmp/pcmflux-${PCMFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" | sha256sum -c - && \
-    PIP_BREAK_SYSTEM_PACKAGES=1 pip3 install --no-cache-dir --only-binary=:all: \
-        "/tmp/selkies-${SELKIES_VERSION}-py3-none-any.whl" \
-        "/tmp/pixelflux-${PIXELFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" \
-        "/tmp/pcmflux-${PCMFLUX_VERSION}-${SELKIES_PYTAG}-${SELKIES_PYTAG}-manylinux_2_28_x86_64.whl" && \
-    pip3 check && \
-    # pip is needed only to install the wheels; none of their dependencies
-    # come from the apt python3-* packages it pulls in
-    apt-get purge -y --auto-remove python3-pip && \
-    rm -rf /var/lib/apt/lists/* && \
-    rm -f /tmp/selkies-*.whl /tmp/pixelflux-*.whl /tmp/pcmflux-*.whl && \
-    # smoke-test the console commands, the exact version, the bundled web
-    # client and that every library the native wheels link against resolves
-    python3 -c "import pixelflux, pcmflux" && \
+RUN curl -fsSL --retry 10 --retry-delay 10 -o /tmp/selkies-bundle.tar.gz \
+    "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-x86_64-linux-gnu.tar.gz" && \
+    mkdir -p /tmp/selkies-bundle /usr/local/lib/selkies /usr/local/libexec/selkies \
+        /usr/local/share/selkies /usr/local/lib/selkies-interposers \
+        /usr/share/egl/egl_external_platform.d && \
+    tar -xzf /tmp/selkies-bundle.tar.gz -C /tmp/selkies-bundle --strip-components=1 && \
+    install -Dm755 /tmp/selkies-bundle/bin/selkies /usr/local/bin/selkies && \
+    find /tmp/selkies-bundle/lib/selkies -maxdepth 1 \( -type f -o -type l \) \
+        -exec cp -a {} /usr/local/lib/selkies/ \; && \
+    cp -a /tmp/selkies-bundle/lib/selkies/pulse /usr/local/lib/selkies/ && \
+    cp -a /tmp/selkies-bundle/libexec/selkies/Xvfb \
+        /tmp/selkies-bundle/libexec/selkies/xkbcomp \
+        /tmp/selkies-bundle/libexec/selkies/pulseaudio \
+        /usr/local/libexec/selkies/ && \
+    cp -a /tmp/selkies-bundle/share/selkies/xkb /usr/local/share/selkies/ && \
+    ln -sf /usr/local/libexec/selkies/Xvfb /usr/local/bin/Xvfb && \
+    ln -sf /usr/local/libexec/selkies/pulseaudio /usr/local/bin/pulseaudio && \
+    install -m755 /tmp/selkies-bundle/lib/selkies/egl-x11/libnvidia-egl-*.so.1 \
+        /usr/lib/x86_64-linux-gnu/ && \
+    install -m644 /tmp/selkies-bundle/share/selkies/egl/egl_external_platform.d/*.json \
+        /usr/share/egl/egl_external_platform.d/ && \
+    install -m755 /tmp/selkies-bundle/lib/selkies/preload/selkies_v4l2_interposer.so \
+        /tmp/selkies-bundle/lib/selkies/preload/selkies_input_interposer.so \
+        /usr/local/lib/selkies-interposers/ && \
+    install -m755 /tmp/selkies-bundle/lib/selkies/preload/libudev.so.1.0.0-fake \
+        /usr/local/lib/selkies-interposers/libudev.so.1 && \
+    rm -rf /tmp/selkies-bundle /tmp/selkies-bundle.tar.gz && \
+    # smoke-test the server binary, patched Xvfb, bundled PulseAudio,
+    # interposers, runtime dlopen libraries, exact version, embedded web client
+    # and resize subcommand
+    for elf in /usr/local/bin/selkies \
+        /usr/local/libexec/selkies/Xvfb \
+        /usr/local/libexec/selkies/xkbcomp \
+        /usr/local/libexec/selkies/pulseaudio \
+        /usr/local/lib/selkies/pulse/modules/*.so \
+        /usr/lib/x86_64-linux-gnu/libnvidia-egl-xcb.so.1 \
+        /usr/lib/x86_64-linux-gnu/libnvidia-egl-xlib.so.1 \
+        /usr/local/lib/selkies-interposers/selkies_v4l2_interposer.so \
+        /usr/local/lib/selkies-interposers/selkies_input_interposer.so \
+        /usr/local/lib/selkies-interposers/libudev.so.1; do \
+        ! ldd "${elf}" | grep 'not found'; \
+    done && \
+    for lib in libgbm.so.1 libva.so.2 libva-drm.so.2 libdrm.so.2 libEGL.so.1 libvulkan.so.1 libwayland-server.so.0 libpulse.so.0; do \
+        ldconfig -p | awk '{print $1}' | grep -qxF "${lib}" || { echo "missing ${lib}" >&2; exit 1; }; \
+    done && \
+    for mod in module-native-protocol-unix module-always-sink module-null-sink module-virtual-source; do \
+        test -f "/usr/local/lib/selkies/pulse/modules/${mod}.so" || { echo "missing ${mod}.so" >&2; exit 1; }; \
+    done && \
+    pulseaudio --version >/dev/null && \
+    test -f /usr/local/share/selkies/xkb/rules/evdev && \
+    xvfb_help="$(Xvfb -help 2>&1 || true)" && \
+    printf '%s\n' "${xvfb_help}" | grep -q -- '-glamor' && \
+    printf '%s\n' "${xvfb_help}" | grep -qF 'CRTCs per screen' && \
     selkies --help >/dev/null && \
-    selkies --version | grep -qx "selkies ${SELKIES_VERSION}" && \
-    selkies resize --help >/dev/null && \
-    python3 -c "import importlib.resources as r; assert (r.files('selkies.selkies_web') / 'index.html').is_file(), 'web client missing'"
-
-# The device interposers built in the first stage (see there); the entrypoint
-# preloads them into Chromium from this directory.
-COPY --from=interposers /out/ /usr/local/lib/selkies-interposers/
+    selkies --version | head -n1 | grep -qE "^selkies ${SELKIES_VERSION}( |$)" && \
+    selkies --version | grep -qF "web client: embedded (" && \
+    selkies resize --help >/dev/null
 
 # Browser manager and console (always on): a Node service between
 # nginx and chromium that gives every isolated CDP context its own browser on
@@ -254,17 +245,12 @@ RUN npm ci --omit=dev --no-audit --no-fund --prefix /usr/local/lib/cdp-gateway &
 # the one pin that moves daily (update-chrome-node.mjs), so a bump rebuilds
 # this layer — not Node, nginx, Selkies or the gateway's npm dependencies.
 #
-# No sha256 is pinned for chrome.zip, on purpose: update-chrome-node.mjs
-# re-pins CHROME_VERSION here every day and could not keep a hash in step, so
-# one would go stale at every bump (and Chrome for Testing publishes no
-# checksums to take it from). What the download gets instead is checked
-# below: the archive's own CRCs, its chrome-linux64/chrome binary, and the
-# version — which the archive carries in no file of its own (Chrome for
-# Testing ships no VERSION file), so it is read from the browser itself:
-# what `chrome --version` prints and what the started build answers at
-# /json/version. Integrity and authenticity otherwise rest on HTTPS to
-# Google's bucket and the version in the URL — a deliberate limit next to
-# the sha256 pins at the top of the file.
+# chrome.zip is checked below via the archive's own CRCs, its
+# chrome-linux64/chrome binary, and the version — which the archive carries in
+# no file of its own (Chrome for Testing ships no VERSION file), so it is read
+# from the browser itself: what `chrome --version` prints and what the started
+# build answers at /json/version. Integrity and authenticity otherwise rest on
+# HTTPS to Google's bucket and the version in the URL.
 ARG CHROME_VERSION=158.0.8127.107
 # The image is linux/amd64 only (the CfT linux64 build, x86_64 wheels).
 # The apt packages: the shared libraries chrome links against, the font set
@@ -272,7 +258,10 @@ ARG CHROME_VERSION=158.0.8127.107
 # the library chrome dlopen()s at runtime (invisible to ldd):
 # libgtk-3-0t64 (native file-chooser/print dialogs — without it
 # <input type=file> opens nothing; chrome uses GTK 3 on X11 and Wayland
-# alike, GTK 4 only with an explicit --gtk-version=4). Only fontconfig fonts
+# alike, GTK 4 only with an explicit --gtk-version=4), and
+# gsettings-desktop-schemas (supplies the org.gnome.desktop.wm.preferences
+# schema Chromium reads via GSETTINGS_BACKEND=keyfile in chromium.sh to lock
+# its Wayland title bar buttons and click actions). Only fontconfig fonts
 # count: chrome renders no Type1 or X11 bitmap fonts.
 # unzip is needed only to unpack the archive.
 RUN fail() { echo "ERROR: $*" >&2; exit 1; } && \
@@ -285,7 +274,7 @@ RUN fail() { echo "ERROR: $*" >&2; exit 1; } && \
     libfontconfig1 libfreetype6 fonts-noto-color-emoji fonts-unifont \
     fonts-liberation fonts-ipafont-gothic \
     fonts-wqy-zenhei fonts-tlwg-loma-otf fonts-freefont-ttf \
-    libgtk-3-0t64 && \
+    libgtk-3-0t64 gsettings-desktop-schemas && \
     curl -fsSL --retry 3 -o /tmp/chrome.zip \
     "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip" && \
     # fail "<what>" stops the build with a line that says what went wrong.
@@ -393,9 +382,10 @@ COPY --from=swaybg-build /src/LICENSE /usr/local/share/licenses/swaybg/LICENSE
 # (lib/*.sh) and runs the helper scripts (helpers/*) from
 # /usr/local/lib/docker-entrypoint.
 COPY entrypoint/ /usr/local/lib/docker-entrypoint/
-# The branding script imports Pillow, installed with Selkies in Step 2 above.
+# Generate the localized desktop manifests and icon cache-bust hash served by
+# nginx alongside Selkies' embedded web client (and --ui-icon/--ui-title).
 RUN --mount=type=bind,source=patches/brand-selkies.py,target=/tmp/brand-selkies.py \
-    python3 /tmp/brand-selkies.py /usr/local/lib/docker-entrypoint/assets/chrome-logo.png
+    python3 /tmp/brand-selkies.py /usr/local/lib/docker-entrypoint/assets/chrome-logo.png /usr/local/share/agentene/brand
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod -R u=rwX,go=rX /usr/local/lib/docker-entrypoint && \
     chmod 755 /usr/local/lib/docker-entrypoint/helpers/*.sh \

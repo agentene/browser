@@ -67,7 +67,8 @@ docker run ─┬─ labwc       virtual Wayland desktop (Xvfb with DISPLAY_BACK
 | Selkies             | [pinned release](Dockerfile) | HTML5 remote desktop (web client, signaling, streaming)                 |
 | nginx               | Ubuntu package               | front door: web UI (HTTP/HTTPS) + CDP endpoint, WebSocket-capable       |
 | labwc               | Ubuntu package               | headless Wayland desktop, the default (`DISPLAY_BACKEND=wayland`)       |
-| Xvfb / PulseAudio   | Ubuntu packages              | X11 display (`DISPLAY_BACKEND=x11`) + audio for the stream              |
+| Xvfb                | Selkies bundle               | patched XLibre Xvfb for X11 (`DISPLAY_BACKEND=x11`: zero-copy `SELKIES-FRAMEBUFFER` / glamor + DRI3) |
+| PulseAudio          | Selkies bundle               | audio server for the stream (bundled daemon + modules)                  |
 
 nginx is the single public front door and every proxy speaks WebSocket (required by both CDP and Selkies signaling). Nothing behind it listens on a TCP port, not even on loopback: Selkies, the console, CDP and the auth service sit on unix sockets in `/tmp/agentene` (`selkies.sock`, `console.sock`, `cdp-gateway.sock`, `auth.sock`), and the browsers speak CDP with the gateway over a pipe (`--remote-debugging-pipe`) — they have no DevTools port at all. A loopback port would be reachable from inside the browser: a page opened at its address could talk to what listens there past nginx's login and the gateway's checks.
 
@@ -283,13 +284,14 @@ The desktop's page, assets, API and WebSockets live under `/tools/browser/`. The
 
 `CONSOLE_SUBPATH` defaults to `/console`; an explicitly empty value or `/` puts it at the site root. `BROWSER_SUBPATH` defaults to `/browser`; an explicitly empty value or `/` puts the desktop at the site root. With Selkies enabled, the two prefixes must differ. One may be nested inside the other, provided it does not shadow the containing application's API or resources. If one application is at the root, it supplies `/`; otherwise `/` opens the desktop when enabled, or the console when streaming is disabled.
 
-An outer reverse proxy must forward both namespaces **unchanged**, including the console's `__auth/` routes, and preserve WebSocket headers. The example above can share one proxy location:
+An outer reverse proxy must forward both namespaces **unchanged**, including the console's `__auth/` routes, preserve WebSocket headers, and pass `X-Forwarded-Proto` when terminating TLS. The example above can share one proxy location:
 
 ```nginx
 location /tools/ {
     proxy_pass http://docker-host:8080;   # no URI part -> path kept as-is
     proxy_http_version 1.1;
     proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
     proxy_read_timeout 86400s;
@@ -351,11 +353,7 @@ Deployment parameters use environment variables; runtime preferences use web Set
 | --- | --- | --- |
 | `CHROME_VERSION` | `158.0.8127.107` | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) version (Stable channel by default; any version in the CfT known-good list works) |
 | `NODE_VERSION` | `26` | Node.js major (kept in sync by [`update-chrome-node.mjs`](#keeping-versions-in-sync)) |
-| `SELKIES_VERSION` | `2.2.1` | Selkies upstream release; its wheel and the pixelflux/pcmflux dependency wheels are fetched from the GitHub releases, and the webcam/gamepad interposers are built from the same tag's source (see [`Dockerfile`](Dockerfile)). Another version builds only together with its matching wheel `*_SHA256` arg: the build stops on the hash otherwise. Compose forwards this one but not the hashes — pass both with `docker compose build --build-arg …` (see the comment in [`compose.yaml`](compose.yaml)) |
-| `SELKIES_WHEEL_SHA256` | *(see [`Dockerfile`](Dockerfile))* | sha256 of the `selkies` release wheel |
-| `PIXELFLUX_VERSION`, `PCMFLUX_VERSION` | *(see [`Dockerfile`](Dockerfile))* | the `pixelflux` / `pcmflux` releases that match `SELKIES_VERSION` (the ones its release pins); their wheels are fetched from the GitHub releases |
-| `PIXELFLUX_SHA256`, `PCMFLUX_SHA256` | *(see [`Dockerfile`](Dockerfile))* | sha256 of those two release wheels |
-| `SELKIES_PYTAG` | *(see [`Dockerfile`](Dockerfile))* | Python tag the `pixelflux`/`pcmflux` wheels are fetched for: that of the base image's Python, so it moves only with a base-image bump |
+| `SELKIES_VERSION` | `2.3.0` | Selkies upstream release; its glibc release bundle (the standalone Rust server with `pixelflux`/`pcmflux`/`selkies-rtc` and the embedded HTML5 web client, plus the prebuilt webcam/gamepad interposers) is fetched from the GitHub release (see [`Dockerfile`](Dockerfile)) |
 | `TZ` | `UTC` | container timezone, exposed as `ENV TZ` (runtime-overridable; Compose does not forward it as a build arg — a `TZ` in `.env` applies at the next start, without a rebuild) |
 
 ```bash
@@ -608,14 +606,14 @@ What changes in this mode:
 docker compose build            # or: docker build -t agentene/browser .
 ```
 
-The [`Dockerfile`](Dockerfile) has three stages. Two small build stages compile what no package ships: the Selkies device interposers (the webcam/gamepad `LD_PRELOAD` libraries, built from the source archive of `SELKIES_VERSION`) and the patched `swaybg` together with the X11 background helper. The last stage is the `ubuntu:26.04` runtime image, one layer per concern: Node.js (the `browser` user is created here too), nginx, the desktop stack with Selkies' system dependencies (Xvfb, picom, labwc, PulseAudio, the Mesa / VA-API / Vulkan userland), the sha256-verified Selkies release wheels (installed with `pip --only-binary=:all:`), the CDP gateway's npm dependencies (`npm ci` from its lockfile), Chrome for Testing with its system dependencies and fonts, then the service sources and the supervisor (`COPY` layers). Chrome is downloaded straight from the official Chrome for Testing bucket (no Playwright involved); Selkies and its `pixelflux`/`pcmflux` dependencies come from their GitHub releases.
+The [`Dockerfile`](Dockerfile) has two stages. A small build stage compiles the patched `swaybg` together with the X11 background helper. The final stage is the `ubuntu:26.04` runtime image, one layer per concern: Node.js (the `browser` user is created here too), nginx, the desktop stack with Selkies' runtime dependencies (picom, labwc, `libpulse0`, the Mesa / VA-API / Vulkan userland), the pinned Selkies release bundle (the standalone Rust `selkies` executable with `pixelflux`/`pcmflux` and the web client compiled in, its patched XLibre `Xvfb` with glamor/DRI3 and `SELKIES-FRAMEBUFFER`, bundled PulseAudio + `libpulse`/glvnd, NVIDIA X11 EGL platform libraries, and the prebuilt webcam/gamepad `LD_PRELOAD` interposers), the CDP gateway's npm dependencies (`npm ci` from its lockfile), Chrome for Testing with its system dependencies and fonts, then the service sources and the supervisor (`COPY` layers). Chrome is downloaded straight from the official Chrome for Testing bucket (no Playwright involved); Selkies comes from its GitHub release.
 
 The Chrome layer sits last among the heavy ones on purpose: `CHROME_VERSION` is the one pin that moves daily, so a bump rebuilds that layer alone — not Node, nginx, Selkies or the npm dependencies.
 
 What each download is checked against (the build args are in the table above):
 
-* The three Selkies release wheels (`selkies`, `pixelflux`, `pcmflux`) and the `swaybg` release archive are pinned by sha256 (`*_SHA256`), and pip installs only prebuilt wheels (`--only-binary=:all:`).
-* `chrome.zip` has no sha256, on purpose: Chrome for Testing publishes no checksums, and the pin moves daily. Instead the build checks the archive's own CRCs, that `chrome --version` reports exactly `CHROME_VERSION`, and that the started build answers the same version at `/json/version`.
+* Selkies is checked at build time for resolved shared libraries (`ldd` / `ldconfig`), an exact `selkies --version` match to `SELKIES_VERSION`, its embedded web client, the patched XLibre `Xvfb` (`-glamor` and multi-CRTC support), and the bundled PulseAudio daemon and modules.
+* `chrome.zip` is checked for intact archive CRCs, that `chrome --version` reports exactly `CHROME_VERSION`, and that the started build answers the same version at `/json/version`.
 
 `docker build --check .` passes with no warnings.
 
