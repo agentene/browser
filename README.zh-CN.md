@@ -351,7 +351,7 @@ Web 登录作用于桌面和控制台的 Web 监听端口。`PORT_FORWARDS` 转�
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `CHROME_VERSION` | `158.0.8127.107` | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) 版本(默认钉 Stable 通道;CfT known-good 列表中的任意版本均可) |
+| `CHROME_VERSION` | `159.0.8154.59` | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) 版本(默认钉 Stable 通道;CfT known-good 列表中的任意版本均可) |
 | `NODE_VERSION` | `26` | Node.js 主版本(由 [`update-chrome-node.mjs`](#版本联动脚本) 保持同步) |
 | `SELKIES_VERSION` | `2.3.0` | Selkies 上游 release;其 glibc 发布包(内置 `pixelflux`/`pcmflux`/`selkies-rtc` 与 HTML5 Web 客户端的独立 Rust 服务端,以及预编译的摄像头/手柄 interposer)从 GitHub release 下载(见 [`Dockerfile`](Dockerfile)) |
 | `TZ` | `UTC` | 容器时区,以 `ENV TZ` 暴露(运行时可覆盖;Compose 不把它作为构建参数转发 —— `.env` 里的 `TZ` 在下次启动时生效，无需重新构建) |

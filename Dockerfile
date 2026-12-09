@@ -251,7 +251,7 @@ RUN npm ci --omit=dev --no-audit --no-fund --prefix /usr/local/lib/cdp-gateway &
 # from the browser itself: what `chrome --version` prints and what the started
 # build answers at /json/version. Integrity and authenticity otherwise rest on
 # HTTPS to Google's bucket and the version in the URL.
-ARG CHROME_VERSION=158.0.8127.107
+ARG CHROME_VERSION=159.0.8154.59
 # The image is linux/amd64 only (the CfT linux64 build, x86_64 wheels).
 # The apt packages: the shared libraries chrome links against, the font set
 # (emoji, CJK, Thai, Cyrillic, ...) pages are expected to render with, and
