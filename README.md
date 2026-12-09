@@ -351,7 +351,7 @@ Deployment parameters use environment variables; runtime preferences use web Set
 
 | Arg | Default | Description |
 | --- | --- | --- |
-| `CHROME_VERSION` | `158.0.8127.107` | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) version (Stable channel by default; any version in the CfT known-good list works) |
+| `CHROME_VERSION` | `159.0.8154.59` | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) version (Stable channel by default; any version in the CfT known-good list works) |
 | `NODE_VERSION` | `26` | Node.js major (kept in sync by [`update-chrome-node.mjs`](#keeping-versions-in-sync)) |
 | `SELKIES_VERSION` | `2.3.0` | Selkies upstream release; its glibc release bundle (the standalone Rust server with `pixelflux`/`pcmflux`/`selkies-rtc` and the embedded HTML5 web client, plus the prebuilt webcam/gamepad interposers) is fetched from the GitHub release (see [`Dockerfile`](Dockerfile)) |
 | `TZ` | `UTC` | container timezone, exposed as `ENV TZ` (runtime-overridable; Compose does not forward it as a build arg — a `TZ` in `.env` applies at the next start, without a rebuild) |
