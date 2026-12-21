@@ -47,7 +47,7 @@ services:
         # Selkies upstream release; its glibc bundle (the standalone Rust
         # server, embedded HTML5 web client and device interposers) is fetched
         # from the GitHub release
-        SELKIES_VERSION: "${SELKIES_VERSION:-2.3.0}"
+        SELKIES_VERSION: "${SELKIES_VERSION:-2.3.1}"
       # TZ is not a build arg on purpose. It is a runtime setting: a TZ in
       # .env reaches the container through env_file below and overrides the
       # image's TZ without a rebuild (the Dockerfile's build arg only bakes
@@ -147,7 +147,8 @@ services:
       SELKIES_EXTRA_ARGS: "${SELKIES_EXTRA_ARGS:-}"
       # Browser/desktop preferences are configured in the web Settings page,
       # persisted on /browser/settings/settings.json. No preference env vars.
-      # Other native SELKIES_* settings still use env_file pass-through.
+      # Other native SELKIES_* settings, including SELKIES_FILE_DIALOGS
+      # and SELKIES_VIDEO_LOSSLESS_STILL, use env_file pass-through.
 
       # --- Chromium advanced deployment ---
       CHROMIUM_EXTRA_ARGS: "${CHROMIUM_EXTRA_ARGS:-}"

@@ -21,6 +21,8 @@
 #   BROWSER_SUBPATH=/browser      desktop path prefix; explicit empty = site root
 #   CONSOLE_SUBPATH=/console      console path prefix; explicit empty = site root
 #   SELKIES_EXTRA_ARGS=""          extra Selkies arguments (selkies.sh)
+#   SELKIES_FILE_DIALOGS=false     native file chooser portal, needs a session bus
+#   SELKIES_VIDEO_LOSSLESS_STILL=false  native still refresh, needs Turbo on labwc readback
 #   DISPLAY_BACKEND=wayland       wayland (labwc) or x11 (Xvfb/picom)
 #   TZ=UTC                        container timezone, inherited by processes
 #   CHROMIUM_EXTRA_ARGS=""         extra Chromium arguments, appended last
@@ -145,7 +147,7 @@ config_web_paths() {
         "${BROWSER_SUBPATH}/"*)
             child="${CONSOLE_SUBPATH#"${BROWSER_SUBPATH}/"}"
             case "${child}" in
-                api|api/*|assets|assets/*|index.html|index.html/*)
+                api|api/*|assets|assets/*|index.html|index.html/*|selkies-core.js|selkies-core.js/*)
                     die "CONSOLE_SUBPATH='${CONSOLE_SUBPATH}' overlaps a desktop resource" ;;
             esac ;;
     esac

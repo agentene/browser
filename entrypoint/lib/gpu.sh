@@ -39,6 +39,12 @@ gpu_detect() {
         GPU_RENDER_NODE="nvidia (/dev/nvidiactl)"
         # shellcheck disable=SC2034 # read by display-x11.sh
         GPU_X11_RENDER_NODE="${nvidia_node}"
+        # Some NVIDIA CDI specs mount the GBM backend under the host's
+        # /usr/lib/gbm. Ubuntu's libgbm only searches its multiarch path.
+        # Both Xvfb and Selkies need the driver for DRI3 capture.
+        if [ "${DISPLAY_BACKEND}" = "x11" ] && [ -z "${GBM_BACKENDS_PATH:-}" ] && [ -e /usr/lib/gbm/nvidia-drm_gbm.so ]; then
+            export GBM_BACKENDS_PATH=/usr/lib/x86_64-linux-gnu/gbm:/usr/lib/gbm
+        fi
     fi
     return 0
 }

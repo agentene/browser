@@ -3,12 +3,19 @@
 #
 # Extra settings ride the native SELKIES_* env vars (CLI > env > default),
 # e.g. SELKIES_ENCODER (selkies' own default: h264enc).
+# FILE_DIALOGS_ACTIVE lets nginx adapt saves only when the portal is on.
 
 selkies_start() {
     local extra_args=()
-    selkies_backend_args
-    selkies_media_defaults
     [ -n "${SELKIES_EXTRA_ARGS:-}" ] && read -r -a extra_args <<< "${SELKIES_EXTRA_ARGS}"
+    selkies_backend_args
+    selkies_media_defaults "${extra_args[@]}"
+    FILE_DIALOGS_ACTIVE=false
+    if selkies_option_on file_dialogs "${extra_args[@]}"; then
+        # shellcheck disable=SC2034 # read by nginx_selkies_core in nginx.sh
+        FILE_DIALOGS_ACTIVE=true
+        session_bus_start
+    fi
 
     log "starting selkies on ${SELKIES_SOCKET} (${DISPLAY_BACKEND}, path ${BROWSER_SUBPATH:-/}, fronted by nginx)"
     # TLS terminates at nginx, so selkies itself always serves plain HTTP on
@@ -71,6 +78,31 @@ selkies_open_socket() {
     chmod 0666 "${SELKIES_SOCKET}"
 }
 
+# Read a native boolean for a prerequisite without changing the arguments
+# Selkies receives. Its last CLI value wins over the environment. A bare
+# switch is true, and the optional |locked suffix only affects viewers.
+selkies_option_on() {
+    local name="$1" var="SELKIES_${1^^}" value
+    value="${!var:-}"
+    shift
+    while (( $# )); do
+        case "${1%%=*}" in
+            "--${name}"|"--${name//_/-}")
+                if [[ "$1" == *=* ]]; then
+                    value="${1#*=}"
+                elif (( $# > 1 )) && [[ "$2" != -* ]]; then
+                    value="$2"
+                else
+                    value=true
+                fi
+                ;;
+        esac
+        shift
+    done
+    value="${value%%|*}"
+    [[ "${value,,}" =~ ^[[:space:]]*(true|1)[[:space:]]*$ ]]
+}
+
 # Audio starts on via the fixed CLI default above; viewers can toggle it.
 # Other media defaults use native SELKIES_* env vars so a user value (including
 # a "|locked" suffix) wins. Video and audio start with the session;
@@ -83,7 +115,15 @@ selkies_open_socket() {
 # still stream at the full frame rate. The side menu turns it on for video
 # or games.
 selkies_media_defaults() {
-    export SELKIES_VIDEO_STREAMING_MODE="${SELKIES_VIDEO_STREAMING_MODE:-false}"
+    local turbo=false
+    # On an idle labwc output, host capture stops delivering frames. The
+    # lossless refresh needs a later frame to collect the completed tiles.
+    # GPU zero-copy has no readable pixels to refresh in the first place.
+    if [ "${DISPLAY_BACKEND}" = wayland ] && selkies_option_on video_lossless_still "$@" \
+        && { ! gpu_has_mesa_node || selkies_option_on use_cpu "$@"; }; then
+        turbo=true
+    fi
+    export SELKIES_VIDEO_STREAMING_MODE="${SELKIES_VIDEO_STREAMING_MODE:-${turbo}}"
     export SELKIES_VIDEO_ON_START="${SELKIES_VIDEO_ON_START:-true}"
     export SELKIES_AUDIO_ENABLED="${SELKIES_AUDIO_ENABLED:-true}"
     export SELKIES_MICROPHONE_ENABLED="${SELKIES_MICROPHONE_ENABLED:-true}"

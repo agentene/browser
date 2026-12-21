@@ -184,12 +184,9 @@ chromium_build_flags() {
     # visuals -> "Couldn't find an EGLConfig", the GPU process exits and
     # chrome://gpu ends up all-disabled). Vulkan renders offscreen and
     # presents to the X window via xcb, which needs no GL visuals.
-    # Verified on nvidia CDI passthrough (RTX 2080 Ti): WebGL then reports
-    # "ANGLE (NVIDIA, Vulkan 1.4.341 (NVIDIA GeForce RTX 2080 Ti))", while
-    # auto selection lands on SwiftShader and forced "--use-angle=gl" kills
-    # WebGL entirely. --enable-features=Vulkan additionally moves the
-    # display compositor (viz) onto Vulkan: without it viz composites in
-    # software and chrome://gpu reports WebGL/WebGPU as "enabled_readback"
+    # --enable-features=Vulkan moves the display compositor (viz) onto
+    # Vulkan too. Without it viz composites in software and chrome://gpu
+    # reports WebGL/WebGPU as "enabled_readback"
     # ("Hardware accelerated but at reduced performance" — GPU frames are
     # read back into the CPU compositor). With it, verified on the AMD
     # iGPU (RADV): gpu_compositing=enabled, webgl/webgpu=enabled (no
@@ -204,7 +201,12 @@ chromium_build_flags() {
     # wayland' is not compatible with Vulkan"; with the flags a context
     # browser's GPU process crashed and its page stopped rendering).
     if [ "${GPU_HW}" = "true" ] && [ "${DISPLAY_BACKEND}" = "x11" ]; then
-        CHROMIUM_TAIL_FLAGS+=(--use-angle=vulkan --enable-features=Vulkan)
+        local features=Vulkan
+        # On NVIDIA, let viz share ANGLE's Vulkan device. With separate
+        # devices the DMA-BUF import can fail with VK_ERROR_FEATURE_NOT_PRESENT
+        # even though chrome://gpu lists WebGL as enabled.
+        gpu_has_mesa_node || features+=,VulkanFromANGLE
+        CHROMIUM_TAIL_FLAGS+=(--use-angle=vulkan "--enable-features=${features}")
     fi
     # Software WebGL fallback: Chrome 137+ gates SwiftShader behind
     # --enable-unsafe-swiftshader; without the switch WebGL is unavailable.

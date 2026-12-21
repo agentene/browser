@@ -5,12 +5,22 @@
 
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 
 process.env.CDP_GATEWAY_DESKTOP_ENABLED = 'true';
 process.env.CDP_GATEWAY_STREAM_ENABLED = 'true';
 process.env.DISPLAY_BACKEND = 'wayland';
+
+// The fake browser owns the focused window. A real wlrctl can see an
+// unrelated desktop or abort waiting for a compositor on a headless runner.
+const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'cdp-overlay-'));
+fs.writeFileSync(path.join(bin, 'wlrctl'), '#!/bin/sh\necho "cdp-main: Inbox"\n', { mode: 0o755 });
+process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+after(() => fs.rmSync(bin, { recursive: true, force: true }));
 
 const {
   addOp, chromeAbove, chromeBeside, keyAction, keyCombo, keyText, overlayState, pointerActions, subscribeOverlay, tabLabel, textOp,

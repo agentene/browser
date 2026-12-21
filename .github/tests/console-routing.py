@@ -20,6 +20,7 @@ import lib  # noqa: E402
 IMAGE = sys.argv[1]
 TLS = ssl._create_unverified_context()  # disposable self-signed test certificates
 DESKTOP_LOGO = (Path(__file__).resolve().parents[2] / "entrypoint/assets/chrome-logo.png").read_bytes()
+WEBRTC_OPEN = (Path(__file__).resolve().parents[2] / "entrypoint/assets/selkies-webrtc-open.js").read_bytes().strip()
 
 
 # docker() is the shared one (lib.docker): a failure raises DockerError, a
@@ -173,6 +174,9 @@ def smoke(label, stream, cdp, prefix, user, https, auth, backend="wayland", host
                     assert headers["Location"] == desktop_path + "/"
                 _, page = request(viewer, origin + desktop_path + "/")
                 assert b"<title>Browser</title>" in page
+                _, core = request(viewer, origin + desktop_path + "/selkies-core.js")
+                # Catch a changed upstream callback or asset path on a Selkies bump.
+                assert core.count(WEBRTC_OPEN) == int(backend == "wayland")
                 assert request(viewer, origin + desktop_path + "/icon.png")[1] == DESKTOP_LOGO
                 for filename, title in [("manifest.json", "Browser"), ("assets/manifest.zh-CN.json", "浏览器")]:
                     _, raw = request(viewer, origin + desktop_path + "/" + filename)
@@ -186,6 +190,7 @@ def smoke(label, stream, cdp, prefix, user, https, auth, backend="wayland", host
                 websocket(origin + desktop_path + "/api/websockets", 403, cookie, "https://evil.example")
                 if auth:
                     request(anonymous, origin + desktop_path + "/", 401)
+                    request(anonymous, origin + desktop_path + "/selkies-core.js", 401)
                     websocket(origin + desktop_path + "/api/websockets", 401)
                     if origin.startswith("http:"):
                         # Simulate an outer TLS-terminating reverse proxy sending X-Forwarded-Proto: https.
@@ -258,6 +263,7 @@ INVALID_PREFIXES = [
     ("", "/__auth", "BROWSER_SUBPATH='/__auth' overlaps a console resource"),
     ("", "/api", "BROWSER_SUBPATH='/api' overlaps a console resource"),
     ("/index.html", "", "CONSOLE_SUBPATH='/index.html' overlaps a desktop resource"),
+    ("/desk/selkies-core.js", "/desk", "CONSOLE_SUBPATH='/desk/selkies-core.js' overlaps a desktop resource"),
     ("/api/admin", "", "CONSOLE_SUBPATH='/api/admin' overlaps a desktop resource"),
     ("/assets", "", "CONSOLE_SUBPATH='/assets' overlaps a desktop resource"),
     ("/bad/../path", "/browser", "CONSOLE_SUBPATH='bad/../path' must be a plain URL path like /desk or /a/b"),
@@ -300,7 +306,7 @@ print(f"Invalid configurations refused with their own message: {len(INVALID_PREF
 
 smoke("defaults", True, True, None, "browser", False, True)
 smoke("root", True, True, "", "browser", False, True)
-smoke("settings-x11", True, False, "/browser", "1002:1002", False, True, backend="x11")
+smoke("settings-x11", True, False, "/browser", "1002:1003", False, True, backend="x11")
 smoke("open-desktop", True, False, "/browser", "browser", False, False)
 smoke("nested-tls", True, True, "tools/desk///", "browser", True, True, console_prefix="tools/admin///")
 smoke("console-tls", False, True, "/browser", "0", True, True, console_prefix="/admin")

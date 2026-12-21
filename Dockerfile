@@ -4,7 +4,7 @@
 # carries the standalone Rust server (with pixelflux, pcmflux, selkies-rtc
 # and the HTML5 web client compiled in), its bundled runtime libraries, and
 # the webcam/gamepad device interposers (`LD_PRELOAD`).
-ARG SELKIES_VERSION=2.3.0
+ARG SELKIES_VERSION=2.3.1
 
 # === BUILD the desktop background clients ===
 # The centered picture uses an image-sized surface over a constant-color background on both backends. Its buffers need only small alignment padding for output scale. Keep swaybg's memfd allocation checks too, including its fallback paths for compositors without the required protocols.
@@ -154,6 +154,7 @@ RUN apt-get update && \
 #     and the four modules Selkies uses (module-native-protocol-unix,
 #     module-always-sink, module-null-sink, module-virtual-source); the small
 #     apt libpulse0 package stays above for Chromium's runtime dlopen;
+#   * dbus-daemon and its session configuration for optional file dialogs;
 #   * the patched XLibre Xvfb (SELKIES-FRAMEBUFFER zero-copy shared memfd on
 #     CPU, glamor/DRI3 + SELKIES-SEMAPHORE on GPU, dynamic RandR framebuffer
 #     resize) plus its relative xkbcomp and xkb data under
@@ -166,10 +167,10 @@ RUN apt-get update && \
 # The interposers go into a private directory so fake-udev's libudev.so.1
 # never shadows the system libudev for non-Chromium processes; the entrypoint
 # preloads them into Chromium only (entrypoint/lib/chromium.sh).
-# The GitHub release CDN answers these assets with intermittent 504s
-# in bursts of half a minute and more, hence retries spread over ~100 s.
+# The release CDN can return 504s in bursts or drop the TLS handshake.
+# Bound each connection attempt and retry handshake failures too.
 ARG SELKIES_VERSION
-RUN curl -fsSL --retry 10 --retry-delay 10 -o /tmp/selkies-bundle.tar.gz \
+RUN curl -fsSL --connect-timeout 20 --retry 10 --retry-delay 10 --retry-all-errors -o /tmp/selkies-bundle.tar.gz \
     "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-x86_64-linux-gnu.tar.gz" && \
     mkdir -p /tmp/selkies-bundle /usr/local/lib/selkies /usr/local/libexec/selkies \
         /usr/local/share/selkies /usr/local/lib/selkies-interposers \
@@ -182,7 +183,10 @@ RUN curl -fsSL --retry 10 --retry-delay 10 -o /tmp/selkies-bundle.tar.gz \
     cp -a /tmp/selkies-bundle/libexec/selkies/Xvfb \
         /tmp/selkies-bundle/libexec/selkies/xkbcomp \
         /tmp/selkies-bundle/libexec/selkies/pulseaudio \
+        /tmp/selkies-bundle/libexec/selkies/dbus-daemon \
         /usr/local/libexec/selkies/ && \
+    install -Dm644 /tmp/selkies-bundle/share/selkies/dbus-1/session.conf \
+        /usr/local/share/selkies/dbus-1/session.conf && \
     cp -a /tmp/selkies-bundle/share/selkies/xkb /usr/local/share/selkies/ && \
     ln -sf /usr/local/libexec/selkies/Xvfb /usr/local/bin/Xvfb && \
     ln -sf /usr/local/libexec/selkies/pulseaudio /usr/local/bin/pulseaudio && \
@@ -203,13 +207,15 @@ RUN curl -fsSL --retry 10 --retry-delay 10 -o /tmp/selkies-bundle.tar.gz \
         /usr/local/libexec/selkies/Xvfb \
         /usr/local/libexec/selkies/xkbcomp \
         /usr/local/libexec/selkies/pulseaudio \
+        /usr/local/libexec/selkies/dbus-daemon \
         /usr/local/lib/selkies/pulse/modules/*.so \
         /usr/lib/x86_64-linux-gnu/libnvidia-egl-xcb.so.1 \
         /usr/lib/x86_64-linux-gnu/libnvidia-egl-xlib.so.1 \
         /usr/local/lib/selkies-interposers/selkies_v4l2_interposer.so \
         /usr/local/lib/selkies-interposers/selkies_input_interposer.so \
         /usr/local/lib/selkies-interposers/libudev.so.1; do \
-        ! ldd "${elf}" | grep 'not found'; \
+        deps="$(ldd "${elf}")" || exit 1; \
+        if grep -F 'not found' <<< "${deps}"; then echo "missing dependency of ${elf}" >&2; exit 1; fi; \
     done && \
     for lib in libgbm.so.1 libva.so.2 libva-drm.so.2 libdrm.so.2 libEGL.so.1 libvulkan.so.1 libwayland-server.so.0 libpulse.so.0; do \
         ldconfig -p | awk '{print $1}' | grep -qxF "${lib}" || { echo "missing ${lib}" >&2; exit 1; }; \
@@ -218,12 +224,13 @@ RUN curl -fsSL --retry 10 --retry-delay 10 -o /tmp/selkies-bundle.tar.gz \
         test -f "/usr/local/lib/selkies/pulse/modules/${mod}.so" || { echo "missing ${mod}.so" >&2; exit 1; }; \
     done && \
     pulseaudio --version >/dev/null && \
+    /usr/local/libexec/selkies/dbus-daemon --version >/dev/null && \
     test -f /usr/local/share/selkies/xkb/rules/evdev && \
     xvfb_help="$(Xvfb -help 2>&1 || true)" && \
     printf '%s\n' "${xvfb_help}" | grep -q -- '-glamor' && \
     printf '%s\n' "${xvfb_help}" | grep -qF 'CRTCs per screen' && \
     selkies --help >/dev/null && \
-    selkies --version | head -n1 | grep -qE "^selkies ${SELKIES_VERSION}( |$)" && \
+    test "$(selkies --version | awk 'NR == 1 {print $1, $2}')" = "selkies ${SELKIES_VERSION}" && \
     selkies --version | grep -qF "web client: embedded (" && \
     selkies resize --help >/dev/null
 
@@ -387,7 +394,8 @@ COPY entrypoint/ /usr/local/lib/docker-entrypoint/
 RUN --mount=type=bind,source=patches/brand-selkies.py,target=/tmp/brand-selkies.py \
     python3 /tmp/brand-selkies.py /usr/local/lib/docker-entrypoint/assets/chrome-logo.png /usr/local/share/agentene/brand
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod -R u=rwX,go=rX /usr/local/lib/docker-entrypoint && \
+RUN node --check /usr/local/lib/docker-entrypoint/assets/selkies-webrtc-open.js && \
+    chmod -R u=rwX,go=rX /usr/local/lib/docker-entrypoint && \
     chmod 755 /usr/local/lib/docker-entrypoint/helpers/*.sh \
         /usr/local/bin/docker-entrypoint.sh
 

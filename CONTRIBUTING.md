@@ -52,7 +52,9 @@ curl -sf http://127.0.0.1:8080/browser/ | grep -qi '<html'
 docker rm -f web-smoke
 ```
 
-CI's `verify` job additionally smoke-tests the web UI, the CDP gateway and the Wayland (default) and X11 desktops, including bounded background buffers, repeated 4K resizes, fractional Wayland scales and X11 input/stacking with 64 MiB `/dev/shm` (see `.github/workflows/ci.yaml` and `.github/tests/desktop-background.py`). The Wayland pixel check installs `grim` only in its disposable test container; the production image does not include it.
+CI's `verify` job also tests the web UI, the CDP gateway and both desktops. [The Selkies stream test](.github/tests/selkies-stream.mjs) checks decoded frames, input and resizing over WebSocket and WebRTC on Wayland and X11. Its WebSocket runs also check lossless still pixels and open and save files through the optional desktop portal. Recheck the client substitutions in `entrypoint/lib/nginx.sh` whenever upgrading Selkies.
+
+[The desktop background test](.github/tests/desktop-background.py) covers bounded buffers, repeated 4K resizes, fractional Wayland scales and X11 input and stacking with 64 MiB `/dev/shm`. The Wayland pixel check installs `grim` only in its disposable test container.
 
 ## Repo layout
 
@@ -60,10 +62,10 @@ CI's `verify` job additionally smoke-tests the web UI, the CDP gateway and the W
 | --- | --- |
 | `Dockerfile` | Ubuntu runtime image (with a separate native background build stage): Node.js, Chrome for Testing, nginx, picom/labwc/`libpulse0`, the CDP gateway's npm deps, the Selkies glibc release bundle (server, patched XLibre Xvfb, bundled PulseAudio, interposers) |
 | `docker-entrypoint.sh` | PID-1 supervisor: Xvfb + picom (or labwc), PulseAudio, Selkies, Chromium (+ CDP gateway), nginx — a thin `main()` over the modules below |
-| `entrypoint/lib/` | supervisor modules, one per concern (`config.sh` holds the env knob reference + defaults, `nginx.sh` generates the nginx config) |
+| `entrypoint/lib/` | supervisor modules, one per concern (`config.sh` holds the environment defaults, `session-bus.sh` starts D-Bus for file dialogs, `nginx.sh` generates the nginx config) |
 | `entrypoint/helpers/` | service helpers (labwc helpers, window lock, screen follower, profile seeding); `x11-desktop-background.c` is compiled with warnings as errors in the Dockerfile |
 | `patches/` | Build-time swaybg fixes (`swaybg-memfd.patch`: checked anonymous buffers; `swaybg-center-surfaces.patch`: a solid color and image-sized subsurface instead of a full-screen bitmap; upstream release pinned in `Dockerfile`), plus `brand-selkies.py` (localized manifests and icon cache-bust metadata served alongside Selkies' embedded web client) |
-| `entrypoint/assets/` | static files the services use (`desktop-background.png` for the desktop background; `chrome-logo.png` for the Selkies web icons) |
+| `entrypoint/assets/` | desktop background, Selkies web icons and the WebRTC startup fix that nginx inserts into the Wayland client |
 | `compose.yaml` | base compose file |
 | `compose.https.yaml`, `compose.gpu.yaml`, `compose.gpu-nvidia.yaml`, `compose.host.yaml` | opt-in overlays: HTTPS, Intel/AMD GPU, NVIDIA GPU, host networking |
 | `cdp-gateway/` | CDP gateway (always in front of the CDP port): Node service (`gateway.mjs` entry, modules in `src/`, unit tests in `test/`) + web `/console/` dashboard on a separate Unix socket |

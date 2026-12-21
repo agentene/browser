@@ -353,7 +353,7 @@ Web 登录作用于桌面和控制台的 Web 监听端口。`PORT_FORWARDS` 转�
 | --- | --- | --- |
 | `CHROME_VERSION` | `159.0.8154.112` | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) 版本(默认钉 Stable 通道;CfT known-good 列表中的任意版本均可) |
 | `NODE_VERSION` | `26` | Node.js 主版本(由 [`update-chrome-node.mjs`](#版本联动脚本) 保持同步) |
-| `SELKIES_VERSION` | `2.3.0` | Selkies 上游 release;其 glibc 发布包(内置 `pixelflux`/`pcmflux`/`selkies-rtc` 与 HTML5 Web 客户端的独立 Rust 服务端,以及预编译的摄像头/手柄 interposer)从 GitHub release 下载(见 [`Dockerfile`](Dockerfile)) |
+| `SELKIES_VERSION` | `2.3.1` | Selkies 上游 release;其 glibc 发布包(内置 `pixelflux`/`pcmflux`/`selkies-rtc` 与 HTML5 Web 客户端的独立 Rust 服务端,以及预编译的摄像头/手柄 interposer)从 GitHub release 下载(见 [`Dockerfile`](Dockerfile)) |
 | `TZ` | `UTC` | 容器时区,以 `ENV TZ` 暴露(运行时可覆盖;Compose 不把它作为构建参数转发 —— `.env` 里的 `TZ` 在下次启动时生效，无需重新构建) |
 
 ```bash
@@ -394,9 +394,12 @@ docker compose build --build-arg CHROME_VERSION=<version>
 
 | 变量                          | 默认值    | 说明                                                      |
 | ----------------------------- | --------- | --------------------------------------------------------- |
-| `SELKIES_ENCODER`             | `h264enc` | selkies 原生设置(原样透传):`h264enc` \| `h265enc` \| `vp8enc` \| `vp9enc` \| `av1enc` \| `h264enc-striped` \| `jpeg` |
+| `SELKIES_ENCODER` | `h264enc` | 可选 `h264enc`、`h265enc`、`vp8enc`、`vp9enc`、`av1enc` 和 `jpeg`（仅 WebSocket）。单个值会锁定编码器。用逗号分隔多个值（例如 `h265enc,h264enc`），观看端无法解码首选格式时可切换到下一个选项。 |
 | `SELKIES_EXTRA_ARGS`          | *(空)*    | 追加到 `selkies` 的额外 CLI 参数(无论其中写了什么,Selkies 自带的鉴权都保持关闭 —— 见 [登录与 CDP API Key](#登录与-cdp-api-key)) |
-| `SELKIES_VIDEO_STREAMING_MODE` | `false` | Turbo 模式:`true` = 像普通视频编码器一样逐帧编码,静止桌面也不例外(有人观看时 CPU 恒定占用,1080p 下约单核 2.5%);`false` = 只编码有变化的帧,静止画面几乎不占 CPU。看视频或玩游戏时可在侧边栏实时打开 |
+| `SELKIES_MODE` | `websockets` | 传输方式可选 `websockets` 或 `webrtc`。WebRTC 需要非回环网络接口来获取 ICE 地址，跨 NAT 时可能需要 STUN/TURN 服务。 |
+| `SELKIES_FILE_DIALOGS` | `false` | 设为 `true` 后，观看端可响应远程应用通过桌面门户发起的文件选择和保存请求。容器按需启动独立的 D-Bus 会话。保存到观看端只传输一次文件。如果 Chrome 先创建空文件，观看端会等待 1 秒再取文件。若应用会延迟写入或持续编辑，请选 **会话文件**（Session files）。Chrome 自动下载的文件仍写入配置的下载目录。 |
+| `SELKIES_VIDEO_STREAMING_MODE` | `false` | Turbo 模式逐帧编码，静止桌面也会消耗 CPU。平时只编码有变化的帧。观看时可在侧边栏切换。启用下述 Wayland 无损补画时，Turbo 默认开启。 |
+| `SELKIES_VIDEO_LOSSLESS_STILL` | `false` | 设为 `true` 后，静止的 4:2:0 画面会用原始像素补全细小文字和彩色线条。适用于 X11 共享帧缓冲和 Wayland 回读采集。GPU 零拷贝和 XShm 采集不支持此功能。若在 Wayland 侧边栏临时开启，请同时打开 Turbo。 |
 | `SELKIES_VIDEO_ON_START` | `true` | 会话开始时即推送视频;`false` = 需在侧边栏手动打开 |
 | `SELKIES_AUDIO_ENABLED` | `true` | 音频支持;`false` = 彻底关闭音频,麦克风也随之不可用 |
 | `SELKIES_MICROPHONE_ENABLED` | `true` | 接受观看端麦克风(作为 PulseAudio 源 `SelkiesVirtualMic` 提供给 Chromium) |
@@ -504,7 +507,7 @@ COMPOSE_FILE=compose.yaml:compose.gpu.yaml
 COMPOSE_FILE=compose.yaml:compose.gpu-nvidia.yaml
 ```
 
-entrypoint 启动时始终自动探测设备。在默认的 Wayland 桌面上,Chromium 走它原生的 Wayland/EGL 路径(见 [Wayland 桌面](#wayland-桌面display_backendwayland));`DISPLAY_BACKEND=x11` 时则把 Chromium 切到 Vulkan/ANGLE 后端(`--use-angle=vulkan --enable-features=Vulkan`):WebGL/WebGPU 上下文经 Vulkan 渲染(原生 GL 路径在 Xvfb 上根本走不通),显示合成器也跑在 Vulkan 上(不开启合成标志时,chrome://gpu 会把 WebGL 标为 "Hardware accelerated but at reduced performance"—— GPU 帧被回读进 CPU 合成器)。实测:NVIDIA 直通 → `ANGLE (NVIDIA, Vulkan … GeForce RTX …)`;AMD 核显 → `ANGLE (AMD, Vulkan … RADV)`,`webgl/webgpu: enabled`(无回读)。SwiftShader 始终作为运行时兜底保留，无硬件或设备中途出错时 WebGL 仍可使用。
+入口脚本在启动时自动探测 GPU。默认的 [Wayland 桌面](#wayland-桌面display_backendwayland) 使用 Chromium 原生的 Wayland/EGL 路径。`DISPLAY_BACKEND=x11` 下，Chromium 使用 `--use-angle=vulkan --enable-features=Vulkan` 加速渲染和显示合成。使用 NVIDIA 时还会启用 `VulkanFromANGLE`，让合成器与 ANGLE 共用 Vulkan 设备，避免导入 DMA-BUF 失败导致 WebGL 上下文无法创建。无硬件或设备故障时可回退到 SwiftShader。
 
 镜像内置了 Intel/AMD 的 Mesa/VA-API 用户态;NVIDIA 的 GL 库无法内置(必须与宿主机驱动版本匹配)—— 由 nvidia container toolkit 在容器启动时注入。验证方式:`docker compose exec browser glxinfo -B` / `vainfo`(Intel/AMD)或 `nvidia-smi`(NVIDIA),再在串流的浏览器里打开 `chrome://gpu`,WebGL 应显示硬件渲染器。[`examples/webgl-renderer-probe.mjs`](examples/webgl-renderer-probe.mjs) 无需任何依赖即可打印 WebGL 渲染器和 `chrome://gpu` 的特性状态:`node examples/webgl-renderer-probe.mjs localhost 9222`(CDP 端点;它不发送 [API Key](#登录与-cdp-api-key),因此只在未设置 API Key 时可用)。
 
@@ -529,7 +532,7 @@ COMPOSE_FILE=compose.yaml:compose.gpu.yaml
 * 浏览器窗口由 labwc 最大化,保留标签栏和地址栏,并且始终锁定:只显示关闭按钮,双击/中键标签栏空白处无效,拖动窗口或窗口边缘(包括 Alt+拖动)都无法移动或调整大小,标签栏右键菜单里的「最小化」/「恢复」会在不到一秒内被撤销(负责撤销的监视进程在没有窗口时休眠,空桌面不占 CPU);弹出窗口和右键菜单由合成器原生合成(不需要 picom)。Alt+Tab 切换窗口;CDP 控制台的 *Show* 通过 labwc 把窗口提到最前。
 * labwc 自己的 60 Hz 帧时钟驱动浏览器,不论是否有人在看串流;被其他窗口挡住的窗口也照常渲染,所以自动化的行为与 Xvfb 上一致。
 * 鼠标指针只由 Selkies 客户端在本地绘制,没有串流延迟(labwc 自己的指针不进入视频画面 —— 否则它会延迟跟随,形成第二个"重影"指针)。指针始终是箭头:screencopy 不携带光标形状,所以不像 `x11` 那样有文本/手形光标。
-* Selkies 按浏览器窗口调整分辨率时会动态调整 labwc 的输出，初始尺寸使用 Web 配置页中的 **桌面分辨率**（默认 `1920x1080`）。
+* Selkies 按浏览器窗口调整分辨率时会动态调整 labwc 的输出，初始尺寸使用 Web 配置页中的 **桌面分辨率**（默认 `1920x1080`）。WebRTC 连接时，观看端会等到初始画面尺寸就绪再同步 DPI，以免两次显示设置互相干扰。
 * Chromium 走它原生的 Wayland/EGL 路径,不使用上面的 Vulkan 标志(Chromium 不支持 Wayland 下的 Vulkan)。
 * Selkies 通过 wlr-screencopy 采集 labwc(`PIXELFLUX_HOST_CAPTURE=zwlr`,由入口脚本设置)。labwc 也提供更新的 ext-image-copy-capture,pixelflux 会优先用它,但 labwc 无法导入 pixelflux 为它分配的 GPU 缓冲区,挂了 GPU 时串流根本起不来。
 
@@ -597,7 +600,7 @@ COMPOSE_FILE=compose.yaml:compose.host.yaml
 * Compose 共用的健康检查脚本按与启动时相同的规则规范化两个路径前缀。每 30 秒探测 Web 入口的 `<控制台前缀>/api/settings`；启用 Selkies 时同时检查 `<桌面前缀>/`,启用 CDP 时同时检查 CDP 入口的 `/json/list`。使用容器侧监听端口,正常响应或受保护入口的 401 均视为就绪,桌面首页的重定向也视为正常。这些探测不会启动浏览器。直接 `docker run` 没有健康检查(镜像本身未定义)。
 * `ENABLE_SELKIES`、`ENABLE_CDP`、`ENABLE_HTTPS` 和 `ENABLE_AUTH` 只接受 `true` 或 `false`。其他取值(`1`、`yes`、`on`)会让容器在启动时直接退出，报错里写明是哪个变量。
 * 同时设置 `ENABLE_SELKIES=false` 和 `ENABLE_CDP=false` 是配置错误,会立即失败。
-* 日志在容器内 `/tmp/*.log`(`xvfb.log` 或 `labwc.log`、`picom.log`、`desktop-background.log`、`pulseaudio.log`、`chromium.log`、`cdp-gateway.log`、`nginx/*.log` 等);`docker compose logs` 显示入口脚本自身以及 Selkies、nginx 的输出。`nginx/access.log` 不记录 CDP 端口上的 `/json/*` 请求(CDP 客户端会轮询它们,常常每秒一次)。
+* 日志在容器内 `/tmp/*.log`(`xvfb.log` 或 `labwc.log`、`picom.log`、`desktop-background.log`、`pulseaudio.log`、`session-bus.log`（启用文件对话框时）、`chromium.log`、`cdp-gateway.log`、`nginx/*.log` 等);`docker compose logs` 显示入口脚本自身以及 Selkies、nginx 的输出。`nginx/access.log` 不记录 CDP 端口上的 `/json/*` 请求(CDP 客户端会轮询它们,常常每秒一次)。
 
 ## 从源码构建
 
@@ -611,7 +614,7 @@ Chrome 层刻意排在所有大层之后：`CHROME_VERSION` 是唯一每天都�
 
 各项下载分别用什么校验(构建参数见上面的表格):
 
-* Selkies 在构建期校验动态库解析(`ldd` / `ldconfig`)、`selkies --version` 与 `SELKIES_VERSION` 匹配、内置 Web 客户端存在、补丁版 XLibre `Xvfb`（`-glamor` 与多 CRTC 支持）以及内置 PulseAudio 守护进程与模块。
+* 构建时会检查动态库解析（`ldd` / `ldconfig`）、`selkies --version` 与 `SELKIES_VERSION` 精确匹配、内置 Web 客户端、补丁版 XLibre `Xvfb`（`-glamor` 与多 CRTC 支持）、PulseAudio 及其模块，以及发布包内的 D-Bus 会话守护进程。
 * `chrome.zip` 在构建期检查压缩包自带的 CRC、`chrome --version` 输出的正好是 `CHROME_VERSION`，以及启动后的构建在 `/json/version` 里报告同一版本。
 
 `docker build --check .` 通过,无警告。

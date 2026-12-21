@@ -284,8 +284,15 @@ nginx_write_config() {
     # nginx workers as the RUN_USER (the `user` directive takes a NAME, which
     # is why numeric ids get a synthesized passwd entry in privileges.sh);
     # empty (RUN_USER=0) = compiled default nobody.
-    local user_conf="" web_servers="" cdp_server="" host_map=""
-    [ -n "${RUN_NAME}" ] && user_conf="user ${RUN_NAME};"
+    local user_conf="" worker_group web_servers="" cdp_server="" host_map=""
+    if [ -n "${RUN_NAME}" ]; then
+        # With no group nginx looks for a group named after the user.
+        # RUN_USER=uid:gid can give the two different names.
+        # shellcheck disable=SC2153 # RUN_GID is set separately from RUN_UID by privileges_setup
+        worker_group="$(getent group "${RUN_GID}" | cut -d: -f1)" \
+            || die "cannot resolve the nginx worker group for gid ${RUN_GID}"
+        user_conf="user ${RUN_NAME} ${worker_group};"
+    fi
     host_map="$(nginx_host_map)"
     web_servers="$(nginx_web_servers)"
     [ "${ENABLE_CDP}" = "true" ] && cdp_server="$(nginx_cdp_server)"
@@ -453,16 +460,23 @@ nginx_auth_script() {
     printf '<script src="%s/client.js" data-web-login="%s"></script>' "${AUTH_SUBPATH}" "${ENABLE_AUTH}"
 }
 
-# HTML entry pages need complete, uncompressed responses for script injection.
-nginx_html_filter() {
+# A sub_filter needs a complete, uncompressed response on each load.
+nginx_filter_headers() {
     nginx_fwd_headers
     cat <<EOF
             proxy_set_header Accept-Encoding "";
             proxy_set_header If-None-Match "";
             proxy_set_header If-Modified-Since "";
+            proxy_set_header Range "";
             sub_filter_once on;
-            sub_filter '</head>' '$1</head>';
             add_header Cache-Control "no-cache" always;
+EOF
+}
+
+nginx_html_filter() {
+    nginx_filter_headers
+    cat <<EOF
+            sub_filter '</head>' '$1</head>';
 EOF
 }
 
@@ -490,6 +504,7 @@ $(nginx_html_filter "${scripts}")
         }
 EOF
     done
+    nginx_selkies_core
     if [ -r "${brand_dir}/manifest.json" ]; then
         cat <<EOF
         location = ${BROWSER_SUBPATH}/manifest.json {
@@ -502,6 +517,38 @@ EOF
         }
 EOF
     fi
+}
+
+# Keep both workarounds local to the embedded 2.3.1 client. Exercise the
+# affected callbacks in selkies-stream.mjs on every release.
+nginx_selkies_core() {
+    [ "${DISPLAY_BACKEND}" = wayland ] || [ "${FILE_DIALOGS_ACTIVE}" = true ] || return 0
+    cat <<EOF
+        location = ${BROWSER_SUBPATH}/selkies-core.js {
+$(nginx_filter_headers)
+            sub_filter_types text/javascript application/javascript;
+EOF
+    # WebRTC sends the viewer DPI as capture starts. Both configure labwc,
+    # and a cancelled pixelflux request can lose the new output serial and
+    # block all later resizes. Wait for the initial video size first.
+    if [ "${DISPLAY_BACKEND}" = wayland ]; then
+        cat <<EOF
+            sub_filter 'this.ondatachannelopen()' '$(<"${ENTRYPOINT_HOME}/assets/selkies-webrtc-open.js")';
+EOF
+    fi
+    # Chrome closes an empty placeholder before createWritable replaces it.
+    # The portal announces that first close and deletes the folder on GET.
+    # Give an empty file time to settle before taking the one-shot download.
+    if [ "${FILE_DIALOGS_ACTIVE}" = true ]; then
+        cat <<'EOF'
+            sub_filter 'e.event===`saved`&&typeof e.name==`string`&&l(r,e.name)'
+                       'e.event===`saved`&&typeof e.name==`string`&&(e.size_bytes===0?setTimeout(l,1000,r,e.name):l(r,e.name))';
+EOF
+    fi
+    cat <<EOF
+            proxy_pass http://unix:${SELKIES_SOCKET};
+        }
+EOF
 }
 
 # Map the public prefix to the console socket's fixed internal /console/.
