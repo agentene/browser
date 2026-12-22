@@ -405,7 +405,7 @@ docker compose build --build-arg CHROME_VERSION=<version>
 | `SELKIES_FILE_DIALOGS` | `false` | 设为 `true` 后，观看端可响应远程应用通过桌面门户发起的文件选择和保存请求。容器按需启动独立的 D-Bus 会话。保存到观看端只传输一次文件。如果 Chrome 先创建空文件，观看端会等待 1 秒再取文件。若应用会延迟写入或持续编辑，请选 **会话文件**（Session files）。Chrome 自动下载的文件仍写入配置的下载目录。 |
 | `SELKIES_VIDEO_FULLCOLOR` | `true` | 优先使用 4:4:4 全色度。观看端不支持解码时可回退到 4:2:0。Intel/AMD 显卡不支持 H.264 4:4:4 时，Selkies 可能改用 x264 软编。设为 `false` 可保留 VA-API 硬编和可用的零拷贝采集。两种方式下 Chrome 均可继续用 GPU 渲染。 |
 | `SELKIES_USE_CPU` | `false` | Selkies 自动选择编码器。设为 `true` 可指定软件编码。 |
-| `SELKIES_FRAMERATE` | `24` | 初始帧率，播放视频时可在观看端调高。设为 `24,8-30` 可将滑块限制在 8–30 fps。 |
+| `SELKIES_FRAMERATE` | `30` | 只填 `30` 时，初始帧率为 30 fps，观看端可在 8–240 fps 之间调整。设为 `30,8-120` 时，初始帧率不变，滑块范围缩小到 8–120 fps。 |
 | `SELKIES_RATE_CONTROL_MODE` | `crf,cbr` 或 `cbr,crf` | 检测到 GPU 且未指定 CPU 编码时，默认用自适应 CBR。其余情况默认用 CRF（恒定质量）。首项为默认值，单个值会锁定模式。 |
 | `SELKIES_VIDEO_BITRATE` | `4000,100-4000` | CBR 初始目标及可调范围，单位 kbps。拥塞控制开启时，范围也约束 x264 等支持限峰的 CRF 编码器。VA-API 的 CRF 不支持限峰。此项不能限制网络总流量。 |
 | `SELKIES_VIDEO_CRF` | `26` | CRF 模式的动态画面质量，调高通常可以节省带宽。 |

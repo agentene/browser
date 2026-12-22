@@ -28,7 +28,7 @@
 #   SELKIES_VIDEO_LOSSLESS_STILL=false  native still refresh, needs Turbo on labwc readback
 #   SELKIES_USE_CPU=false          allow automatic encoder selection
 #   SELKIES_RATE_CONTROL_MODE=crf,cbr  cbr,crf with a GPU unless CPU is requested
-#   SELKIES_FRAMERATE=24           initial fps, adjustable by the viewer
+#   SELKIES_FRAMERATE=30           initial fps, adjustable by the viewer
 #   SELKIES_VIDEO_BITRATE=4000,100-4000  initial CBR target and allowed range in kbps
 #   SELKIES_VIDEO_CRF=26           moving picture quality in CRF mode
 #   SELKIES_VIDEO_PAINTOVER_CRF=15 still refresh quality

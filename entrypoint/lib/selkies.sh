@@ -128,7 +128,7 @@ selkies_video_defaults() {
     # The top of the range bounds CRF probing. The initial value is the
     # CBR target. Keep congestion control active on slower connections.
     export SELKIES_VIDEO_BITRATE="${SELKIES_VIDEO_BITRATE:-4000,100-4000}"
-    export SELKIES_FRAMERATE="${SELKIES_FRAMERATE:-24}"
+    export SELKIES_FRAMERATE="${SELKIES_FRAMERATE:-30}"
     export SELKIES_VIDEO_CRF="${SELKIES_VIDEO_CRF:-26}"
     export SELKIES_VIDEO_PAINTOVER_CRF="${SELKIES_VIDEO_PAINTOVER_CRF:-15}"
     export SELKIES_VIDEO_PAINTOVER_BURST_FRAMES="${SELKIES_VIDEO_PAINTOVER_BURST_FRAMES:-3}"

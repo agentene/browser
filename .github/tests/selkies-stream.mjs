@@ -79,7 +79,7 @@ try {
     assert.equal(info.encode_node, info.render_node);
     console.log(`Selkies DMA-BUF and NVENC on ${info.render_node} OK`);
   }
-  assert.equal(await viewer.evaluate(() => window.framerate), 24);
+  assert.equal(await viewer.evaluate(() => window.framerate), 30);
   await viewer.mouse.click(640, 400);
   await viewer.keyboard.press('a');
   await target.waitForFunction(() => document.querySelector('textarea').value === 'a');
