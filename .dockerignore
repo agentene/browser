@@ -16,6 +16,7 @@
 browser
 tls
 .env
+.env.bak
 
 # Scratch directories (git-ignored): local build and probe output, hundreds of
 # MB in a working checkout

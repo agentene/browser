@@ -208,8 +208,8 @@ services:
       # --- Desktop ---
       # Desktop the headed browsers live on: wayland = labwc, a headless
       # Wayland compositor + window manager that Selkies captures on the GPU
-      # (with the compose.gpu.yaml overlay: several times less CPU for
-      # animated pages); x11 = Xvfb (+ picom) — use it with NVIDIA.
+      # with either GPU overlay. NVIDIA also supports NVDEC on Wayland.
+      # x11 = Xvfb (+ picom), using ANGLE/Vulkan with a GPU.
       DISPLAY_BACKEND: "${DISPLAY_BACKEND:-wayland}"
       # --- Privilege drop ---
       # Run the desktop stack (Xvfb/labwc, picom, PulseAudio, selkies, chromium,

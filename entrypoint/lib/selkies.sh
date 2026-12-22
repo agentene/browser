@@ -8,8 +8,8 @@
 selkies_start() {
     local extra_args=()
     [ -n "${SELKIES_EXTRA_ARGS:-}" ] && read -r -a extra_args <<< "${SELKIES_EXTRA_ARGS}"
-    selkies_backend_args
     selkies_media_defaults "${extra_args[@]}"
+    selkies_backend_args "${extra_args[@]}"
     FILE_DIALOGS_ACTIVE=false
     if selkies_option_on file_dialogs "${extra_args[@]}"; then
         # shellcheck disable=SC2034 # read by nginx_selkies_core in nginx.sh
@@ -114,14 +114,14 @@ selkies_video_defaults() {
         # later frame must collect the tiles even when the desktop is idle.
         fullcolor=false
         if [ "${DISPLAY_BACKEND}" = wayland ] && ! selkies_option_on video_fullcolor "$@" \
-            && { ! gpu_has_mesa_node || selkies_option_on use_cpu "$@"; }; then
+            && { [ "${GPU_DRIVER}" != mesa ] || selkies_option_on use_cpu "$@"; }; then
             turbo=true
         fi
     fi
     export SELKIES_VIDEO_FULLCOLOR="${SELKIES_VIDEO_FULLCOLOR:-${fullcolor}}"
     # x264 can cap CRF. VA-API cannot, and capped NVENC can leave the
     # last frame of a scroll coarse when labwc stops producing frames.
-    if [ -n "${GPU_RENDER_NODE}" ] && ! selkies_option_on use_cpu "$@"; then
+    if [ -n "${GPU_DRIVER}" ] && ! selkies_option_on use_cpu "$@"; then
         control=cbr,crf
     fi
     export SELKIES_RATE_CONTROL_MODE="${SELKIES_RATE_CONTROL_MODE:-${control}}"
@@ -168,7 +168,7 @@ selkies_backend_args() {
         # alone (no /dev/nvidiactl), selkies' auto-GPU probe picks the NVIDIA
         # render node first and falls back to CPU x264; point it at the Mesa
         # node instead unless the user chose an encode node or NVIDIA is live.
-        if gpu_has_mesa_node && [ ! -e /dev/nvidiactl ]; then
+        if [ "${GPU_DRIVER}" = mesa ] && [ ! -e /dev/nvidiactl ]; then
             [ -n "${SELKIES_ENCODE_DRI:-}${DRI_NODE:-}" ] \
                 || SELKIES_BACKEND_ARGS+=(--encode-dri="${GPU_RENDER_NODE}")
         fi
@@ -191,11 +191,32 @@ selkies_backend_args() {
     # AMD GPU, and still so with 2.2.3 (repeated capture failures, black
     # picture).
     export PIXELFLUX_HOST_CAPTURE=zwlr
-    if gpu_has_mesa_node; then
-        [ -n "${SELKIES_RENDER_DRI:-}${DRINODE:-}" ] \
-            || SELKIES_BACKEND_ARGS+=(--render-dri="${GPU_RENDER_NODE}")
-        [ -n "${SELKIES_ENCODE_DRI:-}${DRI_NODE:-}" ] \
-            || SELKIES_BACKEND_ARGS+=(--encode-dri="${GPU_RENDER_NODE}")
+    [ -n "${GPU_RENDER_NODE}" ] || return 0
+    # Explicit DRI paths outrank even a later --gpu-id or --auto-gpu.
+    # Do not inject a path over a native device choice.
+    local arg encode="${SELKIES_ENCODE_DRI:-}${DRI_NODE:-}${SELKIES_GPU_ID:-}"
+    local render="${SELKIES_RENDER_DRI:-}${DRINODE:-}"
+    if [ "${GPU_DRIVER}" = nvidia ] && [ -n "${SELKIES_AUTO_GPU:-}${AUTO_GPU:-}" ]; then
+        return 0
     fi
-    return 0
+    for arg in "$@"; do
+        case "${arg%%=*}" in
+            --encode-dri|--encode_dri|--gpu-id|--gpu_id) encode=explicit ;;
+            --render-dri|--render_dri) render=explicit ;;
+            --auto-gpu|--auto_gpu) [ "${GPU_DRIVER}" != nvidia ] || return 0 ;;
+        esac
+    done
+    [ -n "${encode}" ] \
+        || SELKIES_BACKEND_ARGS+=(--encode-dri="${GPU_RENDER_NODE}")
+    [ -z "${render}" ] || return 0
+    if [ "${GPU_DRIVER}" = nvidia ]; then
+        # Pixman and optional lossless PNG tiles need host memory.
+        # Keep NVENC available even when DMA-BUF capture is disabled.
+        if [ -z "${WAYLAND_RENDER_NODE}" ] || { selkies_option_on video_lossless_still "$@" \
+            && ! selkies_option_on video_fullcolor "$@"; }; then
+            SELKIES_BACKEND_ARGS+=(--auto-gpu=false)
+            return 0
+        fi
+    fi
+    SELKIES_BACKEND_ARGS+=(--render-dri="${WAYLAND_RENDER_NODE}")
 }

@@ -176,6 +176,9 @@ jobs:
             type=gha,scope=main
           cache-to: type=gha,mode=max,scope=${{ github.ref_name == 'main' && 'main' || 'dev' }}
 
+      - name: Check GPU selection and fallbacks without hardware
+        run: docker run --rm --network none -i "$CI_IMAGE" bash < .github/tests/lib/gpu-policy.sh
+
       - name: Install the test-only Playwright CLIs (current and previous, pinned by lockfile)
         id: playwright
         run: |

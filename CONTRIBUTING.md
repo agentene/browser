@@ -56,15 +56,23 @@ CI's `verify` job also tests the web UI, the CDP gateway and both desktops. [The
 
 [The desktop background test](.github/tests/desktop-background.py) covers bounded buffers, repeated 4K resizes, fractional Wayland scales and X11 input and stacking with 64 MiB `/dev/shm`. The Wayland pixel check installs `grim` only in its disposable test container.
 
+CI checks the [GPU selection and fallback rules](.github/tests/lib/gpu-policy.sh) without a GPU. To exercise hardware, use a recent NVIDIA driver and CDI, a GPU with NVDEC for H.264, VP8 and VP9 plus NVENC for H.264 4:4:4, and a WebGPU-capable driver. The host needs npm and FFmpeg with libx264 and libvpx.
+
+```bash
+bash .github/tests/lib/nvidia-wayland-smoke.sh agentene/browser:latest
+```
+
+The [hardware test](.github/tests/nvidia-wayland.mjs) runs WebGPU compute and checks the actual video decoder and pixels in both the main and isolated browsers. It reads alternating red and blue frames inside the WebCodecs callback to catch stale DMA-BUF contents. Two isolated desktops check 4:2:0 hardware decoding past an H.264 long-term reference refresh. The viewer test also checks DMA-BUF and NVENC on a 4:4:4 stream. Clips and test dependencies stay in a temporary directory. The test publishes no ports.
+
 ## Repo layout
 
 | Path | Purpose |
 | --- | --- |
-| `Dockerfile` | Ubuntu runtime image (with a separate native background build stage): Node.js, Chrome for Testing, nginx, picom/labwc/`libpulse0`, the CDP gateway's npm deps, the Selkies glibc release bundle (server, patched XLibre Xvfb, bundled PulseAudio, interposers) |
+| `Dockerfile` | Ubuntu runtime image (with separate native background and NVIDIA VA-API driver build stages): Node.js, Chrome for Testing, nginx, picom/labwc/`libpulse0`, the CDP gateway's npm deps, the Selkies glibc release bundle (server, patched XLibre Xvfb, bundled PulseAudio, interposers) |
 | `docker-entrypoint.sh` | PID-1 supervisor: Xvfb + picom (or labwc), PulseAudio, Selkies, Chromium (+ CDP gateway), nginx — a thin `main()` over the modules below |
 | `entrypoint/lib/` | supervisor modules, one per concern (`config.sh` holds the environment defaults, `session-bus.sh` starts D-Bus for file dialogs, `nginx.sh` generates the nginx config) |
 | `entrypoint/helpers/` | service helpers (labwc helpers, window lock, screen follower, profile seeding); `x11-desktop-background.c` is compiled with warnings as errors in the Dockerfile |
-| `patches/` | Build-time swaybg fixes (`swaybg-memfd.patch`: checked anonymous buffers; `swaybg-center-surfaces.patch`: a solid color and image-sized subsurface instead of a full-screen bitmap; upstream release pinned in `Dockerfile`), plus `brand-selkies.py` (localized manifests and icon cache-bust metadata served alongside Selkies' embedded web client) |
+| `patches/` | NVIDIA VA-API fixes for DMA-BUF synchronization, H.264 long-term references and VP8 slice offsets in Chromium (`nvidia-vaapi-*.patch`). Build-time swaybg fixes (`swaybg-memfd.patch`: checked anonymous buffers; `swaybg-center-surfaces.patch`: a solid color and image-sized subsurface instead of a full-screen bitmap; upstream release pinned in `Dockerfile`), plus `brand-selkies.py` (localized manifests and icon cache-bust metadata served alongside Selkies' embedded web client) |
 | `entrypoint/assets/` | desktop background, Selkies web icons and the WebRTC startup fix that nginx inserts into the Wayland client |
 | `compose.yaml` | base compose file |
 | `compose.https.yaml`, `compose.gpu.yaml`, `compose.gpu-nvidia.yaml`, `compose.host.yaml` | opt-in overlays: HTTPS, Intel/AMD GPU, NVIDIA GPU, host networking |

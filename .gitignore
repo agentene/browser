@@ -1,5 +1,6 @@
 # local configuration & secrets
 .env
+.env.bak
 
 # runtime state (bind-mount sources)
 tls/

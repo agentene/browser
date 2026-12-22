@@ -14,7 +14,8 @@
 #
 # Leaves WAYLAND_DISPLAY exported and DISPLAY unset: everything started
 # afterwards (selkies, chromium, the CDP gateway and its browsers) talks
-# to labwc; there is no X display.
+# to labwc; there is no X display. WAYLAND_RENDER_NODE is the DRM node
+# labwc started on, empty for pixman (including a failed NVIDIA attempt).
 
 display_wayland_start() {
     wayland_write_config
@@ -86,11 +87,35 @@ LABWCRC
 }
 
 wayland_start_labwc() {
+    WAYLAND_RENDER_NODE="${GPU_RENDER_NODE}"
+    if [ "${GPU_DRIVER}" = nvidia ] && [ -z "${WAYLAND_RENDER_NODE}" ]; then
+        log "WARNING: no NVIDIA DRM render node. Check nvidia-drm.modeset=1 and CDI. Using pixman"
+    fi
+    if ! wayland_launch_labwc; then
+        if [ "${GPU_DRIVER}" != nvidia ] || [ -z "${WAYLAND_RENDER_NODE}" ]; then
+            die "labwc did not come up within 20s; see /tmp/labwc.log"
+        fi
+        # An incomplete toolkit mount can expose DRM without a matching
+        # EGL/GBM stack. Retire only this failed startup attempt. Once
+        # ready, labwc stays supervised and any exit stops the container.
+        kill -KILL "${SERVICE_PID}" 2>/dev/null || true
+        wait "${SERVICE_PID}" 2>/dev/null || true
+        mv -fT /tmp/labwc.log /tmp/labwc-gpu.log
+        drop_if_dead "${SERVICE_PID}" "labwc failed on ${WAYLAND_RENDER_NODE} (see /tmp/labwc-gpu.log), retrying with pixman" \
+            || die "could not stop the failed labwc instance"
+        WAYLAND_RENDER_NODE=""
+        wayland_launch_labwc || die "labwc did not come up with pixman; see /tmp/labwc.log"
+    fi
+    WAYLAND_DISPLAY="$(cat /tmp/labwc-display)"
+    export WAYLAND_DISPLAY
+    unset DISPLAY
+}
+
+wayland_launch_labwc() {
     # Sockets of an earlier run (docker restart keeps /tmp) would push labwc
     # to another name.
     rm -f "${XDG_RUNTIME_DIR}"/wayland-[0-9]* /tmp/labwc-display
 
-    # GLES on the GPU when there is a Mesa-driven one, else pixman (CPU).
     # WLR_SCENE_DISABLE_VISIBILITY: wlroots otherwise sends no frame
     # callbacks to a window that is fully covered by another one (every
     # browser but the front one), so its requestAnimationFrame stalls at 0 and
@@ -104,16 +129,13 @@ wayland_start_labwc() {
     local labwc_env=(WLR_BACKENDS=headless WLR_SCENE_DISABLE_VISIBILITY=1
         WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
         XCURSOR_PATH=/tmp/labwc/icons XCURSOR_THEME=hidden XCURSOR_SIZE=24)
-    if gpu_has_mesa_node; then
-        labwc_env+=(WLR_RENDER_DRM_DEVICE="${GPU_RENDER_NODE}")
+    if [ -n "${WAYLAND_RENDER_NODE}" ]; then
+        # Request GLES explicitly on NVIDIA. A silent fallback to pixman
+        # would leave Chromium without the compositor's DMA-BUF feedback.
+        [ "${GPU_DRIVER}" != nvidia ] || labwc_env+=(WLR_RENDERER=gles2)
+        labwc_env+=(WLR_RENDER_DRM_DEVICE="${WAYLAND_RENDER_NODE}")
     else
         labwc_env+=(WLR_RENDERER=pixman)
-    fi
-    # Verified on an RTX 2080 Ti (CDI): chromium on Wayland gets no GPU
-    # compositing from the injected NVIDIA stack (software, at best WebGL
-    # with readback), while on X11 it composites on the GPU via Vulkan.
-    if [ -e /dev/nvidiactl ] && ! gpu_has_mesa_node; then
-        log "WARNING: DISPLAY_BACKEND=wayland with an NVIDIA GPU renders chromium in software; set DISPLAY_BACKEND=x11 to keep it on the GPU"
     fi
     log "starting labwc (headless Wayland desktop, ${labwc_env[*]: -1})"
     # The startup command (-s) reports labwc's auto-picked socket back here.
@@ -121,11 +143,7 @@ wayland_start_labwc() {
         env "${labwc_env[@]}" "${DROP[@]}" labwc -C /tmp/labwc \
         -s "${ENTRYPOINT_HELPERS}/labwc-report-display.sh"
     printf '%s\n' "${SERVICE_PID}" >/tmp/labwc/pid || die "cannot record labwc pid"
-    wait_service_until "${SERVICE_PID}" 100 0.2 test -s /tmp/labwc-display \
-        || die "labwc did not come up within 20s; see /tmp/labwc.log"
-    WAYLAND_DISPLAY="$(cat /tmp/labwc-display)"
-    export WAYLAND_DISPLAY
-    unset DISPLAY
+    wait_service_until "${SERVICE_PID}" 100 0.2 test -s /tmp/labwc-display
 }
 
 # The headless output starts at 1280x720; bring it to SCREEN_GEOMETRY.

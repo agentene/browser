@@ -30,6 +30,39 @@ RUN patch --batch --fuzz=0 -d /src -p1 < /tmp/swaybg-memfd.patch && \
     cc -O2 -Wall -Wextra -Werror /src/x11-desktop-background.c -o /src/build/x11-desktop-background \
         "${x11_build_flags[@]}"
 
+# === BUILD the VA-API to NVDEC driver for Chromium on Wayland ===
+# Ubuntu's older nvidia-vaapi-driver lacks the shared-buffer export fixes
+# Chromium needs. Only the bridge ships here. CUDA, NVDEC, EGL and GBM
+# still come from the matching host driver via the NVIDIA toolkit.
+FROM ubuntu:26.04 AS nvdec-build
+ARG DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+WORKDIR /tmp
+# VP9 and the H.264 fix need GStreamer's codec parsers. Ubuntu ships the headers and library
+# in "extra" but their pkg-config file in "bad". Extract just the metadata
+# to avoid pulling the whole OpenCV development stack into the build.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev meson ninja-build patch pkg-config \
+        libdrm-dev libegl-dev libffmpeg-nvenc-dev libva-dev libgstreamer-plugins-extra1.0-dev && \
+    apt-get download libgstreamer-plugins-bad1.0-dev && \
+    dpkg-deb --fsys-tarfile libgstreamer-plugins-bad1.0-dev_*.deb | \
+        tar -x -C / ./usr/lib/x86_64-linux-gnu/pkgconfig/gstreamer-codecparsers-1.0.pc && \
+    pkg-config --exists gstreamer-codecparsers-1.0 && \
+    rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL --retry 4 -o /tmp/nvdec.tar.gz \
+        https://github.com/elFarto/nvidia-vaapi-driver/archive/refs/tags/v0.0.19.tar.gz && \
+    echo '5decce34d4ebf2640aad6d694218e985f33af6b126b70ab8616c287192d5f677  /tmp/nvdec.tar.gz' | sha256sum -c - && \
+    mkdir /nvdec && tar -xzf /tmp/nvdec.tar.gz -C /nvdec --strip-components=1
+# Chromium can read a pre-exported DMA-BUF immediately after vaEndPicture.
+# It also passes frame numbers for long-term H.264 references and submits
+# complete VP8 frames with a nonzero partition offset.
+COPY patches/nvidia-vaapi-sync.patch patches/nvidia-vaapi-h264.patch patches/nvidia-vaapi-vp8.patch /tmp/
+RUN patch --batch --fuzz=0 -d /nvdec -p1 < /tmp/nvidia-vaapi-sync.patch && \
+    patch --batch --fuzz=0 -d /nvdec -p1 < /tmp/nvidia-vaapi-h264.patch && \
+    patch --batch --fuzz=0 -d /nvdec -p1 < /tmp/nvidia-vaapi-vp8.patch && \
+    meson setup /nvdec/build /nvdec --buildtype=release --wrap-mode=nodownload && \
+    meson compile -C /nvdec/build
+
 FROM ubuntu:26.04
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -110,7 +143,9 @@ RUN apt-get update && \
 # (works on the Xvfb display: offscreen rendering + xcb present, no
 # window-system GL visuals needed); intel-media-va-driver-non-free = Intel
 # VA-API for Broadwell+ (mesa-va-drivers already covers AMD and older
-# Intel); mesa-utils/vainfo/vulkan-tools = verification tools.
+# Intel). ANGLE loads libpci.so.3 to identify the GPU for Chrome's WebGPU
+# driver checks. Without it an NVIDIA device can report vendor ID 0.
+# mesa-utils/vainfo/vulkan-tools = verification tools.
 # NVIDIA GL/EGL/Vulkan userland is intentionally NOT installed here — the
 # nvidia container toolkit injects host-matching libraries at runtime.
 # picom = compositing manager for the Xvfb display: chromium only alpha-
@@ -130,10 +165,10 @@ RUN apt-get update && \
     labwc wlr-randr wlrctl libpulse0 \
     libx11-xcb1 libegl1 libgl1 libva2 libva-drm2 libvulkan1 \
     libwayland-client0 libwayland-server0 \
-    libx11-6 libxcb1 libxkbcommon0 libgbm1 \
+    libx11-6 libxcb1 libxkbcommon0 libgbm1 libpci3 \
     libpam-systemd fonts-liberation \
     mesa-va-drivers libgl1-mesa-dri intel-media-va-driver-non-free \
-    mesa-vulkan-drivers mesa-utils vainfo vulkan-tools && \
+    mesa-vulkan-drivers mesa-utils vainfo vulkan-tools libgstreamer-plugins-extra1.0-0 && \
     rm -rf /var/lib/apt/lists/*
 
 # The NVIDIA Vulkan ICD manifest (nvidia_icd.json) arrives with the toolkit
@@ -384,6 +419,13 @@ COPY auth-server/src/ /usr/local/lib/auth-server/src/
 # Keep background rebuilds independent of the service dependency layers.
 COPY --from=swaybg-build /src/build/swaybg /src/build/x11-desktop-background /usr/local/bin/
 COPY --from=swaybg-build /src/LICENSE /usr/local/share/licenses/swaybg/LICENSE
+
+COPY --from=nvdec-build /nvdec/build/nvidia_drv_video.so /usr/lib/x86_64-linux-gnu/dri/
+COPY --from=nvdec-build /nvdec/COPYING /usr/local/share/licenses/nvidia-vaapi-driver/COPYING
+# Meson silently omits VP9 if it can't find the codec parsers.
+RUN deps="$(ldd /usr/lib/x86_64-linux-gnu/dri/nvidia_drv_video.so)" && \
+    grep -Fq 'libgstcodecparsers-1.0.so' <<< "${deps}" && \
+    ! grep -F 'not found' <<< "${deps}"
 
 # The supervisor: a thin docker-entrypoint.sh that sources its stage modules
 # (lib/*.sh) and runs the helper scripts (helpers/*) from

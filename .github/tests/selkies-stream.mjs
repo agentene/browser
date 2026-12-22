@@ -51,17 +51,34 @@ try {
   // Check both the desktop and a decoded frame of the expected color.
   async function checkFrame(width, height, rgb) {
     await target.waitForFunction(([w, h]) => screen.width === w && screen.height === h, [width, height]);
-    await viewer.waitForFunction(({ width, height, rgb }) => {
+    await viewer.waitForFunction(({ width, height, rgb, mode }) => {
       const video = document.querySelector('video#stream, video#videoStream');
-      if (!video || video.readyState < 2 || video.videoWidth !== width || video.videoHeight !== height) return false;
+      // On an idle WebSocket desktop the first decoded frame can stay
+      // on the visible canvas until the video track gets another frame.
+      const frame = video?.readyState >= 2 ? video :
+        mode === 'websockets' && document.querySelector('canvas#videoCanvas');
+      if (!frame?.offsetWidth || (frame.videoWidth ?? frame.width) !== width ||
+          (frame.videoHeight ?? frame.height) !== height) return false;
       const ctx = document.createElement('canvas').getContext('2d');
-      ctx.drawImage(video, width * 0.75, height * 0.75, 1, 1, 0, 0, 1, 1);
+      ctx.drawImage(frame, width * 0.75, height * 0.75, 1, 1, 0, 0, 1, 1);
       const pixel = ctx.getImageData(0, 0, 1, 1).data;
       return rgb.every((value, i) => Math.abs(pixel[i] - value) < 30);
-    }, { width, height, rgb }, { polling: 100 });
+    }, { width, height, rgb, mode }, { polling: 100 });
   }
 
   await checkFrame(1280, 800, [21, 115, 76]);
+  if (process.argv[3] === '--nvidia') {
+    await viewer.waitForFunction(() => window.stream_info?.encoder);
+    const info = await viewer.evaluate(() => window.stream_info);
+    assert.equal(info.driver, 'nvidia');
+    assert.equal(info.renderer, 'gl');
+    assert.equal(info.capture, 'dmabuf');
+    assert.equal(info.zero_copy, true);
+    assert.equal(info.encoder, 'NVENC');
+    assert.match(info.render_node, /^\/dev\/dri\/renderD\d+$/);
+    assert.equal(info.encode_node, info.render_node);
+    console.log(`Selkies DMA-BUF and NVENC on ${info.render_node} OK`);
+  }
   assert.equal(await viewer.evaluate(() => window.framerate), 24);
   await viewer.mouse.click(640, 400);
   await viewer.keyboard.press('a');

@@ -1,0 +1,34 @@
+Chromium exports reusable DMA-BUFs at allocation. A WebCodecs output callback
+can read a buffer as soon as vaEndPicture returns. With NVD_SINGLE_BUFFER
+wait for both the resolve thread and the device-to-device copy before reuse.
+https://chromium.googlesource.com/chromium/src/+/main/media/gpu/vaapi/vaapi_video_decoder.cc
+https://docs.nvidia.com/cuda/cuda-driver-api/api-sync-behavior.html
+
+--- a/src/vabackend.c
++++ b/src/vabackend.c
+@@ -3638,6 +3638,11 @@
+     //Wake up the resolve thread
+     pthread_cond_signal(&nvCtx->resolveCondition);
+
++    // Chromium can immediately sample a previously exported DMA-BUF
++    // without another vaSyncSurface. Wait only for this resolved frame.
++    if (nvdSingleBufferForced())
++        waitSurfaceResolved(surface);
++
+     endDecodeCall(drv, nvCtx);
+     return status;
+ }
+--- a/src/direct/direct-export-buf.c
++++ b/src/direct/direct-export-buf.c
+@@ -1126,6 +1126,11 @@
+
+     free(stagingPlane);
+
++    // Even the last cuMemcpy2D can return before a device-to-device
++    // transfer completes. Publish the shared image only after both planes.
++    if (nvdSingleBufferForced() && CHECK_CUDA_RESULT(drv->cu->cuStreamSynchronize(0)))
++        return false;
++
+     //notify anyone waiting for us to be resolved
+     pthread_mutex_lock(&surface->mutex);
+     surface->resolving = 0;

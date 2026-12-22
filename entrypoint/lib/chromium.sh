@@ -39,15 +39,34 @@ chromium_start() {
 }
 
 # --- GPU: hardware GL when the container owns a real GPU (gpu.sh) --------------
-# In "hw" mode chromium renders via Vulkan/ANGLE (see chromium_build_flags),
-# which needs no GL visuals from the software Xvfb display. Sets GPU_HW.
+# GPU_HW follows the compositor on Wayland. X11 can use ANGLE/Vulkan
+# even without a DRM node. CHROMIUM_NVDEC_ENV is non-empty only after
+# the VA-API bridge can actually open the selected GPU as the run user.
 chromium_resolve_gpu() {
-    if [ -n "${GPU_RENDER_NODE}" ]; then
+    GPU_HW=false
+    CHROMIUM_NVDEC_ENV=()
+    if [ "${DISPLAY_BACKEND}" = wayland ]; then
+        [ -z "${WAYLAND_RENDER_NODE}" ] || GPU_HW=true
+    elif [ -n "${GPU_DRIVER}" ]; then
         GPU_HW=true
-    else
-        GPU_HW=false
     fi
-    log "chromium: automatic rendering, hardware=${GPU_HW}${GPU_RENDER_NODE:+ (${GPU_RENDER_NODE})}"
+    log "chromium: automatic rendering, hardware=${GPU_HW}${GPU_DRIVER:+ (${GPU_DRIVER} ${GPU_RENDER_NODE})}"
+    [ "${DISPLAY_BACKEND}" = wayland ] && [ "${GPU_HW}" = true ] && [ "${GPU_DRIVER}" = nvidia ] || return 0
+
+    # CUDA and libnvcuvid are optional parts of a toolkit mount. Never
+    # assume they work just because EGL did. Chromium needs all planes
+    # exported with one modifier, including for small video surfaces.
+    local capabilities
+    local nvdec_env=(LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-nvidia}"
+        NVD_BACKEND="${NVD_BACKEND:-direct}" NVD_SINGLE_BUFFER=1)
+    if capabilities="$(timeout -k 1 5 "${DROP[@]}" env "${nvdec_env[@]}" \
+        vainfo --display drm --device "${WAYLAND_RENDER_NODE}" 2>&1)" \
+        && [[ "${capabilities}" == *NVDEC* && "${capabilities}" == *VAEntrypointVLD* ]]; then
+        CHROMIUM_NVDEC_ENV=("${nvdec_env[@]}")
+        log "chromium: NVDEC available via VA-API on ${WAYLAND_RENDER_NODE}"
+    else
+        log "WARNING: NVDEC unavailable, keeping GPU rendering. Check libcuda and libnvcuvid with vainfo --display drm --device ${WAYLAND_RENDER_NODE}"
+    fi
 }
 
 # --- sandbox (CHROMIUM_SANDBOX) -------------------------------------------------
@@ -177,6 +196,7 @@ chromium_build_flags() {
     # (chromium_resolve_sandbox)
     [ "${CHROMIUM_SANDBOXED}" = "true" ] || CHROMIUM_COMMON_FLAGS=(--no-sandbox "${CHROMIUM_COMMON_FLAGS[@]}")
 
+    local features disabled_features=HttpsFirstBalancedModeAutoEnable,HttpsUpgrades,HttpsFirstModeV2
     CHROMIUM_TAIL_FLAGS=()
     # Hardware GL via the Vulkan/ANGLE backend. Explicit on purpose:
     # chromium's automatic backend selection prefers the native-GL path,
@@ -201,12 +221,21 @@ chromium_build_flags() {
     # wayland' is not compatible with Vulkan"; with the flags a context
     # browser's GPU process crashed and its page stopped rendering).
     if [ "${GPU_HW}" = "true" ] && [ "${DISPLAY_BACKEND}" = "x11" ]; then
-        local features=Vulkan
+        features=Vulkan
         # On NVIDIA, let viz share ANGLE's Vulkan device. With separate
         # devices the DMA-BUF import can fail with VK_ERROR_FEATURE_NOT_PRESENT
         # even though chrome://gpu lists WebGL as enabled.
-        gpu_has_mesa_node || features+=,VulkanFromANGLE
+        [ "${GPU_DRIVER}" != nvidia ] || features+=,VulkanFromANGLE
         CHROMIUM_TAIL_FLAGS+=(--use-angle=vulkan "--enable-features=${features}")
+    elif [ "${GPU_HW}" = true ] && [ "${GPU_DRIVER}" = nvidia ]; then
+        # Use labwc's device for buffer allocation and VA-API. Keep ANGLE
+        # and the display compositor on EGL and Chrome's GPU checks intact.
+        CHROMIUM_TAIL_FLAGS+=(--render-node-override="${WAYLAND_RENDER_NODE}")
+        if (( ${#CHROMIUM_NVDEC_ENV[@]} )); then
+            CHROMIUM_TAIL_FLAGS+=(--enable-features=VaapiOnNvidiaGPUs)
+            # Otherwise src= videos below 360p prefer software decoding.
+            disabled_features+=,ResolutionBasedDecoderPriority
+        fi
     fi
     # Software WebGL fallback: Chrome 137+ gates SwiftShader behind
     # --enable-unsafe-swiftshader; without the switch WebGL is unavailable.
@@ -217,7 +246,7 @@ chromium_build_flags() {
     # Appended before CHROMIUM_EXTRA_ARGS so a --disable-features passed
     # there still wins (chromium keeps the last occurrence of a repeated
     # switch).
-    CHROMIUM_TAIL_FLAGS+=("--disable-features=HttpsFirstBalancedModeAutoEnable,HttpsUpgrades,HttpsFirstModeV2")
+    CHROMIUM_TAIL_FLAGS+=("--disable-features=${disabled_features}")
     if [ -n "${CHROMIUM_EXTRA_ARGS:-}" ]; then
         # split the flag string into words — same semantics as an unquoted
         # expansion, but robust for the array append
@@ -277,7 +306,7 @@ GSKEYFILE
         # database: a dropped chromium that cannot write there dies at
         # startup ("chrome_crashpad_handler: --database is required").
         give_to_run_user -R /tmp/chromium-config || die "cannot own /tmp/chromium-config"
-        CHROMIUM_ENV=(GSETTINGS_BACKEND=keyfile XDG_CONFIG_HOME=/tmp/chromium-config)
+        CHROMIUM_ENV=(GSETTINGS_BACKEND=keyfile XDG_CONFIG_HOME=/tmp/chromium-config "${CHROMIUM_NVDEC_ENV[@]}")
     fi
     CHROMIUM_ENV=(LANG="${CHROMIUM_LOCALE_POSIX}" LC_ALL="${CHROMIUM_LOCALE_POSIX}" "${CHROMIUM_ENV[@]}")
     chromium_device_interposers
