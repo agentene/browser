@@ -343,7 +343,7 @@ Web 登录作用于桌面和控制台的 Web 监听端口。`PORT_FORWARDS` 转�
 
 配置 API：`GET /console/api/settings` 返回 `values`、`effective`、`revision`、`pendingRestart`、`errors`、`capabilities`、`fields` 及当前请求检测到的 `autoLanguage`；`PATCH` 提交 `{ "revision": "<GET 返回的值>", "patch": { "browser": { "language": "zh-CN" } } }`，需要登录会话和 `X-CDP-Console: 1`。版本冲突为 409；清理确认也为 409（`code: confirm_evictions`），包含实例列表和需随重试请求提交的 `confirmation`。两个控制台界面都使用 Web 端口上的此 API。
 
-部署参数通过环境变量配置，运行偏好通过 Web 配置页管理；使用 Compose 时将部署变量写入 `.env`(模板见 [.env.example](.env.example))。未在 `compose.yaml` 里显式列出的变量也会经 `env_file` 直通进容器 —— 包括 Selkies 原生设置,如 `SELKIES_FRAMERATE=30`、`SELKIES_TURN_URL=...`。
+部署参数通过环境变量配置，运行偏好通过 Web 配置页管理。使用 Compose 时将部署变量写入 `.env`（模板见 [.env.example](.env.example)）。未在 `compose.yaml` 里显式列出的变量也会经 `env_file` 传入容器，包括 Selkies 原生设置，如 `SELKIES_MODE=webrtc` 和 `SELKIES_TURN_URL=...`。
 
 `SELKIES_INTERNAL_PORT`、`CDP_INTERNAL_PORT`、`CDP_GATEWAY_INTERNAL_PORT`、`AUTH_INTERNAL_PORT` 和 `SELKIES_ADDR` 已移除:nginx 后面的服务改用 unix socket,浏览器改用 DevTools 管道(见[镜像里有什么](#镜像里有什么))。仍然设置的值会被忽略,并在容器日志里给出警告。
 
@@ -392,14 +392,27 @@ docker compose build --build-arg CHROME_VERSION=<version>
 
 **Selkies**
 
+默认针对阅读和表单操作调优。全色度能让相邻的彩色笔画保持分明。高分屏建议保持 HiDPI 开启，让远程桌面自动跟随观看窗口。手动设置 `SELKIES_SCALING_DPI` 会锁定缩放比例，CSS 拉伸也可能让文字发虚。曾经连接过的浏览器可能保留了在 Selkies 侧边栏保存的视频设置。
+
+关闭 **Turbo** 后，画面稳定时 Selkies 会停止发送视频帧。光标闪烁、动画和页面更新仍属于画面变化。音频持续静音时会停发 Opus 帧。控制消息、连接保活和带宽探测仍可能产生流量。
+
 | 变量                          | 默认值    | 说明                                                      |
 | ----------------------------- | --------- | --------------------------------------------------------- |
 | `SELKIES_ENCODER` | `h264enc` | 可选 `h264enc`、`h265enc`、`vp8enc`、`vp9enc`、`av1enc` 和 `jpeg`（仅 WebSocket）。单个值会锁定编码器。用逗号分隔多个值（例如 `h265enc,h264enc`），观看端无法解码首选格式时可切换到下一个选项。 |
 | `SELKIES_EXTRA_ARGS`          | *(空)*    | 追加到 `selkies` 的额外 CLI 参数(无论其中写了什么,Selkies 自带的鉴权都保持关闭 —— 见 [登录与 CDP API Key](#登录与-cdp-api-key)) |
 | `SELKIES_MODE` | `websockets` | 传输方式可选 `websockets` 或 `webrtc`。WebRTC 需要非回环网络接口来获取 ICE 地址，跨 NAT 时可能需要 STUN/TURN 服务。 |
 | `SELKIES_FILE_DIALOGS` | `false` | 设为 `true` 后，观看端可响应远程应用通过桌面门户发起的文件选择和保存请求。容器按需启动独立的 D-Bus 会话。保存到观看端只传输一次文件。如果 Chrome 先创建空文件，观看端会等待 1 秒再取文件。若应用会延迟写入或持续编辑，请选 **会话文件**（Session files）。Chrome 自动下载的文件仍写入配置的下载目录。 |
-| `SELKIES_VIDEO_STREAMING_MODE` | `false` | Turbo 模式逐帧编码，静止桌面也会消耗 CPU。平时只编码有变化的帧。观看时可在侧边栏切换。启用下述 Wayland 无损补画时，Turbo 默认开启。 |
-| `SELKIES_VIDEO_LOSSLESS_STILL` | `false` | 设为 `true` 后，静止的 4:2:0 画面会用原始像素补全细小文字和彩色线条。适用于 X11 共享帧缓冲和 Wayland 回读采集。GPU 零拷贝和 XShm 采集不支持此功能。若在 Wayland 侧边栏临时开启，请同时打开 Turbo。 |
+| `SELKIES_VIDEO_FULLCOLOR` | `true` | 优先使用 4:4:4 全色度。观看端不支持解码时可回退到 4:2:0。Intel/AMD 显卡不支持 H.264 4:4:4 时，Selkies 可能改用 x264 软编。设为 `false` 可保留 VA-API 硬编和可用的零拷贝采集。两种方式下 Chrome 均可继续用 GPU 渲染。 |
+| `SELKIES_USE_CPU` | `false` | Selkies 自动选择编码器。设为 `true` 可指定软件编码。 |
+| `SELKIES_FRAMERATE` | `24` | 初始帧率，播放视频时可在观看端调高。设为 `24,8-30` 可将滑块限制在 8–30 fps。 |
+| `SELKIES_RATE_CONTROL_MODE` | `crf,cbr` 或 `cbr,crf` | 检测到 GPU 且未指定 CPU 编码时，默认用自适应 CBR。其余情况默认用 CRF（恒定质量）。首项为默认值，单个值会锁定模式。 |
+| `SELKIES_VIDEO_BITRATE` | `4000,100-4000` | CBR 初始目标及可调范围，单位 kbps。拥塞控制开启时，范围也约束 x264 等支持限峰的 CRF 编码器。VA-API 的 CRF 不支持限峰。此项不能限制网络总流量。 |
+| `SELKIES_VIDEO_CRF` | `26` | CRF 模式的动态画面质量，调高通常可以节省带宽。 |
+| `SELKIES_VIDEO_PAINTOVER_CRF` | `15` | 视频静止补画的目标质量，值越小细节越丰富。Wayland 上画面一停，采集就可能随之停止，未必会单独触发补画。 |
+| `SELKIES_VIDEO_PAINTOVER_BURST_FRAMES` | `3` | 补画或关键帧后的尾帧数。部分 CBR 编码器会继续发送直到画质稳定。 |
+| `SELKIES_PAINT_OVER_JPEG_QUALITY` | `92` | WebSocket 使用 JPEG 编码时的静止补画质量。 |
+| `SELKIES_VIDEO_STREAMING_MODE` | `false` | Turbo 会逐帧编码，静止时也持续发送。播放视频或游戏时可在侧边栏开启。 |
+| `SELKIES_VIDEO_LOSSLESS_STILL` | `false` | 静止后用无损 PNG 图块补全 4:2:0 画面。请求此功能时全色度默认关闭，Wayland 回读采集还会默认开启 Turbo，以提供发出图块所需的后续帧。X11 共享帧缓冲无需 Turbo。GPU 零拷贝和 XShm 采集不支持此功能。若在侧边栏临时开启，请关闭全色度，Wayland 下还需开启 Turbo。 |
 | `SELKIES_VIDEO_ON_START` | `true` | 会话开始时即推送视频;`false` = 需在侧边栏手动打开 |
 | `SELKIES_AUDIO_ENABLED` | `true` | 音频支持;`false` = 彻底关闭音频,麦克风也随之不可用 |
 | `SELKIES_MICROPHONE_ENABLED` | `true` | 接受观看端麦克风(作为 PulseAudio 源 `SelkiesVirtualMic` 提供给 Chromium) |
@@ -409,6 +422,14 @@ docker compose build --build-arg CHROME_VERSION=<version>
 | `SELKIES_GAMEPAD_ENABLED` | `true` | 游戏手柄支持 |
 | `SELKIES_GAMEPAD_ON_START` | `false` | 一开始就轮询观看端手柄;`false` = 需在侧边栏手动打开 |
 | `BROWSER_SUBPATH`           | `/browser` | 桌面的 URL 路径前缀,如 `/desk` → `http://host:8080/desk/`;空 = 站点根路径；不能与控制台前缀或资源路径冲突(见[挂载到子路径](#挂载到子路径)) |
+
+可用带宽约为 1–2 Mbps 时，可以在 `.env` 中试用以下设置。自适应 CBR 从 1200 kbps 起步，网络变慢时可以继续降码率。较低的起始码率有助于让停滚时的最后一帧及时送达，同时保留全色度。运行 `docker compose up -d` 重新创建容器。如果观看端保存过其他设置，可用新的浏览器配置文件核对默认值。
+
+```dotenv
+SELKIES_RATE_CONTROL_MODE=cbr,crf
+SELKIES_FRAMERATE=20,8-24
+SELKIES_VIDEO_BITRATE=1200,100-2000
+```
 
 **Chromium / CDP**
 
@@ -513,14 +534,14 @@ COMPOSE_FILE=compose.yaml:compose.gpu-nvidia.yaml
 
 ### Wayland 桌面(`DISPLAY_BACKEND=wayland`)
 
-Wayland 桌面是默认桌面。挂了 Intel/AMD GPU 时,对于一切会动的内容(视频、canvas、轮播图 —— 例如 baidu.com 首页的 logo 就是一段循环播放的视频),Wayland 桌面比 Xvfb 省得多。在 Xvfb 上,浏览器窗口的每一帧都要从 GPU 读回、再经单线程的软件 X server 拷贝一遍,Selkies 还要再拷出来一遍;一个动画页面就能让 Xvfb 吃满约一个 CPU 核,而它一旦饱和,所有窗口和串流都会跟着变慢。设置
+默认的 Wayland 桌面在无头合成器兼窗口管理器 [labwc](https://labwc.github.io/) 中运行 Chrome，Selkies 通过 screencopy 采集画面。使用 Intel/AMD 显卡时，默认的 4:4:4 串流可能需要将画面读回内存交给 x264 编码。如果主要观看视频或动画，可以在 `.env` 中使用下面的设置，让画面从 Chromium 到 VA-API 编码器都留在 GPU 上（DMA-BUF 零拷贝）。
 
 ```bash
-# .env  (DISPLAY_BACKEND=wayland 是默认值)
 COMPOSE_FILE=compose.yaml:compose.gpu.yaml
+SELKIES_VIDEO_FULLCOLOR=false
 ```
 
-后,浏览器运行在 [labwc](https://labwc.github.io/)(一个无头 Wayland 合成器 + 窗口管理器)里,Selkies 通过 screencopy 采集它的输出:帧从 Chromium 到 VA-API 编码器全程留在 GPU 上(dmabuf 零拷贝)。在 AMD 核显(Renoir)、1920x1200、打开 baidu.com 首页时实测的整个容器 CPU 占用:
+下表是使用硬件编码时整个容器的 CPU 占用。测试使用 AMD 核显（Renoir），分辨率为 1920×1200，浏览器打开带有动画的 baidu.com 首页。
 
 | | `x11` | `wayland` |
 | --- | --- | --- |

@@ -3,18 +3,26 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { endpoints, playwright } from './lib/lib.mjs';
 
 const { chromium } = playwright();
 const { desktop } = endpoints();
 const { DISPLAY_BACKEND: backend, SELKIES_MODE: mode } = process.env;
 const dialogs = process.env.SELKIES_FILE_DIALOGS === 'true';
+const lossless = process.env.SELKIES_VIDEO_LOSSLESS_STILL === 'true';
 assert.equal(existsSync('/tmp/agentene/session-bus.sock'), dialogs);
 const res = await fetch(desktop + 'api/diagnostics');
 assert.equal(res.status, 200);
 const { server } = await res.json();
 assert.equal(server.version, process.argv[2]);
 assert.equal(server.mode, mode);
+// A request for PNG tiles needs 4:2:0.
+assert.equal(server.settings.video_fullcolor, !lossless);
+assert.equal(server.settings.video_streaming_mode, lossless && backend === 'wayland');
+assert.equal(server.settings.rate_control_mode, server.gpu.gpu_present ? 'cbr' : 'crf');
+assert.deepEqual(server.settings.video_bitrate, [100, 4000]);
+assert.equal(server.settings.congestion_control, true);
 
 const remote = await chromium.connectOverCDP('http://127.0.0.1:9222');
 const browser = await chromium.launch({
@@ -28,6 +36,15 @@ try {
     <textarea oninput="this.style.background='#4c2ab8'"></textarea>`);
   await target.bringToFront();
   const viewer = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  let mediaBytes = 0;
+  viewer.on('websocket', socket => {
+    if (!new URL(socket.url()).pathname.endsWith('/api/websockets')) return;
+    socket.on('framereceived', ({ payload }) => {
+      // Count Opus, JPEG, video, PNG tiles and fragmented video. Exclude
+      // control traffic and bandwidth probes, which can outlast the picture.
+      if (Buffer.isBuffer(payload) && [1, 3, 4, 8, 9].includes(payload[0])) mediaBytes += payload.length;
+    });
+  });
   await viewer.goto(desktop);
 
   // A resize acknowledgement can precede the compositor applying the mode.
@@ -45,6 +62,7 @@ try {
   }
 
   await checkFrame(1280, 800, [21, 115, 76]);
+  assert.equal(await viewer.evaluate(() => window.framerate), 24);
   await viewer.mouse.click(640, 400);
   await viewer.keyboard.press('a');
   await target.waitForFunction(() => document.querySelector('textarea').value === 'a');
@@ -53,10 +71,10 @@ try {
     await checkFrame(width, height, [76, 42, 184]);
   }
   console.log(`Selkies ${server.version} ${backend} ${mode} video, input and resize OK`);
-  if (process.env.SELKIES_VIDEO_LOSSLESS_STILL === 'true') {
+  await target.setContent('<style>body { background:repeating-linear-gradient(90deg, red 0 1px, blue 1px 2px) }</style>');
+  if (lossless) {
     // Adjacent red and blue pixels lose their chroma in the 4:2:0 video.
     // The still overlay must restore the exact pixels even on an idle desktop.
-    await target.setContent('<style>body { background:repeating-linear-gradient(90deg, red 0 1px, blue 1px 2px) }</style>');
     await viewer.waitForFunction(() => {
       const canvas = document.getElementById('stillOverlay');
       if (canvas?.width !== 1360 || canvas.height !== 768) return false;
@@ -64,6 +82,33 @@ try {
       return [255, 0, 0, 255, 0, 0, 255, 255].every((value, i) => pixels[i] === value);
     }, undefined, { polling: 100 });
     console.log(`Selkies ${backend} lossless still pixels OK`);
+  } else {
+    // The default 4:4:4 video itself must separate adjacent colored strokes.
+    await viewer.waitForFunction(() => {
+      const video = document.querySelector('video#stream, video#videoStream');
+      if (!window.stream_info?.fullcolor || !video || video.readyState < 2) return false;
+      const ctx = document.createElement('canvas').getContext('2d');
+      ctx.drawImage(video, 320, 320, 2, 1, 0, 0, 2, 1);
+      const [r1, , b1, , r2, , b2] = ctx.getImageData(0, 0, 2, 1).data;
+      return r1 - b1 > 150 && b2 - r2 > 150;
+    }, undefined, { polling: 100 });
+
+    // Allow the encoder to finish its refresh and Chrome to finish any
+    // toolbar animation. Require a quiet interval, then prove it can resume.
+    if (mode === 'websockets') assert.ok(mediaBytes > 0, 'observed media on the desktop socket');
+    const frames = () => viewer.evaluate(() =>
+      document.querySelector('video#stream, video#videoStream').getVideoPlaybackQuality().totalVideoFrames);
+    const deadline = Date.now() + 15000;
+    for (;;) {
+      const before = await frames();
+      const bytes = mediaBytes;
+      await delay(1500);
+      if (before === await frames() && bytes === mediaBytes) break;
+      assert.ok(Date.now() < deadline, 'static desktop kept streaming');
+    }
+    await target.setContent('<style>body { background:#15734c }</style>');
+    await checkFrame(1360, 768, [21, 115, 76]);
+    console.log(`Selkies ${backend} ${mode} full color, idle and resume OK`);
   }
   if (dialogs) await checkFileDialogs(target, viewer);
 } finally {

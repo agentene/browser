@@ -145,10 +145,23 @@ services:
       CONSOLE_SUBPATH:
       # Extra CLI flags passed to `selkies`
       SELKIES_EXTRA_ARGS: "${SELKIES_EXTRA_ARGS:-}"
+      # Forward native video overrides from the shell or .env. Keep the
+      # defaults in selkies.sh so plain docker run uses the same tuning.
+      SELKIES_VIDEO_FULLCOLOR:
+      SELKIES_VIDEO_LOSSLESS_STILL:
+      SELKIES_VIDEO_STREAMING_MODE:
+      SELKIES_USE_CPU:
+      SELKIES_RATE_CONTROL_MODE:
+      SELKIES_FRAMERATE:
+      SELKIES_VIDEO_BITRATE:
+      SELKIES_VIDEO_CRF:
+      SELKIES_VIDEO_PAINTOVER_CRF:
+      SELKIES_VIDEO_PAINTOVER_BURST_FRAMES:
+      SELKIES_PAINT_OVER_JPEG_QUALITY:
       # Browser/desktop preferences are configured in the web Settings page,
       # persisted on /browser/settings/settings.json. No preference env vars.
-      # Other native SELKIES_* settings, including SELKIES_FILE_DIALOGS
-      # and SELKIES_VIDEO_LOSSLESS_STILL, use env_file pass-through.
+      # Other native SELKIES_* settings, including SELKIES_FILE_DIALOGS,
+      # use env_file pass-through.
 
       # --- Chromium advanced deployment ---
       CHROMIUM_EXTRA_ARGS: "${CHROMIUM_EXTRA_ARGS:-}"

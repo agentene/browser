@@ -279,11 +279,12 @@ jobs:
           smoke_cleanup stream-smoke cat /tmp/cdp-gateway.log /tmp/nginx/error.log
           version=$(dockerfile_pin SELKIES_VERSION)
           for backend in wayland x11; do
-            for mode in websockets webrtc; do
-              # Check the optional features on both desktops, and the
-              # defaults on both without a viewer requesting them.
+            for profile in websockets webrtc lossless; do
+              # Exercise the default viewer over both transports before
+              # opting into 4:2:0 with PNG refresh and the file portal.
+              mode="$profile"
               optional=false
-              if [ "$mode" = websockets ]; then optional=true; fi
+              if [ "$profile" = lossless ]; then mode=websockets; optional=true; fi
               docker run -d --name stream-smoke -e ENABLE_AUTH=false \
                 -e DISPLAY_BACKEND="$backend" -e SELKIES_MODE="$mode" \
                 -e SELKIES_FILE_DIALOGS="$optional" -e SELKIES_VIDEO_LOSSLESS_STILL="$optional" \

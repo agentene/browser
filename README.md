@@ -343,7 +343,7 @@ The retained-sleeper cap is shown only when the overflow policy is **Hibernate i
 
 Settings API: `GET /console/api/settings` returns `values`, `effective`, `revision`, `pendingRestart`, `errors`, `capabilities`, `fields` and the request's detected `autoLanguage`. `PATCH` accepts `{ "revision": "<value from GET>", "patch": { "browser": { "language": "zh-CN" } } }`, with the login session and `X-CDP-Console: 1`. Revision conflicts return 409. Eviction previews also return 409 (`code: confirm_evictions`), with a browser list and a `confirmation` to include in the retry. Both console interfaces use this API on the web port.
 
-Deployment parameters use environment variables; runtime preferences use web Settings. With Compose, put deployment variables in `.env` (see [.env.example](.env.example)). Variables not explicitly listed in `compose.yaml` still reach the container through the `env_file` pass-through — that includes native Selkies settings such as `SELKIES_FRAMERATE=30` or `SELKIES_TURN_URL=...`.
+Deployment parameters use environment variables. Manage runtime preferences in web Settings. With Compose, put deployment variables in `.env` (see [.env.example](.env.example)). Variables not explicitly listed in `compose.yaml` still reach the container through `env_file`, including native Selkies settings such as `SELKIES_MODE=webrtc` or `SELKIES_TURN_URL=...`.
 
 `SELKIES_INTERNAL_PORT`, `CDP_INTERNAL_PORT`, `CDP_GATEWAY_INTERNAL_PORT`, `AUTH_INTERNAL_PORT` and `SELKIES_ADDR` are gone: the services behind nginx use unix sockets and the browsers a DevTools pipe (see [What's inside](#whats-inside)). A value still set is ignored, with a warning in the container log.
 
@@ -392,14 +392,27 @@ For `HTTP_PORT`, `HTTPS_PORT` and `CDP_PORT` defaults and examples, see [Ports](
 
 **Selkies**
 
+The defaults favor reading and form entry. Full color keeps adjacent colored strokes distinct. For crisp text on high-density displays, leave HiDPI on and let the remote desktop follow the viewer. A fixed `SELKIES_SCALING_DPI` locks the scale, and CSS stretching can blur text. Existing viewers may have saved their own video settings in the Selkies sidebar.
+
+With **Turbo** off, Selkies stops sending video once the picture settles. A blinking caret, an animation or a page update still counts as a change. Audio sends no Opus frames during sustained digital silence. Control messages, connection keepalives and bandwidth probes can still use the network.
+
 | Variable                      | Default   | Description                                               |
 | ----------------------------- | --------- | --------------------------------------------------------- |
 | `SELKIES_ENCODER` | `h264enc` | Choose from `h264enc`, `h265enc`, `vp8enc`, `vp9enc`, `av1enc` and `jpeg` (WebSocket only). A single value locks the codec. A comma-separated list such as `h265enc,h264enc` lets viewers that cannot decode the first choice use the next one. |
 | `SELKIES_EXTRA_ARGS`          | *(empty)* | extra CLI flags appended to `selkies` (Selkies' own auth stays off whatever they say — see [Login and CDP API key](#login-and-cdp-api-key)) |
 | `SELKIES_MODE` | `websockets` | Select `websockets` or `webrtc` for streaming. WebRTC needs a non-loopback interface for ICE and may need a STUN/TURN server across NAT. |
 | `SELKIES_FILE_DIALOGS` | `false` | Answer desktop portal file dialogs from the viewer. The container starts a private D-Bus session on demand. Saving to the viewer transfers the file once. If Chrome creates an empty file first, the viewer waits one second before fetching it. Choose **Session files** for apps that write later or keep editing the file. Automatic Chrome downloads still go to the configured download directory. |
-| `SELKIES_VIDEO_STREAMING_MODE` | `false` | Turbo encodes every frame and consumes CPU even on an idle desktop. Normally only changed frames are encoded. Toggle it in the side menu. Turbo defaults to on for the Wayland lossless refresh below. |
-| `SELKIES_VIDEO_LOSSLESS_STILL` | `false` | Restore exact pixels for fine text and colored lines when a 4:2:0 stream goes still. Supported on X11 shared framebuffers and Wayland readback. GPU zero-copy and XShm capture do not supply these pixels. When enabling this from the Wayland side menu, turn on Turbo too. |
+| `SELKIES_VIDEO_FULLCOLOR` | `true` | Prefer 4:4:4 chroma. A viewer without decoder support can fall back to 4:2:0. On Intel/AMD GPUs without H.264 4:4:4, Selkies may switch to software x264. Set `false` to keep VA-API and eligible zero-copy capture. Chrome can still render on the GPU either way. |
+| `SELKIES_USE_CPU` | `false` | Selkies selects an encoder automatically. Set `true` to request software encoding. |
+| `SELKIES_FRAMERATE` | `24` | Initial frames per second. The viewer can raise it for motion. Use `24,8-30` to limit the slider to 8–30 fps. |
+| `SELKIES_RATE_CONTROL_MODE` | `crf,cbr` or `cbr,crf` | A detected GPU starts with adaptive CBR unless CPU encoding is requested. Otherwise start with CRF (constant quality). The first mode is the default. A single value locks it. |
+| `SELKIES_VIDEO_BITRATE` | `4000,100-4000` | Initial CBR target and allowed range in kbps. With congestion control, the range also bounds the peak for capped CRF encoders such as x264. VA-API cannot cap CRF. This setting does not limit total network traffic. |
+| `SELKIES_VIDEO_CRF` | `26` | Moving picture quality in CRF mode. Higher values generally use less bandwidth. |
+| `SELKIES_VIDEO_PAINTOVER_CRF` | `15` | Target quality for a still video refresh. Lower values favor detail. On Wayland, capture may stop as soon as the screen stops changing, before a separate refresh. |
+| `SELKIES_VIDEO_PAINTOVER_BURST_FRAMES` | `3` | Tail frames after a refresh or keyframe. Some CBR encoders continue until the picture settles. |
+| `SELKIES_PAINT_OVER_JPEG_QUALITY` | `92` | Still refresh quality for the WebSocket JPEG encoder. |
+| `SELKIES_VIDEO_STREAMING_MODE` | `false` | Turbo encodes every frame, even on an idle desktop. Toggle it in the side menu for video or games. |
+| `SELKIES_VIDEO_LOSSLESS_STILL` | `false` | Request exact PNG tiles for a still 4:2:0 stream. This defaults full color to off and Turbo to on for Wayland readback, which needs more frames to deliver the tiles. X11 shared framebuffers work without Turbo. GPU zero-copy and XShm lack the required pixels. When enabling this in the viewer, turn off full color and enable Turbo on Wayland. |
 | `SELKIES_VIDEO_ON_START` | `true` | video stream starts with the session; `false` = off until the side menu toggle |
 | `SELKIES_AUDIO_ENABLED` | `true` | audio support; `false` tears audio down entirely, microphone included |
 | `SELKIES_MICROPHONE_ENABLED` | `true` | accept the viewer's microphone (fed to Chromium as the `SelkiesVirtualMic` PulseAudio source) |
@@ -409,6 +422,14 @@ For `HTTP_PORT`, `HTTPS_PORT` and `CDP_PORT` defaults and examples, see [Ports](
 | `SELKIES_GAMEPAD_ENABLED` | `true` | gamepad support |
 | `SELKIES_GAMEPAD_ON_START` | `false` | poll the viewer's gamepads from the start; `false` = off until the side menu toggle |
 | `BROWSER_SUBPATH`           | `/browser` | URL path prefix of the desktop, e.g. `/desk` → `http://host:8080/desk/`; empty = site root; must not overlap the console prefix or its resources (see [Serving under a subpath](#serving-under-a-subpath)) |
+
+For a connection with about 1–2 Mbps available, try the following in `.env`. Adaptive CBR starts at 1200 kbps and can back off when the link slows down. The lower starting rate helps the last frame of a scroll arrive on time. Full color stays on. Recreate the container with `docker compose up -d` and check the video settings in a fresh browser profile if the viewer has saved other values.
+
+```dotenv
+SELKIES_RATE_CONTROL_MODE=cbr,crf
+SELKIES_FRAMERATE=20,8-24
+SELKIES_VIDEO_BITRATE=1200,100-2000
+```
 
 **Chromium / CDP**
 
@@ -515,14 +536,14 @@ The image bakes in the Mesa/VA-API userland for Intel/AMD; NVIDIA GL libraries c
 
 ### Wayland desktop (`DISPLAY_BACKEND=wayland`)
 
-The Wayland desktop is the default. With an Intel/AMD GPU passed in, it is far cheaper than Xvfb for anything that animates (video, canvas, carousels — e.g. the baidu.com homepage logo is a looping video). On Xvfb every frame of a browser window is read back from the GPU and copied through the single-threaded software X server, and Selkies copies it out again; one animated page keeps Xvfb at ~100% of a CPU core, and once it saturates every window and the stream slow down. With
+The default Wayland desktop runs Chrome in [labwc](https://labwc.github.io/), a headless compositor and window manager. Selkies captures its output using screencopy. On Intel/AMD hardware, the default 4:4:4 stream may require reading frames back for x264. For video or animation, try these settings in `.env` to keep frames on the GPU from Chromium through VA-API encoding (DMA-BUF zero-copy).
 
 ```bash
-# .env  (DISPLAY_BACKEND=wayland is the default)
 COMPOSE_FILE=compose.yaml:compose.gpu.yaml
+SELKIES_VIDEO_FULLCOLOR=false
 ```
 
-the browsers run in [labwc](https://labwc.github.io/), a headless Wayland compositor + window manager, and Selkies captures its output by screencopy: the frames stay on the GPU from Chromium to the VA-API encoder (dmabuf zero-copy). Measured on an AMD iGPU (Renoir), 1920x1200, baidu.com homepage open, whole-container CPU:
+The following CPU measurements used hardware encoding on an AMD iGPU (Renoir) at 1920×1200 with the animated baidu.com homepage open. They cover the entire container.
 
 | | `x11` | `wayland` |
 | --- | --- | --- |

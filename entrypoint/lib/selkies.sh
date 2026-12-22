@@ -103,27 +103,44 @@ selkies_option_on() {
     [[ "${value,,}" =~ ^[[:space:]]*(true|1)[[:space:]]*$ ]]
 }
 
-# Audio starts on via the fixed CLI default above; viewers can toggle it.
-# Other media defaults use native SELKIES_* env vars so a user value (including
-# a "|locked" suffix) wins. Video and audio start with the session;
-# microphone, webcam and gamepads wait
-# for the side menu toggle (selkies itself starts audio and gamepads, and has
-# microphone and webcam off).
-# Turbo (video_streaming_mode) is off: selkies would encode every frame even
-# of a still desktop, ~2.5% of a core at 1080p for as long as a viewer
-# watches; damage-gated, a still screen costs next to nothing and changes
-# still stream at the full frame rate. The side menu turns it on for video
-# or games.
-selkies_media_defaults() {
-    local turbo=false
-    # On an idle labwc output, host capture stops delivering frames. The
-    # lossless refresh needs a later frame to collect the completed tiles.
-    # GPU zero-copy has no readable pixels to refresh in the first place.
-    if [ "${DISPLAY_BACKEND}" = wayland ] && selkies_option_on video_lossless_still "$@" \
-        && { ! gpu_has_mesa_node || selkies_option_on use_cpu "$@"; }; then
-        turbo=true
+# Reading and scrolling. Keep the controls adjustable and let native env
+# values (including ranges and |locked) and CLI flags take precedence.
+selkies_video_defaults() {
+    local fullcolor=true turbo=false control=crf,cbr
+    # Leave full color unlocked so a decoder can negotiate 4:2:0. On
+    # VA-API nodes without H.264 4:4:4 Selkies can fall back to x264.
+    if selkies_option_on video_lossless_still "$@"; then
+        # PNG tiles only apply to subsampled video. On labwc readback a
+        # later frame must collect the tiles even when the desktop is idle.
+        fullcolor=false
+        if [ "${DISPLAY_BACKEND}" = wayland ] && ! selkies_option_on video_fullcolor "$@" \
+            && { ! gpu_has_mesa_node || selkies_option_on use_cpu "$@"; }; then
+            turbo=true
+        fi
     fi
+    export SELKIES_VIDEO_FULLCOLOR="${SELKIES_VIDEO_FULLCOLOR:-${fullcolor}}"
+    # x264 can cap CRF. VA-API cannot, and capped NVENC can leave the
+    # last frame of a scroll coarse when labwc stops producing frames.
+    if [ -n "${GPU_RENDER_NODE}" ] && ! selkies_option_on use_cpu "$@"; then
+        control=cbr,crf
+    fi
+    export SELKIES_RATE_CONTROL_MODE="${SELKIES_RATE_CONTROL_MODE:-${control}}"
+    # The top of the range bounds CRF probing. The initial value is the
+    # CBR target. Keep congestion control active on slower connections.
+    export SELKIES_VIDEO_BITRATE="${SELKIES_VIDEO_BITRATE:-4000,100-4000}"
+    export SELKIES_FRAMERATE="${SELKIES_FRAMERATE:-24}"
+    export SELKIES_VIDEO_CRF="${SELKIES_VIDEO_CRF:-26}"
+    export SELKIES_VIDEO_PAINTOVER_CRF="${SELKIES_VIDEO_PAINTOVER_CRF:-15}"
+    export SELKIES_VIDEO_PAINTOVER_BURST_FRAMES="${SELKIES_VIDEO_PAINTOVER_BURST_FRAMES:-3}"
+    export SELKIES_PAINT_OVER_JPEG_QUALITY="${SELKIES_PAINT_OVER_JPEG_QUALITY:-92}"
+    # Normal viewing is damage-driven. Turbo encodes even a still desktop.
     export SELKIES_VIDEO_STREAMING_MODE="${SELKIES_VIDEO_STREAMING_MODE:-${turbo}}"
+}
+
+# Video and audio start with the session. pcmflux gates digital silence.
+# The microphone, webcam and gamepads wait for the side menu toggle.
+selkies_media_defaults() {
+    selkies_video_defaults "$@"
     export SELKIES_VIDEO_ON_START="${SELKIES_VIDEO_ON_START:-true}"
     export SELKIES_AUDIO_ENABLED="${SELKIES_AUDIO_ENABLED:-true}"
     export SELKIES_MICROPHONE_ENABLED="${SELKIES_MICROPHONE_ENABLED:-true}"
