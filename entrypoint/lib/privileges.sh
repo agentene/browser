@@ -103,7 +103,7 @@ privileges_build_drop() {
             *) RUN_GROUPS="${RUN_GROUPS:+${RUN_GROUPS},}${gid}" ;;
         esac
     done
-    for dev in /dev/dri/* /dev/nvidiactl /dev/nvidia[0-9]*; do
+    for dev in /dev/dri/* /dev/nvidiactl /dev/nvidia[0-9]* /dev/nvidia-modeset /dev/nvidia-uvm; do
         [ -c "${dev}" ] || continue
         dev_gid="$(stat -c %g "${dev}" 2>/dev/null || true)"
         if [ -z "${dev_gid}" ] || [ "${dev_gid}" = "0" ]; then

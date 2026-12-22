@@ -1,6 +1,7 @@
 # Opt-in overlay: pass the host's Intel/AMD GPU into the container so both
 # Chromium (WebGL, rasterization) and the Selkies encoder (VA-API) can use
-# hardware acceleration instead of software rendering.
+# hardware acceleration. For H.264 hardware encoding on a GPU limited to
+# 4:2:0, also set SELKIES_VIDEO_FULLCOLOR=false in .env.
 #
 # Enable in .env (colon-separate to combine with the https overlay or the
 # nvidia overlay):

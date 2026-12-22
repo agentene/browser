@@ -176,6 +176,9 @@ jobs:
             type=gha,scope=main
           cache-to: type=gha,mode=max,scope=${{ github.ref_name == 'main' && 'main' || 'dev' }}
 
+      - name: Check GPU selection and fallbacks without hardware
+        run: docker run --rm --network none -i "$CI_IMAGE" bash < .github/tests/lib/gpu-policy.sh
+
       - name: Install the test-only Playwright CLIs (current and previous, pinned by lockfile)
         id: playwright
         run: |
@@ -267,6 +270,36 @@ jobs:
           # its own: `cmd && echo OK` would not fail the step when cmd fails)
           curl -sf -b "$J" http://127.0.0.1:8080/browser/ | grep -c 'console/panel.js' >/dev/null
           echo "web UI smoke test OK"
+
+      - name: Smoke test — Selkies video, input and viewer resize
+        id: smoke_selkies_stream
+        env:
+          PLAYWRIGHT_DEPS: ${{ steps.playwright.outputs.dir }}
+        run: |
+          set -euo pipefail
+          # shellcheck source=../tests/lib/smoke-lib.sh
+          . .github/tests/lib/smoke-lib.sh
+          smoke_cleanup stream-smoke cat /tmp/cdp-gateway.log /tmp/nginx/error.log
+          version=$(dockerfile_pin SELKIES_VERSION)
+          for backend in wayland x11; do
+            for profile in websockets webrtc lossless; do
+              # Exercise the default viewer over both transports before
+              # opting into 4:2:0 with PNG refresh and the file portal.
+              mode="$profile"
+              optional=false
+              if [ "$profile" = lossless ]; then mode=websockets; optional=true; fi
+              docker run -d --name stream-smoke -e ENABLE_AUTH=false \
+                -e DISPLAY_BACKEND="$backend" -e SELKIES_MODE="$mode" \
+                -e SELKIES_FILE_DIALOGS="$optional" -e SELKIES_VIDEO_LOSSLESS_STILL="$optional" \
+                -v "$PWD/.github/tests:/tests:ro" -v "$PLAYWRIGHT_DEPS:/test-deps/node_modules:ro" "$CI_IMAGE"
+              wait_until 60 1 "Selkies ($backend, $mode)" \
+                docker exec stream-smoke curl -sfo /dev/null --max-time 5 http://127.0.0.1/browser/
+              docker exec -e PLAYWRIGHT_CLI_JS=/test-deps/node_modules/cli-current/playwright-cli.js \
+                stream-smoke node /tests/selkies-stream.mjs "$version"
+              assert_running stream-smoke
+              docker rm -fv stream-smoke >/dev/null
+            done
+          done
 
       - name: Smoke test — console routing and independent web listeners
         id: smoke_console_routing

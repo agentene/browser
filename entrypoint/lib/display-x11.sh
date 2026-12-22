@@ -88,7 +88,7 @@ x11_launch_xvfb() {
 # is present, with automatic fallback to software SELKIES-FRAMEBUFFER if glamor
 # cannot come up.
 x11_start_xvfb() {
-    local render_node="${SELKIES_RENDER_DRI:-${DRINODE:-${GPU_X11_RENDER_NODE:-}}}"
+    local render_node="${SELKIES_RENDER_DRI:-${DRINODE:-${GPU_RENDER_NODE:-}}}"
     if [ -n "${render_node}" ] && [ -e "${render_node}" ]; then
         log "starting Xvfb on display ${DISPLAY} (${SCREEN_GEOMETRY}, glamor on ${render_node})"
         if x11_launch_xvfb true "${render_node}"; then

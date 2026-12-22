@@ -4,7 +4,7 @@
 # carries the standalone Rust server (with pixelflux, pcmflux, selkies-rtc
 # and the HTML5 web client compiled in), its bundled runtime libraries, and
 # the webcam/gamepad device interposers (`LD_PRELOAD`).
-ARG SELKIES_VERSION=2.3.0
+ARG SELKIES_VERSION=2.3.1
 
 # === BUILD the desktop background clients ===
 # The centered picture uses an image-sized surface over a constant-color background on both backends. Its buffers need only small alignment padding for output scale. Keep swaybg's memfd allocation checks too, including its fallback paths for compositors without the required protocols.
@@ -29,6 +29,39 @@ RUN patch --batch --fuzz=0 -d /src -p1 < /tmp/swaybg-memfd.patch && \
     read -r -a x11_build_flags <<< "${x11_flags}" && \
     cc -O2 -Wall -Wextra -Werror /src/x11-desktop-background.c -o /src/build/x11-desktop-background \
         "${x11_build_flags[@]}"
+
+# === BUILD the VA-API to NVDEC driver for Chromium on Wayland ===
+# Ubuntu's older nvidia-vaapi-driver lacks the shared-buffer export fixes
+# Chromium needs. Only the bridge ships here. CUDA, NVDEC, EGL and GBM
+# still come from the matching host driver via the NVIDIA toolkit.
+FROM ubuntu:26.04 AS nvdec-build
+ARG DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+WORKDIR /tmp
+# VP9 and the H.264 fix need GStreamer's codec parsers. Ubuntu ships the headers and library
+# in "extra" but their pkg-config file in "bad". Extract just the metadata
+# to avoid pulling the whole OpenCV development stack into the build.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev meson ninja-build patch pkg-config \
+        libdrm-dev libegl-dev libffmpeg-nvenc-dev libva-dev libgstreamer-plugins-extra1.0-dev && \
+    apt-get download libgstreamer-plugins-bad1.0-dev && \
+    dpkg-deb --fsys-tarfile libgstreamer-plugins-bad1.0-dev_*.deb | \
+        tar -x -C / ./usr/lib/x86_64-linux-gnu/pkgconfig/gstreamer-codecparsers-1.0.pc && \
+    pkg-config --exists gstreamer-codecparsers-1.0 && \
+    rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL --retry 4 -o /tmp/nvdec.tar.gz \
+        https://github.com/elFarto/nvidia-vaapi-driver/archive/refs/tags/v0.0.19.tar.gz && \
+    echo '5decce34d4ebf2640aad6d694218e985f33af6b126b70ab8616c287192d5f677  /tmp/nvdec.tar.gz' | sha256sum -c - && \
+    mkdir /nvdec && tar -xzf /tmp/nvdec.tar.gz -C /nvdec --strip-components=1
+# Chromium can read a pre-exported DMA-BUF immediately after vaEndPicture.
+# It also passes frame numbers for long-term H.264 references and submits
+# complete VP8 frames with a nonzero partition offset.
+COPY patches/nvidia-vaapi-sync.patch patches/nvidia-vaapi-h264.patch patches/nvidia-vaapi-vp8.patch /tmp/
+RUN patch --batch --fuzz=0 -d /nvdec -p1 < /tmp/nvidia-vaapi-sync.patch && \
+    patch --batch --fuzz=0 -d /nvdec -p1 < /tmp/nvidia-vaapi-h264.patch && \
+    patch --batch --fuzz=0 -d /nvdec -p1 < /tmp/nvidia-vaapi-vp8.patch && \
+    meson setup /nvdec/build /nvdec --buildtype=release --wrap-mode=nodownload && \
+    meson compile -C /nvdec/build
 
 FROM ubuntu:26.04
 
@@ -110,7 +143,9 @@ RUN apt-get update && \
 # (works on the Xvfb display: offscreen rendering + xcb present, no
 # window-system GL visuals needed); intel-media-va-driver-non-free = Intel
 # VA-API for Broadwell+ (mesa-va-drivers already covers AMD and older
-# Intel); mesa-utils/vainfo/vulkan-tools = verification tools.
+# Intel). ANGLE loads libpci.so.3 to identify the GPU for Chrome's WebGPU
+# driver checks. Without it an NVIDIA device can report vendor ID 0.
+# mesa-utils/vainfo/vulkan-tools = verification tools.
 # NVIDIA GL/EGL/Vulkan userland is intentionally NOT installed here — the
 # nvidia container toolkit injects host-matching libraries at runtime.
 # picom = compositing manager for the Xvfb display: chromium only alpha-
@@ -130,10 +165,10 @@ RUN apt-get update && \
     labwc wlr-randr wlrctl libpulse0 \
     libx11-xcb1 libegl1 libgl1 libva2 libva-drm2 libvulkan1 \
     libwayland-client0 libwayland-server0 \
-    libx11-6 libxcb1 libxkbcommon0 libgbm1 \
+    libx11-6 libxcb1 libxkbcommon0 libgbm1 libpci3 \
     libpam-systemd fonts-liberation \
     mesa-va-drivers libgl1-mesa-dri intel-media-va-driver-non-free \
-    mesa-vulkan-drivers mesa-utils vainfo vulkan-tools && \
+    mesa-vulkan-drivers mesa-utils vainfo vulkan-tools libgstreamer-plugins-extra1.0-0 && \
     rm -rf /var/lib/apt/lists/*
 
 # The NVIDIA Vulkan ICD manifest (nvidia_icd.json) arrives with the toolkit
@@ -154,6 +189,7 @@ RUN apt-get update && \
 #     and the four modules Selkies uses (module-native-protocol-unix,
 #     module-always-sink, module-null-sink, module-virtual-source); the small
 #     apt libpulse0 package stays above for Chromium's runtime dlopen;
+#   * dbus-daemon and its session configuration for optional file dialogs;
 #   * the patched XLibre Xvfb (SELKIES-FRAMEBUFFER zero-copy shared memfd on
 #     CPU, glamor/DRI3 + SELKIES-SEMAPHORE on GPU, dynamic RandR framebuffer
 #     resize) plus its relative xkbcomp and xkb data under
@@ -166,10 +202,10 @@ RUN apt-get update && \
 # The interposers go into a private directory so fake-udev's libudev.so.1
 # never shadows the system libudev for non-Chromium processes; the entrypoint
 # preloads them into Chromium only (entrypoint/lib/chromium.sh).
-# The GitHub release CDN answers these assets with intermittent 504s
-# in bursts of half a minute and more, hence retries spread over ~100 s.
+# The release CDN can return 504s in bursts or drop the TLS handshake.
+# Bound each connection attempt and retry handshake failures too.
 ARG SELKIES_VERSION
-RUN curl -fsSL --retry 10 --retry-delay 10 -o /tmp/selkies-bundle.tar.gz \
+RUN curl -fsSL --connect-timeout 20 --retry 10 --retry-delay 10 --retry-all-errors -o /tmp/selkies-bundle.tar.gz \
     "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-x86_64-linux-gnu.tar.gz" && \
     mkdir -p /tmp/selkies-bundle /usr/local/lib/selkies /usr/local/libexec/selkies \
         /usr/local/share/selkies /usr/local/lib/selkies-interposers \
@@ -182,7 +218,10 @@ RUN curl -fsSL --retry 10 --retry-delay 10 -o /tmp/selkies-bundle.tar.gz \
     cp -a /tmp/selkies-bundle/libexec/selkies/Xvfb \
         /tmp/selkies-bundle/libexec/selkies/xkbcomp \
         /tmp/selkies-bundle/libexec/selkies/pulseaudio \
+        /tmp/selkies-bundle/libexec/selkies/dbus-daemon \
         /usr/local/libexec/selkies/ && \
+    install -Dm644 /tmp/selkies-bundle/share/selkies/dbus-1/session.conf \
+        /usr/local/share/selkies/dbus-1/session.conf && \
     cp -a /tmp/selkies-bundle/share/selkies/xkb /usr/local/share/selkies/ && \
     ln -sf /usr/local/libexec/selkies/Xvfb /usr/local/bin/Xvfb && \
     ln -sf /usr/local/libexec/selkies/pulseaudio /usr/local/bin/pulseaudio && \
@@ -203,13 +242,15 @@ RUN curl -fsSL --retry 10 --retry-delay 10 -o /tmp/selkies-bundle.tar.gz \
         /usr/local/libexec/selkies/Xvfb \
         /usr/local/libexec/selkies/xkbcomp \
         /usr/local/libexec/selkies/pulseaudio \
+        /usr/local/libexec/selkies/dbus-daemon \
         /usr/local/lib/selkies/pulse/modules/*.so \
         /usr/lib/x86_64-linux-gnu/libnvidia-egl-xcb.so.1 \
         /usr/lib/x86_64-linux-gnu/libnvidia-egl-xlib.so.1 \
         /usr/local/lib/selkies-interposers/selkies_v4l2_interposer.so \
         /usr/local/lib/selkies-interposers/selkies_input_interposer.so \
         /usr/local/lib/selkies-interposers/libudev.so.1; do \
-        ! ldd "${elf}" | grep 'not found'; \
+        deps="$(ldd "${elf}")" || exit 1; \
+        if grep -F 'not found' <<< "${deps}"; then echo "missing dependency of ${elf}" >&2; exit 1; fi; \
     done && \
     for lib in libgbm.so.1 libva.so.2 libva-drm.so.2 libdrm.so.2 libEGL.so.1 libvulkan.so.1 libwayland-server.so.0 libpulse.so.0; do \
         ldconfig -p | awk '{print $1}' | grep -qxF "${lib}" || { echo "missing ${lib}" >&2; exit 1; }; \
@@ -218,12 +259,13 @@ RUN curl -fsSL --retry 10 --retry-delay 10 -o /tmp/selkies-bundle.tar.gz \
         test -f "/usr/local/lib/selkies/pulse/modules/${mod}.so" || { echo "missing ${mod}.so" >&2; exit 1; }; \
     done && \
     pulseaudio --version >/dev/null && \
+    /usr/local/libexec/selkies/dbus-daemon --version >/dev/null && \
     test -f /usr/local/share/selkies/xkb/rules/evdev && \
     xvfb_help="$(Xvfb -help 2>&1 || true)" && \
     printf '%s\n' "${xvfb_help}" | grep -q -- '-glamor' && \
     printf '%s\n' "${xvfb_help}" | grep -qF 'CRTCs per screen' && \
     selkies --help >/dev/null && \
-    selkies --version | head -n1 | grep -qE "^selkies ${SELKIES_VERSION}( |$)" && \
+    test "$(selkies --version | awk 'NR == 1 {print $1, $2}')" = "selkies ${SELKIES_VERSION}" && \
     selkies --version | grep -qF "web client: embedded (" && \
     selkies resize --help >/dev/null
 
@@ -378,6 +420,13 @@ COPY auth-server/src/ /usr/local/lib/auth-server/src/
 COPY --from=swaybg-build /src/build/swaybg /src/build/x11-desktop-background /usr/local/bin/
 COPY --from=swaybg-build /src/LICENSE /usr/local/share/licenses/swaybg/LICENSE
 
+COPY --from=nvdec-build /nvdec/build/nvidia_drv_video.so /usr/lib/x86_64-linux-gnu/dri/
+COPY --from=nvdec-build /nvdec/COPYING /usr/local/share/licenses/nvidia-vaapi-driver/COPYING
+# Meson silently omits VP9 if it can't find the codec parsers.
+RUN deps="$(ldd /usr/lib/x86_64-linux-gnu/dri/nvidia_drv_video.so)" && \
+    grep -Fq 'libgstcodecparsers-1.0.so' <<< "${deps}" && \
+    ! grep -F 'not found' <<< "${deps}"
+
 # The supervisor: a thin docker-entrypoint.sh that sources its stage modules
 # (lib/*.sh) and runs the helper scripts (helpers/*) from
 # /usr/local/lib/docker-entrypoint.
@@ -387,7 +436,8 @@ COPY entrypoint/ /usr/local/lib/docker-entrypoint/
 RUN --mount=type=bind,source=patches/brand-selkies.py,target=/tmp/brand-selkies.py \
     python3 /tmp/brand-selkies.py /usr/local/lib/docker-entrypoint/assets/chrome-logo.png /usr/local/share/agentene/brand
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod -R u=rwX,go=rX /usr/local/lib/docker-entrypoint && \
+RUN node --check /usr/local/lib/docker-entrypoint/assets/selkies-webrtc-open.js && \
+    chmod -R u=rwX,go=rX /usr/local/lib/docker-entrypoint && \
     chmod 755 /usr/local/lib/docker-entrypoint/helpers/*.sh \
         /usr/local/bin/docker-entrypoint.sh
 

@@ -46,6 +46,7 @@ docker run ─┬─ labwc       virtual Wayland desktop (Xvfb with DISPLAY_BACK
   - [Timezone and language](#timezone-and-language)
 - [HTTPS](#https)
 - [GPU passthrough (optional)](#gpu-passthrough-optional)
+  - [NVIDIA on Wayland](#nvidia-on-wayland)
   - [Wayland desktop (`DISPLAY_BACKEND=wayland`)](#wayland-desktop-display_backendwayland)
 - [Persistence](#persistence)
 - [Service toggles, health and restarts](#service-toggles-health-and-restarts)
@@ -343,7 +344,7 @@ The retained-sleeper cap is shown only when the overflow policy is **Hibernate i
 
 Settings API: `GET /console/api/settings` returns `values`, `effective`, `revision`, `pendingRestart`, `errors`, `capabilities`, `fields` and the request's detected `autoLanguage`. `PATCH` accepts `{ "revision": "<value from GET>", "patch": { "browser": { "language": "zh-CN" } } }`, with the login session and `X-CDP-Console: 1`. Revision conflicts return 409. Eviction previews also return 409 (`code: confirm_evictions`), with a browser list and a `confirmation` to include in the retry. Both console interfaces use this API on the web port.
 
-Deployment parameters use environment variables; runtime preferences use web Settings. With Compose, put deployment variables in `.env` (see [.env.example](.env.example)). Variables not explicitly listed in `compose.yaml` still reach the container through the `env_file` pass-through — that includes native Selkies settings such as `SELKIES_FRAMERATE=30` or `SELKIES_TURN_URL=...`.
+Deployment parameters use environment variables. Manage runtime preferences in web Settings. With Compose, put deployment variables in `.env` (see [.env.example](.env.example)). Variables not explicitly listed in `compose.yaml` still reach the container through `env_file`, including native Selkies settings such as `SELKIES_MODE=webrtc` or `SELKIES_TURN_URL=...`.
 
 `SELKIES_INTERNAL_PORT`, `CDP_INTERNAL_PORT`, `CDP_GATEWAY_INTERNAL_PORT`, `AUTH_INTERNAL_PORT` and `SELKIES_ADDR` are gone: the services behind nginx use unix sockets and the browsers a DevTools pipe (see [What's inside](#whats-inside)). A value still set is ignored, with a warning in the container log.
 
@@ -353,7 +354,7 @@ Deployment parameters use environment variables; runtime preferences use web Set
 | --- | --- | --- |
 | `CHROME_VERSION` | `159.0.8154.112` | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) version (Stable channel by default; any version in the CfT known-good list works) |
 | `NODE_VERSION` | `26` | Node.js major (kept in sync by [`update-chrome-node.mjs`](#keeping-versions-in-sync)) |
-| `SELKIES_VERSION` | `2.3.0` | Selkies upstream release; its glibc release bundle (the standalone Rust server with `pixelflux`/`pcmflux`/`selkies-rtc` and the embedded HTML5 web client, plus the prebuilt webcam/gamepad interposers) is fetched from the GitHub release (see [`Dockerfile`](Dockerfile)) |
+| `SELKIES_VERSION` | `2.3.1` | Selkies upstream release; its glibc release bundle (the standalone Rust server with `pixelflux`/`pcmflux`/`selkies-rtc` and the embedded HTML5 web client, plus the prebuilt webcam/gamepad interposers) is fetched from the GitHub release (see [`Dockerfile`](Dockerfile)) |
 | `TZ` | `UTC` | container timezone, exposed as `ENV TZ` (runtime-overridable; Compose does not forward it as a build arg — a `TZ` in `.env` applies at the next start, without a rebuild) |
 
 ```bash
@@ -392,11 +393,27 @@ For `HTTP_PORT`, `HTTPS_PORT` and `CDP_PORT` defaults and examples, see [Ports](
 
 **Selkies**
 
+The defaults favor reading and form entry. Full color keeps adjacent colored strokes distinct. For crisp text on high-density displays, leave HiDPI on and let the remote desktop follow the viewer. A fixed `SELKIES_SCALING_DPI` locks the scale, and CSS stretching can blur text. Existing viewers may have saved their own video settings in the Selkies sidebar.
+
+With **Turbo** off, Selkies stops sending video once the picture settles. A blinking caret, an animation or a page update still counts as a change. Audio sends no Opus frames during sustained digital silence. Control messages, connection keepalives and bandwidth probes can still use the network.
+
 | Variable                      | Default   | Description                                               |
 | ----------------------------- | --------- | --------------------------------------------------------- |
-| `SELKIES_ENCODER`             | `h264enc` | native selkies setting (passed through as-is): `h264enc` \| `h265enc` \| `vp8enc` \| `vp9enc` \| `av1enc` \| `h264enc-striped` \| `jpeg` |
+| `SELKIES_ENCODER` | `h264enc` | Choose from `h264enc`, `h265enc`, `vp8enc`, `vp9enc`, `av1enc` and `jpeg` (WebSocket only). A single value locks the codec. A comma-separated list such as `h265enc,h264enc` lets viewers that cannot decode the first choice use the next one. |
 | `SELKIES_EXTRA_ARGS`          | *(empty)* | extra CLI flags appended to `selkies` (Selkies' own auth stays off whatever they say — see [Login and CDP API key](#login-and-cdp-api-key)) |
-| `SELKIES_VIDEO_STREAMING_MODE` | `false` | Turbo: `true` = encode every frame like a plain video encoder, a still desktop included (constant CPU while a viewer watches, ~2.5% of a core at 1080p); `false` = encode only frames that changed, so a still screen costs next to nothing. The side menu toggles it live for video or games |
+| `SELKIES_MODE` | `websockets` | Select `websockets` or `webrtc` for streaming. WebRTC needs a non-loopback interface for ICE and may need a STUN/TURN server across NAT. |
+| `SELKIES_FILE_DIALOGS` | `false` | Answer desktop portal file dialogs from the viewer. The container starts a private D-Bus session on demand. Saving to the viewer transfers the file once. If Chrome creates an empty file first, the viewer waits one second before fetching it. Choose **Session files** for apps that write later or keep editing the file. Automatic Chrome downloads still go to the configured download directory. |
+| `SELKIES_VIDEO_FULLCOLOR` | `true` | Prefer 4:4:4 chroma. A viewer without decoder support can fall back to 4:2:0. On Intel/AMD GPUs without H.264 4:4:4, Selkies may switch to software x264. Set `false` to keep VA-API and eligible zero-copy capture. Chrome can still render on the GPU either way. |
+| `SELKIES_USE_CPU` | `false` | Selkies selects an encoder automatically. Set `true` to request software encoding. |
+| `SELKIES_FRAMERATE` | `30` | With `30` alone, the initial frame rate is 30 fps and viewers can adjust it from 8 to 240 fps. Use `30,8-120` to keep the same initial rate and limit the slider to 8–120 fps. |
+| `SELKIES_RATE_CONTROL_MODE` | `crf,cbr` or `cbr,crf` | A detected GPU starts with adaptive CBR unless CPU encoding is requested. Otherwise start with CRF (constant quality). The first mode is the default. A single value locks it. |
+| `SELKIES_VIDEO_BITRATE` | `4000,100-4000` | Initial CBR target and allowed range in kbps. With congestion control, the range also bounds the peak for capped CRF encoders such as x264. VA-API cannot cap CRF. This setting does not limit total network traffic. |
+| `SELKIES_VIDEO_CRF` | `26` | Moving picture quality in CRF mode. Higher values generally use less bandwidth. |
+| `SELKIES_VIDEO_PAINTOVER_CRF` | `15` | Target quality for a still video refresh. Lower values favor detail. On Wayland, capture may stop as soon as the screen stops changing, before a separate refresh. |
+| `SELKIES_VIDEO_PAINTOVER_BURST_FRAMES` | `3` | Tail frames after a refresh or keyframe. Some CBR encoders continue until the picture settles. |
+| `SELKIES_PAINT_OVER_JPEG_QUALITY` | `92` | Still refresh quality for the WebSocket JPEG encoder. |
+| `SELKIES_VIDEO_STREAMING_MODE` | `false` | Turbo encodes every frame, even on an idle desktop. Toggle it in the side menu for video or games. |
+| `SELKIES_VIDEO_LOSSLESS_STILL` | `false` | Request exact PNG tiles for a still 4:2:0 stream. This defaults full color to off and Turbo to on for Wayland readback, which needs more frames to deliver the tiles. X11 shared framebuffers work without Turbo. GPU zero-copy and XShm lack the required pixels. On NVIDIA Wayland, enabling this at startup selects readback and keeps NVENC available. The viewer toggle alone cannot change the capture path. |
 | `SELKIES_VIDEO_ON_START` | `true` | video stream starts with the session; `false` = off until the side menu toggle |
 | `SELKIES_AUDIO_ENABLED` | `true` | audio support; `false` tears audio down entirely, microphone included |
 | `SELKIES_MICROPHONE_ENABLED` | `true` | accept the viewer's microphone (fed to Chromium as the `SelkiesVirtualMic` PulseAudio source) |
@@ -406,6 +423,14 @@ For `HTTP_PORT`, `HTTPS_PORT` and `CDP_PORT` defaults and examples, see [Ports](
 | `SELKIES_GAMEPAD_ENABLED` | `true` | gamepad support |
 | `SELKIES_GAMEPAD_ON_START` | `false` | poll the viewer's gamepads from the start; `false` = off until the side menu toggle |
 | `BROWSER_SUBPATH`           | `/browser` | URL path prefix of the desktop, e.g. `/desk` → `http://host:8080/desk/`; empty = site root; must not overlap the console prefix or its resources (see [Serving under a subpath](#serving-under-a-subpath)) |
+
+For a connection with about 1–2 Mbps available, try the following in `.env`. Adaptive CBR starts at 1200 kbps and can back off when the link slows down. The lower starting rate helps the last frame of a scroll arrive on time. Full color stays on. Recreate the container with `docker compose up -d` and check the video settings in a fresh browser profile if the viewer has saved other values.
+
+```dotenv
+SELKIES_RATE_CONTROL_MODE=cbr,crf
+SELKIES_FRAMERATE=20,8-24
+SELKIES_VIDEO_BITRATE=1200,100-2000
+```
 
 **Chromium / CDP**
 
@@ -432,7 +457,7 @@ For `HTTP_PORT`, `HTTPS_PORT` and `CDP_PORT` defaults and examples, see [Ports](
 | Variable             | Default        | Description                                                                                                                                                                                                                                                                      |
 | -------------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `TZ`                 | `UTC`          | container timezone (any IANA zone, e.g. `Asia/Shanghai`)                                                                                                                                                                                                                         |
-| `DISPLAY_BACKEND`    | `wayland`      | desktop the headed browsers live on: `wayland` = labwc, a headless Wayland compositor + window manager that Selkies captures on the GPU — several times less CPU for animated pages when a GPU is passed in, see [Wayland desktop](#wayland-desktop-display_backendwayland); `x11` = Xvfb (+ picom) — use it with an NVIDIA GPU |
+| `DISPLAY_BACKEND`    | `wayland`      | The [Wayland desktop](#wayland-desktop-display_backendwayland) uses labwc with GPU acceleration on Intel, AMD and [NVIDIA](#nvidia-on-wayland). `x11` uses Xvfb and picom. |
 | `RUN_USER`           | `browser`      | the user the desktop stack (Xvfb or labwc, picom, PulseAudio, selkies, chromium, the CDP gateway, the auth service) and the nginx *workers* run as — unset/empty = `browser` (uid 1001, ships in the image); an existing username or `uid[:gid]`; `0` = everything runs as root. PID 1 and the nginx master stay root. See [Privilege drop (`RUN_USER`)](#privilege-drop-run_user) |
 
 `XDG_RUNTIME_DIR`, `PULSE_RUNTIME_PATH` and `PULSE_SERVER` are standard environment variables for the desktop services, which the image sets itself. They can be overridden, but the image does not validate them and its services expect its own values: doing so is unsupported and at your own risk.
@@ -502,24 +527,54 @@ By default everything renders in software (SwiftShader): the container runs anyw
 # Intel / AMD — passes /dev/dri through:
 COMPOSE_FILE=compose.yaml:compose.gpu.yaml
 
-# NVIDIA — host needs the proprietary driver + nvidia-container-toolkit:
+# NVIDIA with the NVIDIA driver and NVIDIA Container Toolkit
 COMPOSE_FILE=compose.yaml:compose.gpu-nvidia.yaml
+DISPLAY_BACKEND=wayland
+# To minimize viewer CPU usage, uncomment for 4:2:0
+# SELKIES_VIDEO_FULLCOLOR=false
 ```
 
-The entrypoint always auto-detects the device at start. On the default Wayland desktop Chromium then renders through its native Wayland/EGL path (see [Wayland desktop](#wayland-desktop-display_backendwayland)); with `DISPLAY_BACKEND=x11` it switches Chromium to the Vulkan/ANGLE backend (`--use-angle=vulkan --enable-features=Vulkan`): WebGL/WebGPU contexts render via Vulkan — the native-GL path cannot work on Xvfb at all — and the display compositor runs on Vulkan too (without the compositing flag chrome://gpu reports WebGL as "Hardware accelerated but at reduced performance": GPU frames read back into a CPU compositor). Verified results: NVIDIA passthrough → `ANGLE (NVIDIA, Vulkan … GeForce RTX …)`, AMD iGPU → `ANGLE (AMD, Vulkan … RADV)` with `webgl/webgpu: enabled` (no readback). SwiftShader stays allowed as a runtime fallback so WebGL remains available without hardware or after a device failure.
+The entrypoint detects the GPU at startup. The default [Wayland desktop](#wayland-desktop-display_backendwayland) uses Chromium’s native Wayland/EGL path. With `DISPLAY_BACKEND=x11`, Chromium uses `--use-angle=vulkan --enable-features=Vulkan` for hardware rendering and compositing. On NVIDIA it also enables `VulkanFromANGLE` so the compositor shares ANGLE’s Vulkan device. This avoids DMA-BUF import failures that can prevent WebGL context creation. SwiftShader remains available without a GPU or after a device failure.
 
 The image bakes in the Mesa/VA-API userland for Intel/AMD; NVIDIA GL libraries cannot be baked in (they must match the host driver) — the nvidia container toolkit injects them at container start. Verify with `docker compose exec browser glxinfo -B` / `vainfo` (Intel/AMD) or `nvidia-smi` (NVIDIA), and with `chrome://gpu` in the streamed browser: WebGL should report the hardware renderer. [`examples/webgl-renderer-probe.mjs`](examples/webgl-renderer-probe.mjs) prints the WebGL renderer and the `chrome://gpu` feature status without any dependency: `node examples/webgl-renderer-probe.mjs localhost 9222` (the CDP endpoint; it sends no [API key](#login-and-cdp-api-key), so it works while none is set).
 
-### Wayland desktop (`DISPLAY_BACKEND=wayland`)
+### NVIDIA on Wayland
 
-The Wayland desktop is the default. With an Intel/AMD GPU passed in, it is far cheaper than Xvfb for anything that animates (video, canvas, carousels — e.g. the baidu.com homepage logo is a looping video). On Xvfb every frame of a browser window is read back from the GPU and copied through the single-threaded software X server, and Selkies copies it out again; one animated page keeps Xvfb at ~100% of a CPU core, and once it saturates every window and the stream slow down. With
+Select the NVIDIA settings above in `.env` and run `docker compose up -d --build` from the checkout. On mixed hosts use only `compose.gpu-nvidia.yaml` for GPU passthrough. With host networking, keep `compose.host.yaml` last. The entrypoint prefers Mesa if `compose.gpu.yaml` also exposes an Intel or AMD render node. Remove any old `SELKIES_ENCODE_DRI` or `SELKIES_RENDER_DRI` pointing to another GPU so Selkies can follow the compositor.
+
+Enable NVIDIA DRM modesetting on the host (`nvidia_drm.modeset=1`). The [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/cdi-support.html) CDI spec needs to expose `/dev/nvidiactl`, `/dev/dri/renderD*` and matching EGL/GBM, CUDA, `libnvcuvid` and `libnvidia-encode` libraries. Check that the spec has refreshed after driver changes.
+
+* **Rendering** — labwc uses GLES and Chrome uses Wayland/EGL. Chrome enables GPU compositing, rasterization, WebGL and WebGPU as supported by the driver. If labwc fails to start on NVIDIA, the entrypoint saves `/tmp/labwc-gpu.log` and retries with pixman.
+* **Video playback** — startup runs `vainfo` as the browser user on the same render node. On success, the main and isolated browsers try NVDEC through [nvidia-vaapi-driver](https://github.com/elFarto/nvidia-vaapi-driver/blob/v0.0.19/README.md#chrome), including for small videos. This path is experimental. A failed probe or an unsupported video format allows software decoding while keeping GPU rendering. For example, an RTX 2080 Ti decodes H.264, HEVC, VP8 and VP9 in hardware but uses the CPU for AV1.
+* **Desktop streaming** — Selkies uses DMA-BUF zero-copy capture and NVENC on the same GPU. The default 4:4:4 stream keeps text sharp. If the viewer decodes 4:4:4 in software, try `SELKIES_VIDEO_FULLCOLOR=false` for more widely supported 4:2:0. Viewer decoding depends on the local device and browser. The VA-API driver does not provide NVENC to web pages using WebRTC or WebCodecs encoding.
+
+Connect a viewer and play a video before checking the logs and utilization.
 
 ```bash
-# .env  (DISPLAY_BACKEND=wayland is the default)
-COMPOSE_FILE=compose.yaml:compose.gpu.yaml
+docker compose logs browser | grep -E 'labwc|NVDEC|Zero-copy capture|Encoder:'
+docker compose exec browser nvidia-smi dmon -s u -c 5
 ```
 
-the browsers run in [labwc](https://labwc.github.io/), a headless Wayland compositor + window manager, and Selkies captures its output by screencopy: the frames stay on the GPU from Chromium to the VA-API encoder (dmabuf zero-copy). Measured on an AMD iGPU (Renoir), 1920x1200, baidu.com homepage open, whole-container CPU:
+Check rendering in `chrome://gpu`. To verify a particular video, look for `kVideoDecoderName` (`VaapiVideoDecoder`) and `kIsPlatformVideoDecoder` (`true`) on its player in `chrome://media-internals` and watch the `dec` and `enc` columns above. `NVDEC available` only confirms the startup probe. A custom `--enable-features` in `CHROMIUM_EXTRA_ARGS` replaces the defaults, so include `VaapiOnNvidiaGPUs`. To troubleshoot playback, `--disable-accelerated-video-decode` disables hardware decoding independently.
+
+On a Ryzen 5 5600G and RTX 2080 Ti, the [hardware test](.github/tests/lib/nvidia-wayland-smoke.sh) checks the playback and streaming paths. In a separate playback benchmark, a viewer received a 1920×1080 H.264 4:4:4 stream at 24 fps from NVENC in both configurations. Each figure is the median CPU usage of the browser container over three 9-second runs with the same local clips. One logical CPU is 100%. Results vary with content and hardware.
+
+| Video playing in Chrome | SwiftShader, software decoding and readback | EGL, NVDEC and DMA-BUF |
+| --- | ---: | ---: |
+| H.264 1080p60 | 130.1% | 21.7% |
+| H.264 4K60 | 303.9% | 22.8% |
+| VP9 720p30 | 55.5% | 17.4% |
+
+### Wayland desktop (`DISPLAY_BACKEND=wayland`)
+
+The default Wayland desktop runs Chrome in [labwc](https://labwc.github.io/), a headless compositor and window manager. Selkies captures its output using screencopy. On Intel/AMD hardware, the default 4:4:4 stream may require reading frames back for x264. For video or animation, try these settings in `.env` to keep frames on the GPU from Chromium through VA-API encoding (DMA-BUF zero-copy).
+
+```bash
+COMPOSE_FILE=compose.yaml:compose.gpu.yaml
+SELKIES_VIDEO_FULLCOLOR=false
+```
+
+The following CPU measurements used hardware encoding on an AMD iGPU (Renoir) at 1920×1200 with the animated baidu.com homepage open. They cover the entire container.
 
 | | `x11` | `wayland` |
 | --- | --- | --- |
@@ -531,11 +586,11 @@ How it differs from `x11`:
 * Browser windows are maximized by labwc and keep their tab strip and address bar, and they stay locked that way: only the close button is shown, double/middle clicks on the tab strip do nothing, dragging a window or its edges (Alt+drag included) can neither move nor resize it, and *Minimize* / *Restore* from the tab strip's context menu are undone within a fraction of a second (the watcher that undoes them sleeps while no window is open, so an empty desktop costs no CPU); popups and the context menu are composited natively (no picom). Alt+Tab cycles windows; the CDP console's *Show* raises a window through labwc.
 * labwc's own 60 Hz frame clock paces the browsers whether or not anyone watches the stream, and windows covered by others keep rendering, so automation behaves as on Xvfb.
 * The mouse pointer is drawn only by the Selkies client, locally and without stream latency (labwc's own pointer is kept out of the video — it would trail behind as a second, "ghost" pointer). It stays an arrow: screencopy carries no cursor shape, so there is no text/hand cursor as on `x11`.
-* Selkies' browser-driven resize resizes labwc's output to match the viewer window, starting from the **Desktop resolution** configured in web Settings (default `1920x1080`).
+* Selkies' browser-driven resize resizes labwc's output to match the viewer window, starting from the **Desktop resolution** configured in web Settings (default `1920x1080`). On WebRTC connections the viewer waits for the initial video size before syncing DPI to avoid conflicting display updates.
 * Chromium renders through its native Wayland/EGL path instead of the Vulkan flags above (Chromium does not support Vulkan with Wayland).
 * Selkies captures labwc through wlr-screencopy (`PIXELFLUX_HOST_CAPTURE=zwlr`, set by the entrypoint). labwc also offers the newer ext-image-copy-capture, which pixelflux would prefer, but labwc cannot import the GPU buffers pixelflux allocates for it, so with a GPU the stream never starts.
 
-When it does not help: without a GPU everything runs in software either way and costs about the same as `x11` (the `wayland` smoke test in CI runs that way); with **NVIDIA**, Chromium gets no GPU compositing on Wayland from the injected driver stack — set `DISPLAY_BACKEND=x11` there (the entrypoint warns).
+Without GPU passthrough both desktops render in software with similar CPU cost. CI runs the Wayland smoke test in this configuration.
 
 ## Persistence
 
@@ -598,7 +653,7 @@ What changes in this mode:
 * The shared Compose healthcheck helper normalizes both path prefixes exactly as startup does. Every 30 s it polls the web listener's `<console prefix>/api/settings`, plus `<desktop prefix>/` when Selkies is enabled and the CDP listener's `/json/list` when CDP is enabled. It uses the container-side listen ports and accepts a normal response or 401 for a protected endpoint; redirects also count for the desktop entry page. These probes never start a browser. A plain `docker run` has no healthcheck (the image defines none).
 * `ENABLE_SELKIES`, `ENABLE_CDP`, `ENABLE_HTTPS` and `ENABLE_AUTH` accept exactly `true` or `false`. Any other value (`1`, `yes`, `on`) stops the container at start with an error naming the knob.
 * Both `ENABLE_SELKIES=false` and `ENABLE_CDP=false` at once is a configuration error and fails fast.
-* Logs live in `/tmp/*.log` inside the container (`xvfb.log` or `labwc.log`, `picom.log`, `desktop-background.log`, `pulseaudio.log`, `chromium.log`, `cdp-gateway.log`, `nginx/*.log`, …) — `docker compose logs` shows the entrypoint's own output plus Selkies' and nginx's. `nginx/access.log` leaves out the CDP port's `/json/*` requests (CDP clients poll them, often once a second).
+* Logs live in `/tmp/*.log` inside the container (`xvfb.log` or `labwc.log`, `picom.log`, `desktop-background.log`, `pulseaudio.log`, `session-bus.log` (with file dialogs enabled), `chromium.log`, `cdp-gateway.log`, `nginx/*.log`, …) — `docker compose logs` shows the entrypoint's own output plus Selkies' and nginx's. `nginx/access.log` leaves out the CDP port's `/json/*` requests (CDP clients poll them, often once a second).
 
 ## Building from source
 
@@ -606,13 +661,14 @@ What changes in this mode:
 docker compose build            # or: docker build -t agentene/browser .
 ```
 
-The [`Dockerfile`](Dockerfile) has two stages. A small build stage compiles the patched `swaybg` together with the X11 background helper. The final stage is the `ubuntu:26.04` runtime image, one layer per concern: Node.js (the `browser` user is created here too), nginx, the desktop stack with Selkies' runtime dependencies (picom, labwc, `libpulse0`, the Mesa / VA-API / Vulkan userland), the pinned Selkies release bundle (the standalone Rust `selkies` executable with `pixelflux`/`pcmflux` and the web client compiled in, its patched XLibre `Xvfb` with glamor/DRI3 and `SELKIES-FRAMEBUFFER`, bundled PulseAudio + `libpulse`/glvnd, NVIDIA X11 EGL platform libraries, and the prebuilt webcam/gamepad `LD_PRELOAD` interposers), the CDP gateway's npm dependencies (`npm ci` from its lockfile), Chrome for Testing with its system dependencies and fonts, then the service sources and the supervisor (`COPY` layers). Chrome is downloaded straight from the official Chrome for Testing bucket (no Playwright involved); Selkies comes from its GitHub release.
+The [`Dockerfile`](Dockerfile) has three stages. Two builders compile the desktop background clients (`swaybg` and the X11 helper) and the VA-API to NVDEC driver separately. The final stage is the `ubuntu:26.04` runtime image, one layer per concern: Node.js (the `browser` user is created here too), nginx, the desktop stack with Selkies' runtime dependencies (picom, labwc, `libpulse0`, the Mesa / VA-API / Vulkan userland), the pinned Selkies release bundle (the standalone Rust `selkies` executable with `pixelflux`/`pcmflux` and the web client compiled in, its patched XLibre `Xvfb` with glamor/DRI3 and `SELKIES-FRAMEBUFFER`, bundled PulseAudio + `libpulse`/glvnd, NVIDIA X11 EGL platform libraries, and the prebuilt webcam/gamepad `LD_PRELOAD` interposers), the CDP gateway's npm dependencies (`npm ci` from its lockfile), Chrome for Testing with its system dependencies and fonts, then the service sources and the supervisor (`COPY` layers). Chrome is downloaded straight from the official Chrome for Testing bucket (no Playwright involved); Selkies comes from its GitHub release.
 
 The Chrome layer sits last among the heavy ones on purpose: `CHROME_VERSION` is the one pin that moves daily, so a bump rebuilds that layer alone — not Node, nginx, Selkies or the npm dependencies.
 
 What each download is checked against (the build args are in the table above):
 
-* Selkies is checked at build time for resolved shared libraries (`ldd` / `ldconfig`), an exact `selkies --version` match to `SELKIES_VERSION`, its embedded web client, the patched XLibre `Xvfb` (`-glamor` and multi-CRTC support), and the bundled PulseAudio daemon and modules.
+* The build verifies the SHA-256 of the `nvidia-vaapi-driver` source archive and checks that the driver links the GStreamer codec parsers used for H.264 and VP9. The Chromium patches cover [DMA-BUF synchronization](patches/nvidia-vaapi-sync.patch), [H.264 long-term reference indices](patches/nvidia-vaapi-h264.patch) and [VP8 slice offsets](patches/nvidia-vaapi-vp8.patch).
+* The build checks shared libraries (`ldd` / `ldconfig`), an exact `selkies --version` match to `SELKIES_VERSION`, the embedded web client, the patched XLibre `Xvfb` (`-glamor` and multi-CRTC support), PulseAudio and its modules, and the bundled session bus daemon.
 * `chrome.zip` is checked for intact archive CRCs, that `chrome --version` reports exactly `CHROME_VERSION`, and that the started build answers the same version at `/json/version`.
 
 `docker build --check .` passes with no warnings.

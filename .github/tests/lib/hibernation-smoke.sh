@@ -18,7 +18,11 @@ hibernation_smoke() {
       settings_dir="$(mktemp -d)"
       smoke_cleanup_path "$settings_dir"
       printf '%s\n' '{"contexts":{"maxRunning":2,"maxHibernated":2}}' > "$settings_dir/settings.json"
-      docker run -d -e LISTEN_ADDR=0.0.0.0 --name hibernation-smoke --shm-size=1g \
+      # All fixtures use loopback or Playwright routes. Keep Chrome's New
+      # Tab page offline so its one-google-bar frame commits immediately
+      # even when the external service is unreachable. A pending navigation
+      # has no WebMCP utility world, even before the first hibernation.
+      docker run -d --network none --name hibernation-smoke --shm-size=1g \
         -e ENABLE_AUTH=false -e ENABLE_SELKIES="$selkies" \
         -e DISPLAY_BACKEND="$display_backend" \
         -e CHROMIUM_EXTRA_ARGS=--disable-component-extensions-with-background-pages \

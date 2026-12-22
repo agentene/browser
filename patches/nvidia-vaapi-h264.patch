@@ -1,0 +1,97 @@
+Chromium's H264VaapiVideoDecoderDelegate::FillVAPicture supplies frame_num
+for long-term references. Recover out-of-range indices from the H.264 P
+slice's explicit list modification, using GStreamer's existing parser.
+https://chromium.googlesource.com/chromium/src/+/main/media/gpu/vaapi/h264_vaapi_video_decoder_delegate.cc
+
+--- a/src/h264.c
++++ b/src/h264.c
+@@ -1,5 +1,7 @@
+ #include "vabackend.h"
+ #include <string.h>
++#define GST_USE_UNSTABLE_API
++#include <gst/codecparsers/gsth264parser.h>
+
+ static void copyH264PicParam(NVContext *ctx, NVBuffer* buffer, CUVIDPICPARAMS *picParams)
+ {
+@@ -88,6 +90,70 @@
+     picParams->nNumSlices += buffer->elements;
+ }
+
++/* Chromium sets VAPictureH264.frame_idx to frame_num even for long-term
++ * pictures. NVDEC needs LongTermFrameIdx there. In a progressive P slice
++ * an explicit list-0 modification (idc 2) names both the reference and
++ * its actual slot. Match the VA surface to that DPB entry and leave every
++ * other picture and every in-range slot alone. This matters when Selkies
++ * refreshes its long-term reference after two seconds of NVENC video. */
++static void fixH264LongTermRef(NVContext *ctx, CUVIDH264PICPARAMS *pic,
++                               const VASliceParameterBufferH264 *slice, uint8_t *data)
++{
++    const VAPictureH264 *ref = &slice->RefPicList0[0];
++    if (slice->slice_type != 0 || !pic->frame_mbs_only_flag ||
++        !(ref->flags & VA_PICTURE_H264_LONG_TERM_REFERENCE) ||
++        ref->frame_idx < (uint32_t) pic->num_ref_frames ||
++        slice->slice_data_flag != VA_SLICE_DATA_FLAG_ALL ||
++        slice->slice_data_size < 2 || (data[0] & 31) != GST_H264_NAL_SLICE ||
++        (unsigned) pic->log2_max_frame_num_minus4 > 12 ||
++        (unsigned) pic->log2_max_pic_order_cnt_lsb_minus4 > 12 ||
++        slice->num_ref_idx_l0_active_minus1 > 31)
++        return;
++
++    int idx = pictureIdxFromSurfaceId(ctx->drv, ref->picture_id);
++    if (idx < 0) return;
++
++    // VA-API supplies the active parameter sets as fields, without their
++    // original IDs. Let the same GStreamer library used by VP9 read the
++    // escaped slice header, whichever PPS ID the encoder used.
++    GstH264NalParser *parser = gst_h264_nal_parser_new();
++    GstH264SPS *sps = &parser->sps[0];
++    sps->valid = TRUE;
++    sps->frame_mbs_only_flag = 1;
++    sps->chroma_array_type = 1;
++    sps->log2_max_frame_num_minus4 = pic->log2_max_frame_num_minus4;
++    sps->max_frame_num = 1u << (pic->log2_max_frame_num_minus4 + 4);
++    sps->pic_order_cnt_type = pic->pic_order_cnt_type;
++    sps->log2_max_pic_order_cnt_lsb_minus4 = pic->log2_max_pic_order_cnt_lsb_minus4;
++    sps->delta_pic_order_always_zero_flag = pic->delta_pic_order_always_zero_flag;
++    for (int i = 0; i < GST_H264_MAX_PPS_COUNT; i++) {
++        parser->pps[i] = (GstH264PPS) {
++            .id = i, .valid = TRUE, .sequence = sps,
++            .pic_order_present_flag = pic->pic_order_present_flag,
++            .redundant_pic_cnt_present_flag = pic->redundant_pic_cnt_present_flag,
++            .entropy_coding_mode_flag = pic->entropy_coding_mode_flag,
++            .weighted_pred_flag = pic->weighted_pred_flag,
++            .num_ref_idx_l0_active_minus1 = slice->num_ref_idx_l0_active_minus1,
++            .deblocking_filter_control_present_flag = pic->deblocking_filter_control_present_flag,
++        };
++    }
++    GstH264NalUnit nalu = { .data = data, .size = slice->slice_data_size, .header_bytes = 1,
++                            .ref_idc = (data[0] >> 5) & 3, .type = GST_H264_NAL_SLICE };
++    GstH264SliceHdr hdr;
++    GstH264ParserResult result = gst_h264_parser_parse_slice_hdr(parser, &nalu, &hdr, TRUE, TRUE);
++    gst_h264_nal_parser_free(parser);
++    if (result != GST_H264_PARSER_OK || !GST_H264_IS_P_SLICE(&hdr) ||
++        hdr.frame_num != pic->frame_num || hdr.first_mb_in_slice != slice->first_mb_in_slice ||
++        !hdr.n_ref_pic_list_modification_l0 ||
++        hdr.ref_pic_list_modification_l0[0].modification_of_pic_nums_idc != 2)
++        return;
++    uint32_t slot = hdr.ref_pic_list_modification_l0[0].value.long_term_pic_num;
++    if (slot >= (uint32_t) pic->num_ref_frames) return;
++    for (int i = 0; i < 16; i++)
++        if (pic->dpb[i].PicIdx == idx && pic->dpb[i].is_long_term)
++            pic->dpb[i].FrameIdx = slot;
++}
++
+ static void copyH264SliceData(NVContext *ctx, NVBuffer* buf, CUVIDPICPARAMS *picParams)
+ {
+     for (unsigned int i = 0; i < ctx->lastSliceParamsCount; i++)
+@@ -95,6 +161,10 @@
+         static const uint8_t header[] = { 0, 0, 1 }; //1 as a 24-bit Big Endian
+
+         VASliceParameterBufferH264 *sliceParams = &((VASliceParameterBufferH264*) ctx->lastSliceParams)[i];
++        if (sliceParams->first_mb_in_slice == 0 && buf->ptr &&
++            (uint64_t) sliceParams->slice_data_offset + sliceParams->slice_data_size <= buf->size)
++            fixH264LongTermRef(ctx, &picParams->CodecSpecific.h264, sliceParams,
++                               PTROFF(buf->ptr, sliceParams->slice_data_offset));
+         uint32_t offset = (uint32_t) ctx->bitstreamBuffer.size;
+         appendBuffer(&ctx->sliceOffsets, &offset, sizeof(offset));
+         appendBuffer(&ctx->bitstreamBuffer, header, sizeof(header));

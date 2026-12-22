@@ -47,7 +47,7 @@ services:
         # Selkies upstream release; its glibc bundle (the standalone Rust
         # server, embedded HTML5 web client and device interposers) is fetched
         # from the GitHub release
-        SELKIES_VERSION: "${SELKIES_VERSION:-2.3.0}"
+        SELKIES_VERSION: "${SELKIES_VERSION:-2.3.1}"
       # TZ is not a build arg on purpose. It is a runtime setting: a TZ in
       # .env reaches the container through env_file below and overrides the
       # image's TZ without a rebuild (the Dockerfile's build arg only bakes
@@ -145,9 +145,23 @@ services:
       CONSOLE_SUBPATH:
       # Extra CLI flags passed to `selkies`
       SELKIES_EXTRA_ARGS: "${SELKIES_EXTRA_ARGS:-}"
+      # Forward native video overrides from the shell or .env. Keep the
+      # defaults in selkies.sh so plain docker run uses the same tuning.
+      SELKIES_VIDEO_FULLCOLOR:
+      SELKIES_VIDEO_LOSSLESS_STILL:
+      SELKIES_VIDEO_STREAMING_MODE:
+      SELKIES_USE_CPU:
+      SELKIES_RATE_CONTROL_MODE:
+      SELKIES_FRAMERATE:
+      SELKIES_VIDEO_BITRATE:
+      SELKIES_VIDEO_CRF:
+      SELKIES_VIDEO_PAINTOVER_CRF:
+      SELKIES_VIDEO_PAINTOVER_BURST_FRAMES:
+      SELKIES_PAINT_OVER_JPEG_QUALITY:
       # Browser/desktop preferences are configured in the web Settings page,
       # persisted on /browser/settings/settings.json. No preference env vars.
-      # Other native SELKIES_* settings still use env_file pass-through.
+      # Other native SELKIES_* settings, including SELKIES_FILE_DIALOGS,
+      # use env_file pass-through.
 
       # --- Chromium advanced deployment ---
       CHROMIUM_EXTRA_ARGS: "${CHROMIUM_EXTRA_ARGS:-}"
@@ -194,8 +208,8 @@ services:
       # --- Desktop ---
       # Desktop the headed browsers live on: wayland = labwc, a headless
       # Wayland compositor + window manager that Selkies captures on the GPU
-      # (with the compose.gpu.yaml overlay: several times less CPU for
-      # animated pages); x11 = Xvfb (+ picom) — use it with NVIDIA.
+      # with either GPU overlay. NVIDIA also supports NVDEC on Wayland.
+      # x11 = Xvfb (+ picom), using ANGLE/Vulkan with a GPU.
       DISPLAY_BACKEND: "${DISPLAY_BACKEND:-wayland}"
       # --- Privilege drop ---
       # Run the desktop stack (Xvfb/labwc, picom, PulseAudio, selkies, chromium,

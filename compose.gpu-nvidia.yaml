@@ -1,16 +1,18 @@
 # Opt-in overlay: pass the host's NVIDIA GPU into the container for
-# hardware-accelerated Chromium rendering (WebGL, rasterization).
+# Chromium rendering and video decoding (NVDEC) plus Selkies encoding
+# (NVENC). On mixed hosts leave out compose.gpu.yaml to select NVIDIA.
 #
 # Enable in .env (colon-separate to combine with other overlays):
 #
 #   COMPOSE_FILE=compose.yaml:compose.gpu-nvidia.yaml
+#   DISPLAY_BACKEND=wayland
 #
 # CDI mode — the modern path: works on Docker Engine >= 27 / Compose >= 2.31
 # WITHOUT registering an "nvidia" runtime or restarting the daemon.
 #
 # Host requirements:
-#   * the NVIDIA proprietary driver (kernel module + MATCHING userspace GL
-#     libraries — libEGL_nvidia.so must exist on the host)
+#   * NVIDIA driver with DRM modesetting, a /dev/dri/renderD* node and
+#     matching EGL/GBM, CUDA, libnvcuvid and libnvidia-encode libraries.
 #   * nvidia-container-toolkit and a generated CDI spec:
 #       sudo pacman -S nvidia-container-toolkit               # Arch
 #       sudo apt-get install -y nvidia-container-toolkit      # Debian/Ubuntu
@@ -19,10 +21,9 @@
 # Verify the passthrough before starting the stack:
 #   docker run --rm --device nvidia.com/gpu=all <this-image> nvidia-smi -L
 #   docker run --rm --device nvidia.com/gpu=all <this-image> \
-#       sh -c 'ls /usr/lib/libEGL_nvidia.* | head -1'
-# (device nodes + nvidia-smi but NO libEGL_nvidia = the CDI spec was
-# generated against a driver without GL libraries; install/reinstall the
-# full driver package and regenerate the spec.)
+#       sh -c 'ls /dev/dri/renderD* && ldconfig -p | grep -E "lib(EGL_nvidia|cuda|nvcuvid|nvidia-encode)\.so"'
+# Refresh the CDI spec after driver changes. Check for NVDEC at startup
+# and for "Zero-copy capture" and "NVENC" once a viewer connects.
 #
 # The NVIDIA GL/EGL userspace is NOT baked into the image (it must match
 # the host driver version): the CDI spec injects the host's libraries and
@@ -38,6 +39,8 @@ services:
     #   sudo nvidia-ctk runtime configure --runtime=docker
     #   sudo systemctl restart docker
     # — delete the devices: block above and uncomment this:
+    # environment:
+    #   NVIDIA_DRIVER_CAPABILITIES: compute,graphics,utility,video,display
     # deploy:
     #   resources:
     #     reservations:

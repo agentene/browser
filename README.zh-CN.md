@@ -46,6 +46,7 @@ docker run ─┬─ labwc       虚拟 Wayland 桌面(DISPLAY_BACKEND=x11 时�
   - [时区与语言](#时区与语言)
 - [HTTPS](#https)
 - [GPU 直通(可选)](#gpu-直通可选)
+  - [NVIDIA 与 Wayland](#nvidia-与-wayland)
   - [Wayland 桌面(`DISPLAY_BACKEND=wayland`)](#wayland-桌面display_backendwayland)
 - [持久化](#持久化)
 - [服务开关、健康检查与重启](#服务开关健康检查与重启)
@@ -343,7 +344,7 @@ Web 登录作用于桌面和控制台的 Web 监听端口。`PORT_FORWARDS` 转�
 
 配置 API：`GET /console/api/settings` 返回 `values`、`effective`、`revision`、`pendingRestart`、`errors`、`capabilities`、`fields` 及当前请求检测到的 `autoLanguage`；`PATCH` 提交 `{ "revision": "<GET 返回的值>", "patch": { "browser": { "language": "zh-CN" } } }`，需要登录会话和 `X-CDP-Console: 1`。版本冲突为 409；清理确认也为 409（`code: confirm_evictions`），包含实例列表和需随重试请求提交的 `confirmation`。两个控制台界面都使用 Web 端口上的此 API。
 
-部署参数通过环境变量配置，运行偏好通过 Web 配置页管理；使用 Compose 时将部署变量写入 `.env`(模板见 [.env.example](.env.example))。未在 `compose.yaml` 里显式列出的变量也会经 `env_file` 直通进容器 —— 包括 Selkies 原生设置,如 `SELKIES_FRAMERATE=30`、`SELKIES_TURN_URL=...`。
+部署参数通过环境变量配置，运行偏好通过 Web 配置页管理。使用 Compose 时将部署变量写入 `.env`（模板见 [.env.example](.env.example)）。未在 `compose.yaml` 里显式列出的变量也会经 `env_file` 传入容器，包括 Selkies 原生设置，如 `SELKIES_MODE=webrtc` 和 `SELKIES_TURN_URL=...`。
 
 `SELKIES_INTERNAL_PORT`、`CDP_INTERNAL_PORT`、`CDP_GATEWAY_INTERNAL_PORT`、`AUTH_INTERNAL_PORT` 和 `SELKIES_ADDR` 已移除:nginx 后面的服务改用 unix socket,浏览器改用 DevTools 管道(见[镜像里有什么](#镜像里有什么))。仍然设置的值会被忽略,并在容器日志里给出警告。
 
@@ -353,7 +354,7 @@ Web 登录作用于桌面和控制台的 Web 监听端口。`PORT_FORWARDS` 转�
 | --- | --- | --- |
 | `CHROME_VERSION` | `159.0.8154.112` | [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) 版本(默认钉 Stable 通道;CfT known-good 列表中的任意版本均可) |
 | `NODE_VERSION` | `26` | Node.js 主版本(由 [`update-chrome-node.mjs`](#版本联动脚本) 保持同步) |
-| `SELKIES_VERSION` | `2.3.0` | Selkies 上游 release;其 glibc 发布包(内置 `pixelflux`/`pcmflux`/`selkies-rtc` 与 HTML5 Web 客户端的独立 Rust 服务端,以及预编译的摄像头/手柄 interposer)从 GitHub release 下载(见 [`Dockerfile`](Dockerfile)) |
+| `SELKIES_VERSION` | `2.3.1` | Selkies 上游 release;其 glibc 发布包(内置 `pixelflux`/`pcmflux`/`selkies-rtc` 与 HTML5 Web 客户端的独立 Rust 服务端,以及预编译的摄像头/手柄 interposer)从 GitHub release 下载(见 [`Dockerfile`](Dockerfile)) |
 | `TZ` | `UTC` | 容器时区,以 `ENV TZ` 暴露(运行时可覆盖;Compose 不把它作为构建参数转发 —— `.env` 里的 `TZ` 在下次启动时生效，无需重新构建) |
 
 ```bash
@@ -392,11 +393,27 @@ docker compose build --build-arg CHROME_VERSION=<version>
 
 **Selkies**
 
+默认针对阅读和表单操作调优。全色度能让相邻的彩色笔画保持分明。高分屏建议保持 HiDPI 开启，让远程桌面自动跟随观看窗口。手动设置 `SELKIES_SCALING_DPI` 会锁定缩放比例，CSS 拉伸也可能让文字发虚。曾经连接过的浏览器可能保留了在 Selkies 侧边栏保存的视频设置。
+
+关闭 **Turbo** 后，画面稳定时 Selkies 会停止发送视频帧。光标闪烁、动画和页面更新仍属于画面变化。音频持续静音时会停发 Opus 帧。控制消息、连接保活和带宽探测仍可能产生流量。
+
 | 变量                          | 默认值    | 说明                                                      |
 | ----------------------------- | --------- | --------------------------------------------------------- |
-| `SELKIES_ENCODER`             | `h264enc` | selkies 原生设置(原样透传):`h264enc` \| `h265enc` \| `vp8enc` \| `vp9enc` \| `av1enc` \| `h264enc-striped` \| `jpeg` |
+| `SELKIES_ENCODER` | `h264enc` | 可选 `h264enc`、`h265enc`、`vp8enc`、`vp9enc`、`av1enc` 和 `jpeg`（仅 WebSocket）。单个值会锁定编码器。用逗号分隔多个值（例如 `h265enc,h264enc`），观看端无法解码首选格式时可切换到下一个选项。 |
 | `SELKIES_EXTRA_ARGS`          | *(空)*    | 追加到 `selkies` 的额外 CLI 参数(无论其中写了什么,Selkies 自带的鉴权都保持关闭 —— 见 [登录与 CDP API Key](#登录与-cdp-api-key)) |
-| `SELKIES_VIDEO_STREAMING_MODE` | `false` | Turbo 模式:`true` = 像普通视频编码器一样逐帧编码,静止桌面也不例外(有人观看时 CPU 恒定占用,1080p 下约单核 2.5%);`false` = 只编码有变化的帧,静止画面几乎不占 CPU。看视频或玩游戏时可在侧边栏实时打开 |
+| `SELKIES_MODE` | `websockets` | 传输方式可选 `websockets` 或 `webrtc`。WebRTC 需要非回环网络接口来获取 ICE 地址，跨 NAT 时可能需要 STUN/TURN 服务。 |
+| `SELKIES_FILE_DIALOGS` | `false` | 设为 `true` 后，观看端可响应远程应用通过桌面门户发起的文件选择和保存请求。容器按需启动独立的 D-Bus 会话。保存到观看端只传输一次文件。如果 Chrome 先创建空文件，观看端会等待 1 秒再取文件。若应用会延迟写入或持续编辑，请选 **会话文件**（Session files）。Chrome 自动下载的文件仍写入配置的下载目录。 |
+| `SELKIES_VIDEO_FULLCOLOR` | `true` | 优先使用 4:4:4 全色度。观看端不支持解码时可回退到 4:2:0。Intel/AMD 显卡不支持 H.264 4:4:4 时，Selkies 可能改用 x264 软编。设为 `false` 可保留 VA-API 硬编和可用的零拷贝采集。两种方式下 Chrome 均可继续用 GPU 渲染。 |
+| `SELKIES_USE_CPU` | `false` | Selkies 自动选择编码器。设为 `true` 可指定软件编码。 |
+| `SELKIES_FRAMERATE` | `30` | 只填 `30` 时，初始帧率为 30 fps，观看端可在 8–240 fps 之间调整。设为 `30,8-120` 时，初始帧率不变，滑块范围缩小到 8–120 fps。 |
+| `SELKIES_RATE_CONTROL_MODE` | `crf,cbr` 或 `cbr,crf` | 检测到 GPU 且未指定 CPU 编码时，默认用自适应 CBR。其余情况默认用 CRF（恒定质量）。首项为默认值，单个值会锁定模式。 |
+| `SELKIES_VIDEO_BITRATE` | `4000,100-4000` | CBR 初始目标及可调范围，单位 kbps。拥塞控制开启时，范围也约束 x264 等支持限峰的 CRF 编码器。VA-API 的 CRF 不支持限峰。此项不能限制网络总流量。 |
+| `SELKIES_VIDEO_CRF` | `26` | CRF 模式的动态画面质量，调高通常可以节省带宽。 |
+| `SELKIES_VIDEO_PAINTOVER_CRF` | `15` | 视频静止补画的目标质量，值越小细节越丰富。Wayland 上画面一停，采集就可能随之停止，未必会单独触发补画。 |
+| `SELKIES_VIDEO_PAINTOVER_BURST_FRAMES` | `3` | 补画或关键帧后的尾帧数。部分 CBR 编码器会继续发送直到画质稳定。 |
+| `SELKIES_PAINT_OVER_JPEG_QUALITY` | `92` | WebSocket 使用 JPEG 编码时的静止补画质量。 |
+| `SELKIES_VIDEO_STREAMING_MODE` | `false` | Turbo 会逐帧编码，静止时也持续发送。播放视频或游戏时可在侧边栏开启。 |
+| `SELKIES_VIDEO_LOSSLESS_STILL` | `false` | 静止后用无损 PNG 图块补全 4:2:0 画面。请求此功能时全色度默认关闭，Wayland 回读采集还会默认开启 Turbo，以提供发出图块所需的后续帧。X11 共享帧缓冲无需 Turbo。GPU 零拷贝和 XShm 采集无法提供图块。NVIDIA + Wayland 启动时启用此项会切换到回读采集，仍可用 NVENC。运行中仅切换侧边栏开关无法改变采集方式。 |
 | `SELKIES_VIDEO_ON_START` | `true` | 会话开始时即推送视频;`false` = 需在侧边栏手动打开 |
 | `SELKIES_AUDIO_ENABLED` | `true` | 音频支持;`false` = 彻底关闭音频,麦克风也随之不可用 |
 | `SELKIES_MICROPHONE_ENABLED` | `true` | 接受观看端麦克风(作为 PulseAudio 源 `SelkiesVirtualMic` 提供给 Chromium) |
@@ -406,6 +423,14 @@ docker compose build --build-arg CHROME_VERSION=<version>
 | `SELKIES_GAMEPAD_ENABLED` | `true` | 游戏手柄支持 |
 | `SELKIES_GAMEPAD_ON_START` | `false` | 一开始就轮询观看端手柄;`false` = 需在侧边栏手动打开 |
 | `BROWSER_SUBPATH`           | `/browser` | 桌面的 URL 路径前缀,如 `/desk` → `http://host:8080/desk/`;空 = 站点根路径；不能与控制台前缀或资源路径冲突(见[挂载到子路径](#挂载到子路径)) |
+
+可用带宽约为 1–2 Mbps 时，可以在 `.env` 中试用以下设置。自适应 CBR 从 1200 kbps 起步，网络变慢时可以继续降码率。较低的起始码率有助于让停滚时的最后一帧及时送达，同时保留全色度。运行 `docker compose up -d` 重新创建容器。如果观看端保存过其他设置，可用新的浏览器配置文件核对默认值。
+
+```dotenv
+SELKIES_RATE_CONTROL_MODE=cbr,crf
+SELKIES_FRAMERATE=20,8-24
+SELKIES_VIDEO_BITRATE=1200,100-2000
+```
 
 **Chromium / CDP**
 
@@ -432,7 +457,7 @@ docker compose build --build-arg CHROME_VERSION=<version>
 | 变量                | 默认值         | 说明                                                                                                                                                                                                                 |
 | ------------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `TZ`                | `UTC`          | 容器时区(任意 IANA 时区,如 `Asia/Shanghai`)                                                                                                                                                                          |
-| `DISPLAY_BACKEND`   | `wayland`      | 有头浏览器所在的桌面:`wayland` = labwc,一个无头 Wayland 合成器 + 窗口管理器,由 Selkies 在 GPU 上采集 —— 挂了 GPU 时,动画页面的 CPU 占用降低数倍,见 [Wayland 桌面](#wayland-桌面display_backendwayland);`x11` = Xvfb(+ picom)—— 使用 NVIDIA GPU 时请选它 |
+| `DISPLAY_BACKEND`   | `wayland`      | [Wayland 桌面](#wayland-桌面display_backendwayland) 使用 labwc，支持 Intel、AMD 和 [NVIDIA](#nvidia-与-wayland) GPU 加速。`x11` 使用 Xvfb 和 picom。 |
 | `RUN_USER`          | `browser`      | 桌面栈(Xvfb 或 labwc、picom、PulseAudio、selkies、chromium、CDP 网关、认证服务)与 nginx *worker* 的运行用户 —— 未设置/为空 = `browser`(uid 1001,镜像内置);也可填已存在的用户名或 `uid[:gid]`;`0` = 全部以 root 运行。PID 1 与 nginx master 保持 root。见[权限降级(`RUN_USER`)](#权限降级run_user) |
 
 `XDG_RUNTIME_DIR`、`PULSE_RUNTIME_PATH` 和 `PULSE_SERVER` 是桌面服务的标准环境变量，由镜像自行设置。它们可以被覆盖，但镜像不校验它们，各服务也按镜像自己的取值工作：覆盖它们不受支持，风险自负。
@@ -500,24 +525,54 @@ bridge 模式下,`ENABLE_HTTPS=true` 但*不*用 overlay = HTTPS 只在 docker �
 # Intel / AMD —— 直通 /dev/dri:
 COMPOSE_FILE=compose.yaml:compose.gpu.yaml
 
-# NVIDIA —— 宿主机需要专有驱动 + nvidia-container-toolkit:
+# NVIDIA（需要 NVIDIA 驱动和 NVIDIA Container Toolkit）
 COMPOSE_FILE=compose.yaml:compose.gpu-nvidia.yaml
+DISPLAY_BACKEND=wayland
+# 若优先降低观看端解码 CPU 占用，可取消下一行注释以使用 4:2:0
+# SELKIES_VIDEO_FULLCOLOR=false
 ```
 
-entrypoint 启动时始终自动探测设备。在默认的 Wayland 桌面上,Chromium 走它原生的 Wayland/EGL 路径(见 [Wayland 桌面](#wayland-桌面display_backendwayland));`DISPLAY_BACKEND=x11` 时则把 Chromium 切到 Vulkan/ANGLE 后端(`--use-angle=vulkan --enable-features=Vulkan`):WebGL/WebGPU 上下文经 Vulkan 渲染(原生 GL 路径在 Xvfb 上根本走不通),显示合成器也跑在 Vulkan 上(不开启合成标志时,chrome://gpu 会把 WebGL 标为 "Hardware accelerated but at reduced performance"—— GPU 帧被回读进 CPU 合成器)。实测:NVIDIA 直通 → `ANGLE (NVIDIA, Vulkan … GeForce RTX …)`;AMD 核显 → `ANGLE (AMD, Vulkan … RADV)`,`webgl/webgpu: enabled`(无回读)。SwiftShader 始终作为运行时兜底保留，无硬件或设备中途出错时 WebGL 仍可使用。
+入口脚本在启动时自动探测 GPU。默认的 [Wayland 桌面](#wayland-桌面display_backendwayland) 使用 Chromium 原生的 Wayland/EGL 路径。`DISPLAY_BACKEND=x11` 下，Chromium 使用 `--use-angle=vulkan --enable-features=Vulkan` 加速渲染和显示合成。使用 NVIDIA 时还会启用 `VulkanFromANGLE`，让合成器与 ANGLE 共用 Vulkan 设备，避免导入 DMA-BUF 失败导致 WebGL 上下文无法创建。无硬件或设备故障时可回退到 SwiftShader。
 
 镜像内置了 Intel/AMD 的 Mesa/VA-API 用户态;NVIDIA 的 GL 库无法内置(必须与宿主机驱动版本匹配)—— 由 nvidia container toolkit 在容器启动时注入。验证方式:`docker compose exec browser glxinfo -B` / `vainfo`(Intel/AMD)或 `nvidia-smi`(NVIDIA),再在串流的浏览器里打开 `chrome://gpu`,WebGL 应显示硬件渲染器。[`examples/webgl-renderer-probe.mjs`](examples/webgl-renderer-probe.mjs) 无需任何依赖即可打印 WebGL 渲染器和 `chrome://gpu` 的特性状态:`node examples/webgl-renderer-probe.mjs localhost 9222`(CDP 端点;它不发送 [API Key](#登录与-cdp-api-key),因此只在未设置 API Key 时可用)。
 
-### Wayland 桌面(`DISPLAY_BACKEND=wayland`)
+### NVIDIA 与 Wayland
 
-Wayland 桌面是默认桌面。挂了 Intel/AMD GPU 时,对于一切会动的内容(视频、canvas、轮播图 —— 例如 baidu.com 首页的 logo 就是一段循环播放的视频),Wayland 桌面比 Xvfb 省得多。在 Xvfb 上,浏览器窗口的每一帧都要从 GPU 读回、再经单线程的软件 X server 拷贝一遍,Selkies 还要再拷出来一遍;一个动画页面就能让 Xvfb 吃满约一个 CPU 核,而它一旦饱和,所有窗口和串流都会跟着变慢。设置
+在 `.env` 中选用上面的 NVIDIA 配置，在源码目录执行 `docker compose up -d --build`。混合显卡主机只选 `compose.gpu-nvidia.yaml` 作为显卡覆盖文件。使用 host 网络时请将 `compose.host.yaml` 放在最后。如果还通过 `compose.gpu.yaml` 映射了 Intel/AMD 渲染节点，入口脚本会优先用 Mesa。切换显卡时请移除指向旧显卡的 `SELKIES_ENCODE_DRI` 或 `SELKIES_RENDER_DRI`，让 Selkies 自动跟随合成器。
+
+宿主机需要启用 NVIDIA DRM 模式设置（`nvidia_drm.modeset=1`）。[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/cdi-support.html) 的 CDI 配置要提供 `/dev/nvidiactl`、`/dev/dri/renderD*` 以及与驱动匹配的 EGL/GBM、CUDA、`libnvcuvid` 和 `libnvidia-encode`。更新驱动后请确认 CDI 配置已刷新。
+
+* **渲染**　labwc 使用 GLES，Chrome 使用 Wayland/EGL。Chrome 按驱动能力启用 GPU 合成、光栅化、WebGL 和 WebGPU。若 NVIDIA 合成器启动失败，入口脚本保留 `/tmp/labwc-gpu.log`，再用 pixman 启动。
+* **网页视频解码**　启动时以浏览器用户在同一渲染节点上运行 `vainfo`。探测成功后，主浏览器和隔离浏览器通过 [nvidia-vaapi-driver](https://github.com/elFarto/nvidia-vaapi-driver/blob/v0.0.19/README.md#chrome) 使用 NVDEC，低分辨率视频也优先尝试硬解。该路径仍属实验性。探测失败或显卡不支持视频格式时可软解，GPU 渲染仍可用。例如 RTX 2080 Ti 可硬解 H.264、HEVC、VP8 和 VP9，AV1 仍用 CPU。
+* **桌面串流**　Selkies 在同一块显卡上用 DMA-BUF 零拷贝采集并交给 NVENC 编码。默认保留 4:4:4 文字清晰度。观看端对 4:4:4 只能软解时，可设置 `SELKIES_VIDEO_FULLCOLOR=false` 改用兼容性更好的 4:2:0。观看端解码取决于本地设备和浏览器。网页自身的 WebRTC 或 WebCodecs 编码不会通过这个 VA-API 驱动使用 NVENC。
+
+连接桌面并播放视频后，检查启动日志和实际负载。
 
 ```bash
-# .env  (DISPLAY_BACKEND=wayland 是默认值)
-COMPOSE_FILE=compose.yaml:compose.gpu.yaml
+docker compose logs browser | grep -E 'labwc|NVDEC|Zero-copy capture|Encoder:'
+docker compose exec browser nvidia-smi dmon -s u -c 5
 ```
 
-后,浏览器运行在 [labwc](https://labwc.github.io/)(一个无头 Wayland 合成器 + 窗口管理器)里,Selkies 通过 screencopy 采集它的输出:帧从 Chromium 到 VA-API 编码器全程留在 GPU 上(dmabuf 零拷贝)。在 AMD 核显(Renoir)、1920x1200、打开 baidu.com 首页时实测的整个容器 CPU 占用:
+`chrome://gpu` 可检查硬件渲染。要确认某个视频实际用了硬解，请在 `chrome://media-internals` 查看该播放器的 `kVideoDecoderName`（`VaapiVideoDecoder`）和 `kIsPlatformVideoDecoder`（`true`），并观察上面的 `dec` 和 `enc` 列。`NVDEC available` 只表示探测成功。自定义 `CHROMIUM_EXTRA_ARGS` 中的 `--enable-features` 会覆盖默认值，需保留 `VaapiOnNvidiaGPUs`。排查解码异常时可用 `--disable-accelerated-video-decode` 单独关闭硬解。
+
+在 Ryzen 5 5600G 和 RTX 2080 Ti 上用[硬件测试脚本](.github/tests/lib/nvidia-wayland-smoke.sh)验证了播放和串流。另做了播放性能对比，两种配置均用 NVENC 向观看端推送 1920×1080、24 fps 的 H.264 4:4:4 桌面。每个数值是浏览器容器播放同一本地片段时，三轮各 9 秒的 CPU 占用中位数。100% 代表一个逻辑核。结果会随视频内容和硬件变化。
+
+| Chrome 播放的视频 | SwiftShader、软解和回读采集 | EGL、NVDEC 和 DMA-BUF |
+| --- | ---: | ---: |
+| H.264 1080p60 | 130.1% | 21.7% |
+| H.264 4K60 | 303.9% | 22.8% |
+| VP9 720p30 | 55.5% | 17.4% |
+
+### Wayland 桌面(`DISPLAY_BACKEND=wayland`)
+
+默认的 Wayland 桌面在无头合成器兼窗口管理器 [labwc](https://labwc.github.io/) 中运行 Chrome，Selkies 通过 screencopy 采集画面。使用 Intel/AMD 显卡时，默认的 4:4:4 串流可能需要将画面读回内存交给 x264 编码。如果主要观看视频或动画，可以在 `.env` 中使用下面的设置，让画面从 Chromium 到 VA-API 编码器都留在 GPU 上（DMA-BUF 零拷贝）。
+
+```bash
+COMPOSE_FILE=compose.yaml:compose.gpu.yaml
+SELKIES_VIDEO_FULLCOLOR=false
+```
+
+下表是使用硬件编码时整个容器的 CPU 占用。测试使用 AMD 核显（Renoir），分辨率为 1920×1200，浏览器打开带有动画的 baidu.com 首页。
 
 | | `x11` | `wayland` |
 | --- | --- | --- |
@@ -529,11 +584,11 @@ COMPOSE_FILE=compose.yaml:compose.gpu.yaml
 * 浏览器窗口由 labwc 最大化,保留标签栏和地址栏,并且始终锁定:只显示关闭按钮,双击/中键标签栏空白处无效,拖动窗口或窗口边缘(包括 Alt+拖动)都无法移动或调整大小,标签栏右键菜单里的「最小化」/「恢复」会在不到一秒内被撤销(负责撤销的监视进程在没有窗口时休眠,空桌面不占 CPU);弹出窗口和右键菜单由合成器原生合成(不需要 picom)。Alt+Tab 切换窗口;CDP 控制台的 *Show* 通过 labwc 把窗口提到最前。
 * labwc 自己的 60 Hz 帧时钟驱动浏览器,不论是否有人在看串流;被其他窗口挡住的窗口也照常渲染,所以自动化的行为与 Xvfb 上一致。
 * 鼠标指针只由 Selkies 客户端在本地绘制,没有串流延迟(labwc 自己的指针不进入视频画面 —— 否则它会延迟跟随,形成第二个"重影"指针)。指针始终是箭头:screencopy 不携带光标形状,所以不像 `x11` 那样有文本/手形光标。
-* Selkies 按浏览器窗口调整分辨率时会动态调整 labwc 的输出，初始尺寸使用 Web 配置页中的 **桌面分辨率**（默认 `1920x1080`）。
+* Selkies 按浏览器窗口调整分辨率时会动态调整 labwc 的输出，初始尺寸使用 Web 配置页中的 **桌面分辨率**（默认 `1920x1080`）。WebRTC 连接时，观看端会等到初始画面尺寸就绪再同步 DPI，以免两次显示设置互相干扰。
 * Chromium 走它原生的 Wayland/EGL 路径,不使用上面的 Vulkan 标志(Chromium 不支持 Wayland 下的 Vulkan)。
 * Selkies 通过 wlr-screencopy 采集 labwc(`PIXELFLUX_HOST_CAPTURE=zwlr`,由入口脚本设置)。labwc 也提供更新的 ext-image-copy-capture,pixelflux 会优先用它,但 labwc 无法导入 pixelflux 为它分配的 GPU 缓冲区,挂了 GPU 时串流根本起不来。
 
-不起作用的情况:没有 GPU 时两种方式都纯软件渲染,开销与 `x11` 基本相同(CI 里的 `wayland` 冒烟测试就是这样跑的);使用 **NVIDIA** 时,注入的驱动栈在 Wayland 下给不了 Chromium GPU 合成 —— 这种情况请设置 `DISPLAY_BACKEND=x11`(入口脚本会给出警告)。
+未直通 GPU 时，两种桌面都使用软件渲染，CPU 开销相近。CI 的 Wayland 冒烟测试运行在这种环境下。
 
 ## 持久化
 
@@ -597,7 +652,7 @@ COMPOSE_FILE=compose.yaml:compose.host.yaml
 * Compose 共用的健康检查脚本按与启动时相同的规则规范化两个路径前缀。每 30 秒探测 Web 入口的 `<控制台前缀>/api/settings`；启用 Selkies 时同时检查 `<桌面前缀>/`,启用 CDP 时同时检查 CDP 入口的 `/json/list`。使用容器侧监听端口,正常响应或受保护入口的 401 均视为就绪,桌面首页的重定向也视为正常。这些探测不会启动浏览器。直接 `docker run` 没有健康检查(镜像本身未定义)。
 * `ENABLE_SELKIES`、`ENABLE_CDP`、`ENABLE_HTTPS` 和 `ENABLE_AUTH` 只接受 `true` 或 `false`。其他取值(`1`、`yes`、`on`)会让容器在启动时直接退出，报错里写明是哪个变量。
 * 同时设置 `ENABLE_SELKIES=false` 和 `ENABLE_CDP=false` 是配置错误,会立即失败。
-* 日志在容器内 `/tmp/*.log`(`xvfb.log` 或 `labwc.log`、`picom.log`、`desktop-background.log`、`pulseaudio.log`、`chromium.log`、`cdp-gateway.log`、`nginx/*.log` 等);`docker compose logs` 显示入口脚本自身以及 Selkies、nginx 的输出。`nginx/access.log` 不记录 CDP 端口上的 `/json/*` 请求(CDP 客户端会轮询它们,常常每秒一次)。
+* 日志在容器内 `/tmp/*.log`(`xvfb.log` 或 `labwc.log`、`picom.log`、`desktop-background.log`、`pulseaudio.log`、`session-bus.log`（启用文件对话框时）、`chromium.log`、`cdp-gateway.log`、`nginx/*.log` 等);`docker compose logs` 显示入口脚本自身以及 Selkies、nginx 的输出。`nginx/access.log` 不记录 CDP 端口上的 `/json/*` 请求(CDP 客户端会轮询它们,常常每秒一次)。
 
 ## 从源码构建
 
@@ -605,13 +660,14 @@ COMPOSE_FILE=compose.yaml:compose.host.yaml
 docker compose build            # 或:docker build -t agentene/browser .
 ```
 
-[`Dockerfile`](Dockerfile) 共两个 stage。一个小的构建 stage 编译打过补丁的 `swaybg` 和 X11 背景 helper。最后一个 stage 是 `ubuntu:26.04` 运行镜像,每一层各管一件事:Node.js(`browser` 用户也在这一层创建)、nginx、桌面栈及 Selkies 的运行时依赖(picom、labwc、`libpulse0`、Mesa / VA-API / Vulkan 用户态)、钉住版本的 Selkies 发布包(编译内置 `pixelflux`/`pcmflux` 与 Web 客户端的独立 Rust `selkies` 可执行文件、带 glamor/DRI3 与 `SELKIES-FRAMEBUFFER` 的补丁版 XLibre `Xvfb`、随包携带的 PulseAudio 与 `libpulse`/glvnd、NVIDIA X11 EGL 平台库以及预编译的摄像头/手柄 `LD_PRELOAD` interposer)、CDP 网关的 npm 依赖(按 lockfile `npm ci`)、Chrome for Testing 及其系统依赖和字体,最后是各服务的源码和监管脚本(`COPY` 层)。Chrome 直接从 Chrome for Testing 官方存储桶下载(不经过 Playwright);Selkies 从其 GitHub release 下载。
+[`Dockerfile`](Dockerfile) 有三个阶段。前两个分别编译桌面背景程序（`swaybg` 和 X11 辅助程序）与 VA-API 到 NVDEC 的驱动。最后一个 stage 是 `ubuntu:26.04` 运行镜像,每一层各管一件事:Node.js(`browser` 用户也在这一层创建)、nginx、桌面栈及 Selkies 的运行时依赖(picom、labwc、`libpulse0`、Mesa / VA-API / Vulkan 用户态)、钉住版本的 Selkies 发布包(编译内置 `pixelflux`/`pcmflux` 与 Web 客户端的独立 Rust `selkies` 可执行文件、带 glamor/DRI3 与 `SELKIES-FRAMEBUFFER` 的补丁版 XLibre `Xvfb`、随包携带的 PulseAudio 与 `libpulse`/glvnd、NVIDIA X11 EGL 平台库以及预编译的摄像头/手柄 `LD_PRELOAD` interposer)、CDP 网关的 npm 依赖(按 lockfile `npm ci`)、Chrome for Testing 及其系统依赖和字体,最后是各服务的源码和监管脚本(`COPY` 层)。Chrome 直接从 Chrome for Testing 官方存储桶下载(不经过 Playwright);Selkies 从其 GitHub release 下载。
 
 Chrome 层刻意排在所有大层之后：`CHROME_VERSION` 是唯一每天都会变的钉版，升级时只重建这一层 —— Node、nginx、Selkies 和 npm 依赖都不动。
 
 各项下载分别用什么校验(构建参数见上面的表格):
 
-* Selkies 在构建期校验动态库解析(`ldd` / `ldconfig`)、`selkies --version` 与 `SELKIES_VERSION` 匹配、内置 Web 客户端存在、补丁版 XLibre `Xvfb`（`-glamor` 与多 CRTC 支持）以及内置 PulseAudio 守护进程与模块。
+* 构建时校验 `nvidia-vaapi-driver` 源码包的 SHA-256，并确认驱动链接了 H.264 和 VP9 所需的 GStreamer 解析库。针对 Chromium 的补丁处理了 [DMA-BUF 同步](patches/nvidia-vaapi-sync.patch)、[H.264 长期参考帧索引](patches/nvidia-vaapi-h264.patch)和 [VP8 分片偏移](patches/nvidia-vaapi-vp8.patch)。
+* 构建时会检查动态库解析（`ldd` / `ldconfig`）、`selkies --version` 与 `SELKIES_VERSION` 精确匹配、内置 Web 客户端、补丁版 XLibre `Xvfb`（`-glamor` 与多 CRTC 支持）、PulseAudio 及其模块，以及发布包内的 D-Bus 会话守护进程。
 * `chrome.zip` 在构建期检查压缩包自带的 CRC、`chrome --version` 输出的正好是 `CHROME_VERSION`，以及启动后的构建在 `/json/version` 里报告同一版本。
 
 `docker build --check .` 通过,无警告。
